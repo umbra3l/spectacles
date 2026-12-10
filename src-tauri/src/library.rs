@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,6 +61,75 @@ impl std::error::Error for ScanError {
 /// - Files with identical contents are deduplicated by hash, keeping the
 ///   lexicographically first path.
 /// - Results are sorted by path.
-pub fn scan_library(_root: &Path) -> Result<Vec<ScannedBook>, ScanError> {
-    unimplemented!("scan_library")
+pub fn scan_library(root: &Path) -> Result<Vec<ScannedBook>, ScanError> {
+    if !root.is_dir() {
+        return Err(ScanError::RootNotDirectory(root.to_path_buf()));
+    }
+
+    let mut candidates = Vec::new();
+
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|entry| entry.depth() == 0 || !is_hidden(entry.file_name()))
+    {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let path = error.path().unwrap_or(root).to_path_buf();
+                return Err(ScanError::Io {
+                    path,
+                    source: io::Error::other(error.to_string()),
+                });
+            }
+        };
+
+        if !entry.file_type().is_file() {
+            continue;
+        }
+
+        if let Some(format) = format_of(entry.path()) {
+            candidates.push((entry.into_path(), format));
+        }
+    }
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut seen = HashSet::new();
+    let mut books = Vec::new();
+
+    for (path, format) in candidates {
+        let bytes = std::fs::read(&path).map_err(|source| ScanError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+
+        if !seen.insert(hash.clone()) {
+            continue;
+        }
+
+        books.push(ScannedBook {
+            path,
+            size: bytes.len() as u64,
+            hash,
+            format,
+        });
+    }
+
+    Ok(books)
+}
+
+fn is_hidden(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with('.')
+}
+
+fn format_of(path: &Path) -> Option<BookFormat> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "epub" => Some(BookFormat::Epub),
+        "pdf" => Some(BookFormat::Pdf),
+        "md" | "markdown" => Some(BookFormat::Markdown),
+        "txt" => Some(BookFormat::Txt),
+        _ => None,
+    }
 }
