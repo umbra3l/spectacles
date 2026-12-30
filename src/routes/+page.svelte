@@ -157,8 +157,48 @@
 <svelte:window onkeydown={onKeydown} />
 
 <div class="shell" class:sidebar-collapsed={sidebarCollapsed}>
-  <aside class="sidebar" aria-label="Library navigation" aria-hidden={sidebarCollapsed} inert={sidebarCollapsed}>
-    <div class="sidebar-inner">
+  {#snippet brandMark()}
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+      <circle cx="6.5" cy="13" r="4"></circle>
+      <circle cx="17.5" cy="13" r="4"></circle>
+      <path d="M10.5 13c.5-.6 1-.9 1.5-.9s1 .3 1.5.9"></path>
+      <path d="M2.2 10.5 4.5 6.5M21.8 10.5 19.5 6.5"></path>
+    </svg>
+  {/snippet}
+
+  {#snippet allIcon()}
+    <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+      <rect x="2" y="2" width="5" height="5"></rect>
+      <rect x="9" y="2" width="5" height="5"></rect>
+      <rect x="2" y="9" width="5" height="5"></rect>
+      <rect x="9" y="9" width="5" height="5"></rect>
+    </svg>
+  {/snippet}
+
+  {#snippet formatIcon(format: LibraryBook["format"])}
+    {#if format === "epub"}
+      <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+        <path d="M2.5 4.2c1.9-.8 3.6-.8 5.5 0 1.9-.8 3.6-.8 5.5 0v8c-1.9-.8-3.6-.8-5.5 0-1.9-.8-3.6-.8-5.5 0v-8Z"></path>
+        <path d="M8 4.2v8"></path>
+      </svg>
+    {:else if format === "pdf"}
+      <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+        <path d="M4 1.75h5.2L12.25 4.8v9.45H4V1.75Z"></path>
+        <path d="M9 1.75V5h3.25"></path>
+      </svg>
+    {:else if format === "markdown"}
+      <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+        <path d="M5.5 2.5 4 13.5M11 2.5l-1.5 11M2.5 6h11M2 10h11"></path>
+      </svg>
+    {:else}
+      <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+        <path d="M2.5 4h11M2.5 8h11M2.5 12h7"></path>
+      </svg>
+    {/if}
+  {/snippet}
+
+  <aside class="sidebar" class:collapsed={sidebarCollapsed} aria-label="Library navigation">
+    <div class="sidebar-expanded" aria-hidden={sidebarCollapsed} inert={sidebarCollapsed}>
       <div class="brand">
         <span class="wordmark">Spectacles</span>
         <span class="tagline">Local reading library</span>
@@ -173,7 +213,10 @@
           aria-pressed={formatFilter === "all"}
           onclick={() => (formatFilter = "all")}
         >
-          <span>All books</span>
+          <span class="nav-format">
+            {@render allIcon()}
+            <span>All books</span>
+          </span>
           <span class="nav-count">{books.length}</span>
         </button>
 
@@ -188,12 +231,43 @@
               onclick={() => (formatFilter = format)}
             >
               <span class="nav-format">
-                <span class="swatch" data-format={format} aria-hidden="true"></span>{formatName(format)}
+                {@render formatIcon(format)}
+                <span>{formatName(format)}</span>
               </span>
               <span class="nav-count">{counts[format]}</span>
             </button>
           {/each}
         {/if}
+      </nav>
+    </div>
+
+    <div class="sidebar-rail" aria-hidden={!sidebarCollapsed} inert={!sidebarCollapsed}>
+      <div class="rail-brand" title="Spectacles">{@render brandMark()}</div>
+      <nav class="rail-nav" aria-label="Library filters">
+        <button
+          class="rail-item"
+          class:active={formatFilter === "all"}
+          type="button"
+          aria-label="All books ({books.length})"
+          aria-pressed={formatFilter === "all"}
+          title="All books ({books.length})"
+          onclick={() => (formatFilter = "all")}
+        >
+          {@render allIcon()}
+        </button>
+        {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
+          <button
+            class="rail-item"
+            class:active={formatFilter === format}
+            type="button"
+            aria-label="{formatName(format)} ({counts[format]})"
+            aria-pressed={formatFilter === format}
+            title="{formatName(format)} ({counts[format]})"
+            onclick={() => (formatFilter = format)}
+          >
+            {@render formatIcon(format)}
+          </button>
+        {/each}
       </nav>
     </div>
   </aside>
@@ -389,6 +463,7 @@
   /* ---------- Sidebar (collapsible) ---------- */
 
   .sidebar {
+    position: relative;
     flex: none;
     width: 228px;
     overflow: hidden;
@@ -397,31 +472,108 @@
     transition: width 240ms cubic-bezier(0.32, 0.72, 0, 1);
   }
 
-  .sidebar-inner {
+  .sidebar.collapsed {
+    width: 56px;
+  }
+
+  .sidebar-expanded {
     display: flex;
     flex-direction: column;
     width: 228px;
     height: 100%;
     min-height: 0;
     transition:
-      opacity 150ms ease,
+      opacity 130ms ease,
       transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
   }
 
-  .shell.sidebar-collapsed .sidebar {
-    width: 0;
+  .sidebar.collapsed .sidebar-expanded {
+    opacity: 0;
+    transform: translateX(-14px);
+    pointer-events: none;
   }
 
-  .shell.sidebar-collapsed .sidebar-inner {
+  .sidebar-rail {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 56px;
     opacity: 0;
-    transform: translateX(-16px);
     pointer-events: none;
+    transform: translateX(10px);
+    transition:
+      opacity 130ms ease,
+      transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  .sidebar.collapsed .sidebar-rail {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateX(0);
+    transition:
+      opacity 160ms ease 70ms,
+      transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  .rail-brand {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 82px;
+    border-bottom: 1.5px solid var(--ink);
+    color: var(--field);
+  }
+
+  .rail-nav {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 14px 0;
+  }
+
+  .rail-item {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink);
+    cursor: pointer;
+    transition:
+      background 120ms ease,
+      color 120ms ease,
+      transform 90ms ease;
+  }
+
+  .rail-item:hover {
+    background: color-mix(in srgb, var(--ink) 8%, transparent);
+  }
+
+  .rail-item.active {
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .rail-item:active {
+    transform: scale(0.92);
   }
 
   .brand {
     display: flex;
     flex-direction: column;
     gap: 6px;
+    height: 82px;
     padding: 18px 20px 16px;
     border-bottom: 1.5px solid var(--ink);
   }
@@ -493,23 +645,17 @@
   .nav-format {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
+  }
+
+  .nav-icon {
+    flex: none;
   }
 
   .nav-count {
     font-family: var(--f-mono);
     font-size: 11px;
     opacity: 0.65;
-  }
-
-  .nav-item.active .swatch {
-    background: var(--paper);
-  }
-
-  .nav-item.active .swatch[data-format="markdown"],
-  .nav-item.active .swatch[data-format="txt"] {
-    background: transparent;
-    border-color: var(--paper);
   }
 
   /* ---------- Main pane ---------- */
