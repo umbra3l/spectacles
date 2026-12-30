@@ -1,7 +1,10 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { open } from "@tauri-apps/plugin-dialog";
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
+  import { flip } from "svelte/animate";
+  import { prefersReducedMotion } from "svelte/motion";
+  import { fade, fly } from "svelte/transition";
   import { formatAdded, formatBytes, formatFormat, formatName, titleFromPath } from "$lib/format";
   import {
     filterBooks,
@@ -19,6 +22,7 @@
   }
 
   const FORMAT_ORDER: LibraryBook["format"][] = ["epub", "pdf", "markdown", "txt"];
+  const SIDEBAR_KEY = "spectacles.sidebar-collapsed";
 
   let books = $state<LibraryBook[]>([]);
   let loading = $state(true);
@@ -30,12 +34,21 @@
   let formatFilter = $state<FormatFilter>("all");
   let sortMode = $state<SortMode>("newest");
   let selectedHash = $state<string | null>(null);
+  let sidebarCollapsed = $state(false);
+
+  let statusTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastSelected = $state<LibraryBook | null>(null);
 
   async function refresh() {
     books = await invoke<LibraryBook[]>("list_books");
   }
 
   onMount(async () => {
+    try {
+      sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
+    } catch {
+      // localStorage unavailable; keep the default expanded state
+    }
     try {
       await refresh();
     } catch (cause) {
@@ -45,14 +58,34 @@
     }
   });
 
+  onDestroy(() => clearTimeout(statusTimer));
+
   function plural(count: number, word: string) {
     return `${count} ${word}${count === 1 ? "" : "s"}`;
+  }
+
+  function flashStatus(message: string) {
+    status = message;
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => {
+      status = null;
+    }, 4500);
+  }
+
+  function toggleSidebar() {
+    sidebarCollapsed = !sidebarCollapsed;
+    try {
+      localStorage.setItem(SIDEBAR_KEY, sidebarCollapsed ? "1" : "0");
+    } catch {
+      // ignore persistence failures
+    }
   }
 
   async function importFolder() {
     if (importing) return;
     error = null;
     status = null;
+    clearTimeout(statusTimer);
 
     let root: string | null = null;
     try {
@@ -69,13 +102,14 @@
       const summary = await invoke<ImportSummary>("import_directory", { root });
       await refresh();
       if (summary.imported === 0) {
-        status =
+        flashStatus(
           summary.alreadyPresent > 0
             ? `Nothing new — all ${plural(summary.scanned, "book")} already indexed.`
-            : "No supported files in that folder.";
+            : "No supported files in that folder.",
+        );
       } else {
         const already = summary.alreadyPresent ? ` · ${summary.alreadyPresent} already present` : "";
-        status = `Imported ${plural(summary.imported, "book")}${already}.`;
+        flashStatus(`Imported ${plural(summary.imported, "book")}${already}.`);
       }
     } catch (cause) {
       error = `Import failed: ${String(cause)}`;
@@ -90,21 +124,30 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") selectedHash = null;
+    if (event.key === "Escape") {
+      selectedHash = null;
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "b") {
+      event.preventDefault();
+      toggleSidebar();
+    }
   }
 
   const counts = $derived(formatCounts(books));
   const visible = $derived(sortBooks(filterBooks(books, query, formatFilter), sortMode));
   const selected = $derived(visible.find((book) => book.hash === selectedHash) ?? null);
   const totalSize = $derived(books.reduce((sum, book) => sum + book.size, 0));
-  const viewTitle = $derived(
-    formatFilter === "all" ? "Library" : formatName(formatFilter),
-  );
+  const viewTitle = $derived(formatFilter === "all" ? "Library" : formatName(formatFilter));
   const viewCount = $derived(
     visible.length === books.length
       ? `${plural(books.length, "book")} · ${formatBytes(totalSize)}`
       : `${visible.length} of ${plural(books.length, "book")}`,
   );
+
+  $effect(() => {
+    if (selected) lastSelected = selected;
+  });
+
+  const shown = $derived(selected ?? lastSelected);
 </script>
 
 <svelte:head>
@@ -113,56 +156,68 @@
 
 <svelte:window onkeydown={onKeydown} />
 
-<div class="shell">
-  <aside class="sidebar">
-    <div class="brand">
-      <span class="wordmark">Spectacles</span>
-      <span class="tagline">Local reading library</span>
-    </div>
+<div class="shell" class:sidebar-collapsed={sidebarCollapsed}>
+  <aside class="sidebar" aria-label="Library navigation" aria-hidden={sidebarCollapsed} inert={sidebarCollapsed}>
+    <div class="sidebar-inner">
+      <div class="brand">
+        <span class="wordmark">Spectacles</span>
+        <span class="tagline">Local reading library</span>
+      </div>
 
-    <nav aria-label="Library filters">
-      <p class="nav-label">Library</p>
-      <button
-        class="nav-item"
-        class:active={formatFilter === "all"}
-        type="button"
-        aria-pressed={formatFilter === "all"}
-        onclick={() => (formatFilter = "all")}
-      >
-        <span>All books</span>
-        <span class="nav-count">{books.length}</span>
-      </button>
+      <nav aria-label="Library filters">
+        <p class="nav-label">Library</p>
+        <button
+          class="nav-item"
+          class:active={formatFilter === "all"}
+          type="button"
+          aria-pressed={formatFilter === "all"}
+          onclick={() => (formatFilter = "all")}
+        >
+          <span>All books</span>
+          <span class="nav-count">{books.length}</span>
+        </button>
 
-      {#if books.length > 0}
-        <p class="nav-label">Formats</p>
-        {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
-          <button
-            class="nav-item"
-            class:active={formatFilter === format}
-            type="button"
-            aria-pressed={formatFilter === format}
-            onclick={() => (formatFilter = format)}
-          >
-            <span class="nav-format">
-              <span class="swatch" data-format={format} aria-hidden="true"></span>{formatName(format)}
-            </span>
-            <span class="nav-count">{counts[format]}</span>
-          </button>
-        {/each}
-      {/if}
-    </nav>
-
-    <div class="sidebar-foot">
-      <p class="sync-state"><span class="dot" aria-hidden="true"></span>Local only</p>
-      <p class="sync-note">Sync not configured</p>
+        {#if books.length > 0}
+          <p class="nav-label">Formats</p>
+          {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
+            <button
+              class="nav-item"
+              class:active={formatFilter === format}
+              type="button"
+              aria-pressed={formatFilter === format}
+              onclick={() => (formatFilter = format)}
+            >
+              <span class="nav-format">
+                <span class="swatch" data-format={format} aria-hidden="true"></span>{formatName(format)}
+              </span>
+              <span class="nav-count">{counts[format]}</span>
+            </button>
+          {/each}
+        {/if}
+      </nav>
     </div>
   </aside>
 
   <section class="main">
     <header class="topbar">
-      <div class="view-head">
-        <h1 class="view-title">{viewTitle}</h1>
-        {#if !loading}<span class="view-count">{viewCount}</span>{/if}
+      <div class="topbar-left">
+        <button
+          class="icon-button sidebar-toggle"
+          type="button"
+          onclick={toggleSidebar}
+          aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          aria-expanded={!sidebarCollapsed}
+          title="Toggle sidebar (Ctrl+B)"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <rect x="1.75" y="2.75" width="12.5" height="10.5"></rect>
+            <line x1="5.75" y1="2.75" x2="5.75" y2="13.25"></line>
+          </svg>
+        </button>
+        <div class="view-head">
+          <h1 class="view-title">{viewTitle}</h1>
+          {#if !loading}<span class="view-count">{viewCount}</span>{/if}
+        </div>
       </div>
 
       <div class="controls">
@@ -189,10 +244,17 @@
     </header>
 
     <div class="workspace">
+      {#if importing}
+        <div class="progress" aria-hidden="true"><span></span></div>
+      {/if}
+
       {#if loading}
         <p class="loading">Opening the catalogue…</p>
       {:else if books.length === 0}
-        <div class="empty">
+        <div
+          class="empty"
+          in:fade={{ duration: prefersReducedMotion.current ? 0 : 180 }}
+        >
           <div class="empty-copy">
             <h2>Nothing<br />on the shelf<br />yet.</h2>
             <p class="lede">
@@ -227,14 +289,24 @@
           </div>
 
           {#if visible.length === 0}
-            <div class="no-matches">
+            <div
+              class="no-matches"
+              in:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
+            >
               <p>No books match{query.trim() ? ` “${query.trim()}”` : ""}.</p>
               <button class="text-action" type="button" onclick={clearFilters}>Clear filters</button>
             </div>
           {:else}
             <ul class="rows">
               {#each visible as book, index (book.hash)}
-                <li>
+                <li
+                  in:fly={{
+                    y: prefersReducedMotion.current ? 0 : 7,
+                    duration: prefersReducedMotion.current ? 0 : 170,
+                    delay: prefersReducedMotion.current ? 0 : Math.min(index, 8) * 15,
+                  }}
+                  animate:flip={{ duration: prefersReducedMotion.current ? 0 : 170 }}
+                >
                   <button
                     class="row"
                     class:selected={selectedHash === book.hash}
@@ -259,34 +331,46 @@
           {/if}
         </div>
 
-        {#if selected}
-          <aside class="detail" aria-label="Book details">
-            <div class="plate" data-format={selected.format} aria-hidden="true">
-              <span class="plate-format">{formatFormat(selected.format)}</span>
-              <span class="plate-initial">{titleFromPath(selected.path).charAt(0).toUpperCase()}</span>
+        <aside
+          class="detail"
+          class:closed={!selected}
+          aria-label="Book details"
+          aria-hidden={!selected}
+          inert={!selected}
+        >
+          {#if shown}
+            <div class="detail-inner">
+              <div class="plate" data-format={shown.format} aria-hidden="true">
+                <span class="plate-format">{formatFormat(shown.format)}</span>
+                <span class="plate-initial">{titleFromPath(shown.path).charAt(0).toUpperCase()}</span>
+              </div>
+              <h2 class="detail-title">{titleFromPath(shown.path)}</h2>
+              <dl class="facts">
+                <div><dt>Format</dt><dd>{formatName(shown.format)}</dd></div>
+                <div><dt>Size</dt><dd>{formatBytes(shown.size)}</dd></div>
+                <div><dt>Added</dt><dd>{formatAdded(shown.addedAt)}</dd></div>
+                <div><dt>Hash</dt><dd class="mono break">{shown.hash.slice(0, 16)}…</dd></div>
+                <div><dt>Path</dt><dd class="mono break">{shown.path}</dd></div>
+              </dl>
             </div>
-            <h2 class="detail-title">{titleFromPath(selected.path)}</h2>
-            <dl class="facts">
-              <div><dt>Format</dt><dd>{formatName(selected.format)}</dd></div>
-              <div><dt>Size</dt><dd>{formatBytes(selected.size)}</dd></div>
-              <div><dt>Added</dt><dd>{formatAdded(selected.addedAt)}</dd></div>
-              <div><dt>Hash</dt><dd class="mono break">{selected.hash.slice(0, 16)}…</dd></div>
-              <div><dt>Path</dt><dd class="mono break">{selected.path}</dd></div>
-            </dl>
-          </aside>
-        {/if}
+          {/if}
+        </aside>
       {/if}
     </div>
 
-    <footer class="statusbar">
-      <span class="status-left">
+    {#if error || status}
+      <footer
+        class="messagebar"
+        class:error={!!error}
+        role="status"
+        aria-live="polite"
+        in:fly={{ y: prefersReducedMotion.current ? 0 : 8, duration: prefersReducedMotion.current ? 0 : 160 }}
+        out:fade={{ duration: prefersReducedMotion.current ? 0 : 120 }}
+      >
         <span class="dot" class:error={!!error} aria-hidden="true"></span>
-        {error ? "Error" : importing ? "Working" : "Ready"}
-      </span>
-      <span class="status-right" class:error={!!error} role="status" aria-live="polite">
-        {error ?? status ?? ""}
-      </span>
-    </footer>
+        <span class="message-text">{error ?? status}</span>
+      </footer>
+    {/if}
   </section>
 </div>
 
@@ -296,21 +380,42 @@
   }
 
   .shell {
-    display: grid;
-    grid-template-columns: 228px minmax(0, 1fr);
+    display: flex;
     height: 100vh;
     height: 100dvh;
     overflow: hidden;
   }
 
-  /* ---------- Sidebar ---------- */
+  /* ---------- Sidebar (collapsible) ---------- */
 
   .sidebar {
+    flex: none;
+    width: 228px;
+    overflow: hidden;
+    background: var(--surface);
+    box-shadow: inset -1.5px 0 0 var(--ink);
+    transition: width 240ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  .sidebar-inner {
     display: flex;
     flex-direction: column;
+    width: 228px;
+    height: 100%;
     min-height: 0;
-    border-right: 1.5px solid var(--ink);
-    background: var(--surface);
+    transition:
+      opacity 150ms ease,
+      transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  .shell.sidebar-collapsed .sidebar {
+    width: 0;
+  }
+
+  .shell.sidebar-collapsed .sidebar-inner {
+    opacity: 0;
+    transform: translateX(-16px);
+    pointer-events: none;
   }
 
   .brand {
@@ -372,8 +477,8 @@
     text-align: left;
     cursor: pointer;
     transition:
-      background 0.12s ease,
-      color 0.12s ease;
+      background 120ms ease,
+      color 120ms ease;
   }
 
   .nav-item:hover {
@@ -407,35 +512,11 @@
     border-color: var(--paper);
   }
 
-  .sidebar-foot {
-    margin-top: auto;
-    padding: 14px 20px 16px;
-    border-top: 1.5px solid var(--ink);
-  }
-
-  .sync-state {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 0 0 4px;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-  }
-
-  .sync-note {
-    margin: 0;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.04em;
-    color: var(--muted);
-  }
-
   /* ---------- Main pane ---------- */
 
   .main {
     display: flex;
+    flex: 1;
     flex-direction: column;
     min-width: 0;
     min-height: 0;
@@ -448,6 +529,43 @@
     gap: 16px;
     padding: 12px clamp(16px, 2.4vw, 28px);
     border-bottom: 1.5px solid var(--ink);
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .icon-button {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink);
+    cursor: pointer;
+    transition:
+      background 140ms ease,
+      color 140ms ease,
+      border-color 140ms ease,
+      transform 90ms ease;
+  }
+
+  .icon-button:hover {
+    border-color: var(--ink);
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .icon-button:active {
+    transform: scale(0.93);
   }
 
   .view-head {
@@ -494,6 +612,9 @@
     background: transparent;
     color: var(--ink);
     font-size: 13px;
+    transition:
+      border-color 140ms ease,
+      outline-color 140ms ease;
   }
 
   .search input::placeholder {
@@ -519,6 +640,11 @@
     letter-spacing: 0.08em;
     text-transform: uppercase;
     cursor: pointer;
+    transition: border-color 140ms ease;
+  }
+
+  .sort select:hover {
+    border-color: var(--ink);
   }
 
   .action {
@@ -538,15 +664,20 @@
     text-transform: uppercase;
     cursor: pointer;
     transition:
-      background 0.15s ease,
-      border-color 0.15s ease,
-      color 0.15s ease;
+      background 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease,
+      transform 90ms ease;
   }
 
   .action:hover:not(:disabled) {
     background: var(--field);
     border-color: var(--field);
     color: var(--on-field);
+  }
+
+  .action:active:not(:disabled) {
+    transform: scale(0.97);
   }
 
   .action:disabled {
@@ -561,9 +692,39 @@
   }
 
   .workspace {
+    position: relative;
     display: flex;
     flex: 1;
     min-height: 0;
+  }
+
+  /* Indeterminate import bar */
+  .progress {
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: 0;
+    z-index: 3;
+    height: 2px;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .progress span {
+    display: block;
+    width: 28%;
+    height: 100%;
+    background: var(--field);
+    animation: progress-slide 1.05s cubic-bezier(0.65, 0, 0.35, 1) infinite;
+  }
+
+  @keyframes progress-slide {
+    from {
+      transform: translateX(-110%);
+    }
+    to {
+      transform: translateX(460%);
+    }
   }
 
   .loading {
@@ -704,7 +865,7 @@
     background: transparent;
     text-align: left;
     cursor: pointer;
-    transition: background 0.12s ease;
+    transition: background 130ms ease;
   }
 
   .row:hover {
@@ -722,6 +883,7 @@
     font-size: 22px;
     line-height: 0.8;
     color: var(--muted);
+    transition: color 130ms ease, opacity 130ms ease;
   }
 
   .row-title {
@@ -752,6 +914,7 @@
   .row .size,
   .row .added {
     color: var(--muted);
+    transition: color 130ms ease, opacity 130ms ease;
   }
 
   .row.selected .num,
@@ -795,14 +958,41 @@
     cursor: pointer;
   }
 
-  /* ---------- Detail inspector ---------- */
+  /* ---------- Detail inspector (slides in/out) ---------- */
 
   .detail {
     flex: none;
-    width: 320px;
-    padding: 20px 24px 28px;
+    width: 321.5px;
+    overflow: hidden;
     border-left: 1.5px solid var(--ink);
+    transition:
+      width 240ms cubic-bezier(0.32, 0.72, 0, 1),
+      border-left-width 240ms cubic-bezier(0.32, 0.72, 0, 1),
+      border-color 180ms ease;
+  }
+
+  .detail.closed {
+    width: 0;
+    border-left-width: 0;
+    border-left-color: transparent;
+  }
+
+  .detail-inner {
+    width: 320px;
+    height: 100%;
+    padding: 20px 24px 28px;
     overflow-y: auto;
+    transition:
+      opacity 170ms ease 40ms,
+      transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  .detail.closed .detail-inner {
+    opacity: 0;
+    transform: translateX(18px);
+    transition:
+      opacity 110ms ease,
+      transform 180ms ease;
   }
 
   .plate {
@@ -895,13 +1085,12 @@
     word-break: break-all;
   }
 
-  /* ---------- Status bar ---------- */
+  /* ---------- Transient message strip ---------- */
 
-  .statusbar {
+  .messagebar {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 16px;
+    gap: 8px;
     padding: 8px clamp(16px, 2.4vw, 28px);
     border-top: 1.5px solid var(--ink);
     font-family: var(--f-mono);
@@ -910,9 +1099,14 @@
     text-transform: uppercase;
   }
 
-  .status-left {
-    display: flex;
-    align-items: center;
+  .messagebar.error {
+    border-top-color: var(--danger);
+    color: var(--danger);
+  }
+
+  .message-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
 
@@ -920,24 +1114,11 @@
     flex: none;
     width: 8px;
     height: 8px;
-    margin-right: 8px;
     background: var(--field);
   }
 
   .dot.error {
     background: var(--danger);
-  }
-
-  .status-right {
-    overflow: hidden;
-    color: var(--muted);
-    text-align: right;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .status-right.error {
-    color: var(--danger);
   }
 
   .sr-only {
@@ -1001,11 +1182,11 @@
   }
 
   @media (max-width: 760px) {
-    .shell {
-      grid-template-columns: 1fr;
+    .sidebar {
+      display: none;
     }
 
-    .sidebar {
+    .sidebar-toggle {
       display: none;
     }
 
@@ -1021,8 +1202,16 @@
       min-height: 0;
     }
 
-    .statusbar {
+    .messagebar {
       font-size: 9px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .progress span {
+      width: 100%;
+      animation: none;
+      opacity: 0.5;
     }
   }
 </style>
