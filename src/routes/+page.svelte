@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { open } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
-  import { formatBytes, formatFormat, titleFromPath } from "$lib/format";
+  import { formatAdded, formatBytes, formatFormat, titleFromPath } from "$lib/format";
 
   interface StoredBook {
     hash: string;
@@ -64,11 +64,11 @@
       if (summary.imported === 0) {
         status =
           summary.alreadyPresent > 0
-            ? `Nothing new — all ${plural(summary.scanned, "book")} already in your library.`
-            : "No supported files found in that folder.";
+            ? `Nothing new — all ${plural(summary.scanned, "book")} already indexed.`
+            : "No supported files in that folder.";
       } else {
         const already = summary.alreadyPresent ? ` · ${summary.alreadyPresent} already present` : "";
-        status = `Added ${plural(summary.imported, "book")}${already}.`;
+        status = `Imported ${plural(summary.imported, "book")}${already}.`;
       }
     } catch (cause) {
       error = `Import failed: ${String(cause)}`;
@@ -78,6 +78,9 @@
   }
 
   const totalSize = $derived(books.reduce((sum, book) => sum + book.size, 0));
+  const idleSummary = $derived(
+    books.length > 0 ? `${plural(books.length, "book")} · ${formatBytes(totalSize)}` : "No books yet",
+  );
 </script>
 
 <svelte:head>
@@ -85,60 +88,99 @@
 </svelte:head>
 
 <div class="app">
-  <header class="topbar">
-    <div class="brand">
-      <span class="mark" aria-hidden="true"></span>
+  <header class="masthead">
+    <div>
       <h1>Spectacles</h1>
-      <span class="tagline">Read locally</span>
+      <p class="kicker">Local reading library</p>
     </div>
-    <button class="import" onclick={importFolder} disabled={importing}>
-      {importing ? "Importing…" : "Import folder"}
-    </button>
+    <div class="masthead-stats" aria-hidden="true">
+      <span class="count">{String(books.length).padStart(2, "0")}</span>
+      <span class="count-label">
+        {books.length === 1 ? "book" : "books"}<br />{formatBytes(totalSize)} on this machine
+      </span>
+    </div>
+    {#if !loading && books.length > 0}
+      <button class="action" type="button" onclick={importFolder} disabled={importing}>
+        {importing ? "Importing…" : "Import folder"} <span class="arrow" aria-hidden="true">→</span>
+      </button>
+    {/if}
   </header>
 
   <main>
     {#if loading}
-      <p class="hint" aria-live="polite">Opening your library…</p>
+      <p class="loading">Opening the catalogue…</p>
     {:else if books.length === 0}
-      <section class="empty">
-        <p class="eyebrow">Library</p>
-        <h2>Nothing here yet.</h2>
-        <p class="lede">
-          Point Spectacles at a folder of EPUBs, PDFs, or Markdown files. They are hashed, catalogued,
-          and stored on this device — no account, no network.
-        </p>
-        <button class="import" onclick={importFolder} disabled={importing}>
-          {importing ? "Importing…" : "Import folder"}
-        </button>
+      <section class="empty" aria-label="Empty library">
+        <div class="empty-copy">
+          <h2>Nothing<br />on the shelf<br />yet.</h2>
+          <p class="lede">
+            Choose a folder of books and Spectacles will index what is inside — one catalogue, stored on
+            this machine.
+          </p>
+        </div>
+        <aside class="field-card">
+          <div>
+            <p class="field-label">What goes in</p>
+            <p class="field-formats">EPUB<br />PDF<br />MD</p>
+          </div>
+          <div class="field-foot">
+            <p class="field-note">
+              Content-hashed with BLAKE3, indexed in SQLite. No account. No network.
+            </p>
+            <button class="action" type="button" onclick={importFolder} disabled={importing}>
+              {importing ? "Importing…" : "Import a folder"}
+              <span class="arrow" aria-hidden="true">→</span>
+            </button>
+          </div>
+        </aside>
       </section>
     {:else}
-      <section class="shelf" aria-label="Library">
-        <p class="eyebrow">
-          {plural(books.length, "book")} · {formatBytes(totalSize)}
-        </p>
-        <ul class="grid">
-          {#each books as book (book.hash)}
-            <li>
-              <article class="card" title={book.path}>
-                <div class="cover" data-format={book.format}>
-                  <span class="initial" aria-hidden="true">{titleFromPath(book.path).charAt(0).toUpperCase()}</span>
-                  <span class="badge">{formatFormat(book.format)}</span>
-                </div>
-                <h3>{titleFromPath(book.path)}</h3>
-                <p class="meta">{formatFormat(book.format)} · {formatBytes(book.size)}</p>
-              </article>
-            </li>
-          {/each}
-        </ul>
+      <section class="shelf" aria-label="Library index">
+        <div class="index-head">
+          <h2>Index</h2>
+          <span>newest first</span>
+        </div>
+        <table class="index">
+          <thead>
+            <tr>
+              <th class="num" scope="col">
+                <span aria-hidden="true">№</span><span class="sr-only">Number</span>
+              </th>
+              <th scope="col">Title</th>
+              <th scope="col">Format</th>
+              <th class="size" scope="col">Size</th>
+              <th class="added" scope="col">Added</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each books as book, index (book.hash)}
+              <tr>
+                <td class="num">{String(index + 1).padStart(2, "0")}</td>
+                <td class="title" title={book.path}>{titleFromPath(book.path)}</td>
+                <td class="format">
+                  <span class="swatch" data-format={book.format} aria-hidden="true"></span>{formatFormat(
+                    book.format,
+                  )}
+                </td>
+                <td class="size">{formatBytes(book.size)}</td>
+                <td class="added">{formatAdded(book.addedAt)}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
       </section>
     {/if}
   </main>
 
-  {#if error || status}
-    <p class="toast" class:error={!!error} role="status" aria-live="polite">
-      {error ?? status}
-    </p>
-  {/if}
+  <footer class="statusbar">
+    <span class="status-left">
+      <span class="dot" class:error={!!error} aria-hidden="true"></span>
+      {error ? "Error" : importing ? "Working" : "Ready"} · local only
+    </span>
+    <span class="status-right" class:error={!!error} role="status" aria-live="polite">
+      {error ?? status ?? idleSummary}
+    </span>
+  </footer>
 </div>
 
 <style>
@@ -148,90 +190,211 @@
     flex-direction: column;
   }
 
-  .topbar {
-    position: sticky;
-    top: 0;
-    z-index: 2;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    padding: 18px clamp(20px, 4vw, 48px);
-    border-bottom: 1px solid var(--line);
-    background: color-mix(in srgb, var(--paper) 92%, transparent);
-    backdrop-filter: blur(10px);
+  /* Masthead: oversized wordmark, big count, hard-edged action. */
+  .masthead {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: end;
+    column-gap: clamp(16px, 3vw, 48px);
+    padding: clamp(20px, 3vw, 36px) clamp(20px, 4vw, 48px) 16px;
+    border-bottom: 2px solid var(--ink);
   }
 
-  .brand {
-    display: flex;
-    align-items: baseline;
-    gap: 12px;
-  }
-
-  .mark {
-    align-self: center;
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
-    background: var(--field);
-  }
-
-  h1 {
+  .masthead h1 {
     margin: 0;
     font-family: var(--f-display);
     font-weight: 800;
-    font-size: 28px;
-    line-height: 1;
-    letter-spacing: 0.02em;
+    font-size: clamp(48px, 7vw, 92px);
+    line-height: 0.8;
+    letter-spacing: 0.01em;
     text-transform: uppercase;
   }
 
-  .tagline {
+  .kicker {
+    margin: 10px 0 0;
     font-family: var(--f-mono);
     font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .masthead-stats {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+  }
+
+  .count {
+    font-family: var(--f-display);
+    font-weight: 800;
+    font-size: clamp(48px, 6vw, 80px);
+    line-height: 0.78;
+  }
+
+  .count-label {
+    padding-bottom: 4px;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    line-height: 1.55;
     letter-spacing: 0.1em;
     text-transform: uppercase;
     color: var(--muted);
   }
 
-  .import {
-    border: 1px solid var(--ink);
-    border-radius: var(--pill);
+  .action {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    padding: 13px 16px;
+    border: 1.5px solid var(--ink);
+    border-radius: 0;
     background: var(--ink);
     color: var(--paper);
-    padding: 9px 18px;
-    font-size: 14px;
+    font-family: var(--f-mono);
+    font-size: 12px;
     font-weight: 500;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
     cursor: pointer;
     transition:
       background 0.15s ease,
       border-color 0.15s ease,
-      transform 0.15s ease;
+      color 0.15s ease;
   }
 
-  .import:hover:not(:disabled) {
+  .action:hover:not(:disabled) {
     background: var(--field);
     border-color: var(--field);
+    color: var(--on-field);
   }
 
-  .import:active:not(:disabled) {
-    transform: translateY(1px);
-  }
-
-  .import:disabled {
+  .action:disabled {
     opacity: 0.55;
     cursor: default;
   }
 
-  main {
-    flex: 1;
-    width: min(1160px, 100%);
-    margin: 0 auto;
-    padding: clamp(24px, 5vw, 56px) clamp(20px, 4vw, 48px) 96px;
+  .arrow {
+    font-family: var(--f-body);
+    font-size: 16px;
+    line-height: 1;
   }
 
-  .eyebrow {
+  main {
+    flex: 1;
+    width: min(1280px, 100%);
+    margin: 0 auto;
+    padding: clamp(20px, 4vw, 44px) clamp(20px, 4vw, 48px) clamp(40px, 6vw, 72px);
+  }
+
+  .loading {
+    margin: 0;
+    font-family: var(--f-mono);
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  /* Empty state: poster-left, solid field-blue card on the right. */
+  .empty {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(280px, 0.85fr);
+    gap: clamp(20px, 4vw, 56px);
+    align-items: stretch;
+    padding-top: clamp(8px, 3vh, 32px);
+  }
+
+  .empty h2 {
+    margin: 0 0 clamp(18px, 3vw, 32px);
+    font-family: var(--f-display);
+    font-weight: 800;
+    font-size: clamp(56px, 9.5vw, 128px);
+    line-height: 0.84;
+    letter-spacing: -0.005em;
+    text-transform: uppercase;
+  }
+
+  .lede {
+    margin: 0;
+    max-width: 36ch;
+    font-size: clamp(16px, 1.4vw, 19px);
+    line-height: 1.5;
+    color: var(--muted);
+  }
+
+  .field-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 28px;
+    min-height: 340px;
+    padding: clamp(20px, 2.6vw, 32px);
+    background: var(--field);
+    color: var(--on-field);
+  }
+
+  .field-label {
     margin: 0 0 12px;
+    font-family: var(--f-mono);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }
+
+  .field-formats {
+    margin: 0;
+    font-family: var(--f-display);
+    font-weight: 800;
+    font-size: clamp(44px, 5.5vw, 76px);
+    line-height: 0.84;
+    text-transform: uppercase;
+  }
+
+  .field-foot {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 18px;
+  }
+
+  .field-note {
+    margin: 0;
+    max-width: 30ch;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+
+  .field-card .action {
+    background: var(--on-field);
+    border-color: var(--on-field);
+    color: var(--field);
+  }
+
+  .field-card .action:hover:not(:disabled) {
+    background: transparent;
+    color: var(--on-field);
+  }
+
+  /* Index: a catalogue table, not a card grid. */
+  .index-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16px;
+    margin: 0 0 12px;
+  }
+
+  .index-head h2 {
+    margin: 0;
+    font-family: var(--f-display);
+    font-weight: 800;
+    font-size: clamp(34px, 4vw, 48px);
+    line-height: 0.85;
+    text-transform: uppercase;
+  }
+
+  .index-head span {
     font-family: var(--f-mono);
     font-size: 11px;
     letter-spacing: 0.12em;
@@ -239,154 +402,210 @@
     color: var(--muted);
   }
 
-  .empty {
-    max-width: 540px;
-    padding-top: clamp(24px, 11vh, 120px);
+  .index {
+    width: 100%;
+    border-collapse: collapse;
   }
 
-  .empty h2 {
-    margin: 0 0 18px;
-    font-family: var(--f-display);
-    font-weight: 800;
-    font-size: clamp(46px, 7vw, 84px);
-    line-height: 0.92;
-    letter-spacing: -0.01em;
+  .index th {
+    padding: 0 12px 10px;
+    border-bottom: 2px solid var(--ink);
+    font-family: var(--f-mono);
+    font-size: 11px;
+    font-weight: 400;
+    letter-spacing: 0.12em;
     text-transform: uppercase;
-  }
-
-  .lede {
-    margin: 0 0 28px;
-    max-width: 46ch;
-    font-size: 17px;
-    line-height: 1.55;
+    text-align: left;
     color: var(--muted);
   }
 
-  .hint {
-    margin: 0;
+  .index td {
+    padding: 16px 12px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: baseline;
+  }
+
+  .index th:first-child,
+  .index td:first-child {
+    padding-left: 0;
+  }
+
+  .index th:last-child,
+  .index td:last-child {
+    padding-right: 0;
+  }
+
+  .index .num {
+    width: 68px;
+  }
+
+  .index td.num {
+    font-family: var(--f-display);
+    font-weight: 700;
+    font-size: 30px;
+    line-height: 0.8;
+    color: var(--muted);
+  }
+
+  .index td.title {
+    font-size: clamp(18px, 1.6vw, 22px);
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    line-height: 1.25;
+  }
+
+  .index .format,
+  .index .size,
+  .index .added {
     font-family: var(--f-mono);
     font-size: 12px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .index td.format {
+    width: 110px;
+  }
+
+  .index .size {
+    width: 100px;
     color: var(--muted);
   }
 
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
-    gap: clamp(16px, 2.4vw, 28px);
-    margin: 20px 0 0;
-    padding: 0;
-    list-style: none;
+  .index .added {
+    width: 130px;
+    color: var(--muted);
   }
 
-  .card {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .cover {
-    position: relative;
-    display: flex;
-    align-items: flex-end;
-    aspect-ratio: 2 / 3;
-    padding: 12px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    overflow: hidden;
-    transition:
-      transform 0.18s ease,
-      box-shadow 0.18s ease;
-  }
-
-  .card:hover .cover {
-    transform: translateY(-2px);
-    box-shadow: 0 12px 26px -20px color-mix(in srgb, var(--ink) 60%, transparent);
-  }
-
-  .initial {
-    position: absolute;
-    top: 2px;
-    right: 8px;
-    font-family: var(--f-display);
-    font-weight: 800;
-    font-size: clamp(56px, 7vw, 88px);
-    line-height: 0.85;
-    color: color-mix(in srgb, var(--ink) 10%, transparent);
-    user-select: none;
-  }
-
-  .badge {
-    position: relative;
-    padding: 3px 6px;
-    border-radius: var(--radius-s);
+  .swatch {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 8px;
     background: var(--field);
-    color: var(--on-field);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    font-weight: 500;
-    letter-spacing: 0.08em;
   }
 
-  .cover[data-format="pdf"] .badge {
+  .swatch[data-format="pdf"] {
     background: var(--ink);
-    color: var(--paper);
   }
 
-  .cover[data-format="markdown"] .badge,
-  .cover[data-format="txt"] .badge {
+  .swatch[data-format="markdown"],
+  .swatch[data-format="txt"] {
     background: transparent;
-    color: var(--ink);
     border: 1px solid var(--ink);
   }
 
-  h3 {
-    margin: 0;
-    display: -webkit-box;
-    line-clamp: 2;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    font-size: 14px;
-    font-weight: 500;
-    line-height: 1.3;
-    overflow-wrap: anywhere;
+  .index tbody tr {
+    transition: background 0.12s ease;
   }
 
-  .meta {
-    margin: 0;
+  .index tbody tr:hover {
+    background: color-mix(in srgb, var(--ink) 5%, transparent);
+  }
+
+  .index tbody tr:last-child td {
+    border-bottom: 2px solid var(--ink);
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  /* Status line replaces the floating toast. */
+  .statusbar {
+    position: sticky;
+    bottom: 0;
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px clamp(20px, 4vw, 48px);
+    border-top: 1.5px solid var(--ink);
+    background: var(--paper);
     font-family: var(--f-mono);
     font-size: 11px;
-    color: var(--muted);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
   }
 
-  .toast {
-    position: fixed;
-    left: 50%;
-    bottom: 24px;
-    transform: translateX(-50%);
-    max-width: min(92vw, 560px);
-    margin: 0;
-    padding: 10px 16px;
-    border-radius: var(--pill);
-    background: var(--ink);
-    color: var(--paper);
-    font-size: 13px;
-    box-shadow: 0 14px 34px -22px color-mix(in srgb, var(--ink) 70%, transparent);
+  .status-left {
+    display: flex;
+    align-items: center;
+    white-space: nowrap;
   }
 
-  .toast.error {
+  .dot {
+    width: 8px;
+    height: 8px;
+    margin-right: 8px;
+    background: var(--field);
+  }
+
+  .dot.error {
     background: var(--danger);
-    color: #fff;
   }
 
-  @media (max-width: 560px) {
-    .tagline {
+  .status-right {
+    overflow: hidden;
+    color: var(--muted);
+    text-align: right;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .status-right.error {
+    color: var(--danger);
+  }
+
+  @media (max-width: 860px) {
+    .masthead {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+
+    .masthead-stats {
       display: none;
     }
 
-    .grid {
-      grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+    .empty {
+      grid-template-columns: 1fr;
+    }
+
+    .field-card {
+      min-height: 0;
+    }
+
+    .index .size,
+    .index .added {
+      display: none;
+    }
+  }
+
+  @media (max-width: 560px) {
+    .masthead {
+      grid-template-columns: 1fr;
+      row-gap: 14px;
+    }
+
+    .masthead .action {
+      justify-content: space-between;
+    }
+
+    .statusbar {
+      flex-direction: column;
+      gap: 4px;
+      font-size: 10px;
+    }
+
+    .status-right {
+      text-align: left;
     }
   }
 </style>
