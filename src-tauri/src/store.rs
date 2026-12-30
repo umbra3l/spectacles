@@ -279,6 +279,32 @@ impl LibraryStore {
         }
         Ok(entries)
     }
+
+    /// Move a book to a new content hash (after an in-place edit), keeping its progress.
+    pub fn rekey_book(
+        &mut self,
+        old_hash: &str,
+        new_hash: &str,
+        size: u64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let (path, format, added_at): (String, String, i64) = tx.query_row(
+            "SELECT path, format, added_at FROM books WHERE hash = ?1",
+            params![old_hash],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        tx.execute(
+            "INSERT INTO books (hash, path, format, size, added_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![new_hash, path, format, size as i64, added_at],
+        )?;
+        tx.execute(
+            "UPDATE progress SET hash = ?1 WHERE hash = ?2",
+            params![new_hash, old_hash],
+        )?;
+        tx.execute("DELETE FROM books WHERE hash = ?1", params![old_hash])?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn progress_from_row(row: &rusqlite::Row<'_>) -> Result<Progress, rusqlite::Error> {
@@ -567,5 +593,22 @@ mod tests {
         assert_eq!(store.list_books().unwrap()[0].hash, "legacy");
         store.save_progress("legacy", "{}", 0.5, 10).unwrap();
         assert_eq!(store.get_progress("legacy").unwrap().unwrap().percent, 0.5);
+    }
+
+    #[test]
+    fn rekeys_a_book_and_keeps_progress() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("old", "/a.md")], 10).unwrap();
+        store.save_progress("old", "{}", 0.5, 20).unwrap();
+
+        store.rekey_book("old", "new", 99).unwrap();
+
+        assert!(store.get_book("old").unwrap().is_none());
+        let book = store.get_book("new").unwrap().expect("rekeyed book");
+        assert_eq!(book.path, "/a.md");
+        assert_eq!(book.size, 99);
+        assert!(store.get_progress("old").unwrap().is_none());
+        assert_eq!(store.get_progress("new").unwrap().unwrap().percent, 0.5);
+        assert!(store.rekey_book("missing", "x", 1).is_err());
     }
 }

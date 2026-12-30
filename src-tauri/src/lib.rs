@@ -89,6 +89,16 @@ async fn read_text(state: State<'_, AppState>, hash: String) -> Result<String, S
 }
 
 #[tauri::command]
+async fn save_book_text(
+    state: State<'_, AppState>,
+    hash: String,
+    content: String,
+) -> Result<String, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::save_book_text(&db_path, &hash, &content)).await
+}
+
+#[tauri::command]
 async fn read_book_bytes(
     state: State<'_, AppState>,
     hash: String,
@@ -163,7 +173,8 @@ pub fn run() {
             get_progress,
             list_progress,
             read_text,
-            read_book_bytes
+            read_book_bytes,
+            save_book_text
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
