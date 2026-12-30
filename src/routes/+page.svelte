@@ -67,7 +67,6 @@
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let scrollFrame = 0;
-  let lastSelected = $state<LibraryBook | null>(null);
 
   async function refresh() {
     books = await invoke<LibraryBook[]>("list_books");
@@ -282,10 +281,6 @@
   );
 
   $effect(() => {
-    if (selected) lastSelected = selected;
-  });
-
-  $effect(() => {
     if (loading) return;
     if (view === "gallery") {
       for (const book of visible) ensurePreview(book.hash, book.format);
@@ -294,7 +289,11 @@
     }
   });
 
-  const shown = $derived(selected ?? lastSelected);
+  const inProgress = $derived(
+    books
+      .filter((book) => (progress[book.hash] ?? 0) > 0.005)
+      .sort((a, b) => (progress[b.hash] ?? 0) - (progress[a.hash] ?? 0)),
+  );
 </script>
 
 <svelte:head>
@@ -701,43 +700,77 @@
           </div>
         {/if}
 
-        <aside
-          class="detail"
-          class:closed={!selected}
-          aria-label="Book details"
-          aria-hidden={!selected}
-          inert={!selected}
-        >
-          {#if shown}
-            {@const detailPreview = previews[shown.hash]}
-            <div class="detail-inner">
-              <div class="plate" data-format={shown.format}>
-                {#if canHavePreview(shown.format) && detailPreview === undefined}
-                  <span class="skeleton" aria-hidden="true"></span>
-                {:else if detailPreview}
-                  <img src={detailPreview} alt="" decoding="async" />
-                {:else}
-                  <span class="plate-format">{formatFormat(shown.format)}</span>
-                  <span class="plate-initial" aria-hidden="true">
-                    {titleFromPath(shown.path).charAt(0).toUpperCase()}
-                  </span>
+        <aside class="overview" aria-label="Overview">
+          {#key selected?.hash ?? "summary"}
+            <div
+              class="overview-body"
+              in:fade={{ duration: prefersReducedMotion.current ? 0 : 140 }}
+            >
+              {#if selected}
+                {@const detailPreview = previews[selected.hash]}
+                <div class="plate" data-format={selected.format}>
+                  {#if canHavePreview(selected.format) && detailPreview === undefined}
+                    <span class="skeleton" aria-hidden="true"></span>
+                  {:else if detailPreview}
+                    <img src={detailPreview} alt="" decoding="async" />
+                  {:else}
+                    <span class="plate-format">{formatFormat(selected.format)}</span>
+                    <span class="plate-initial" aria-hidden="true">
+                      {titleFromPath(selected.path).charAt(0).toUpperCase()}
+                    </span>
+                  {/if}
+                </div>
+                <h2 class="detail-title">{titleFromPath(selected.path)}</h2>
+                {#if canRead(selected.format)}
+                  <button class="read-button" type="button" onclick={() => openBook(selected)}>
+                    Read <span aria-hidden="true">→</span>
+                  </button>
                 {/if}
-              </div>
-              <h2 class="detail-title">{titleFromPath(shown.path)}</h2>
-              {#if canRead(shown.format)}
-                <button class="read-button" type="button" onclick={() => openBook(shown)}>
-                  Read <span aria-hidden="true">→</span>
-                </button>
+                <dl class="facts">
+                  <div><dt>Format</dt><dd>{formatName(selected.format)}</dd></div>
+                  <div><dt>Size</dt><dd>{formatBytes(selected.size)}</dd></div>
+                  <div><dt>Added</dt><dd>{formatAdded(selected.addedAt)}</dd></div>
+                  <div><dt>Hash</dt><dd class="mono break">{selected.hash.slice(0, 16)}…</dd></div>
+                  <div><dt>Path</dt><dd class="mono break">{selected.path}</dd></div>
+                </dl>
+              {:else}
+                <p class="overview-label">Overview</p>
+                <p class="overview-count">{String(books.length).padStart(2, "0")}</p>
+                <p class="overview-count-label">
+                  {books.length === 1 ? "book" : "books"} · {formatBytes(totalSize)} on this machine
+                </p>
+                <p class="overview-hint">Select a book to see its details here.</p>
+
+                <div class="overview-section">
+                  <p class="overview-label">Formats</p>
+                  {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
+                    <p class="overview-format">
+                      <span class="swatch" data-format={format} aria-hidden="true"></span>{formatName(format)}
+                      <span class="overview-format-count">{counts[format]}</span>
+                    </p>
+                  {/each}
+                </div>
+
+                {#if inProgress.length > 0}
+                  <div class="overview-section">
+                    <p class="overview-label">In progress</p>
+                    {#each inProgress as book (book.hash)}
+                      <button
+                        class="overview-progress"
+                        type="button"
+                        onclick={() => (selectedHash = book.hash)}
+                      >
+                        <span class="overview-progress-title">{titleFromPath(book.path)}</span>
+                        <span class="overview-progress-value">
+                          {formatPercent(progress[book.hash] ?? 0)}
+                        </span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
               {/if}
-              <dl class="facts">
-                <div><dt>Format</dt><dd>{formatName(shown.format)}</dd></div>
-                <div><dt>Size</dt><dd>{formatBytes(shown.size)}</dd></div>
-                <div><dt>Added</dt><dd>{formatAdded(shown.addedAt)}</dd></div>
-                <div><dt>Hash</dt><dd class="mono break">{shown.hash.slice(0, 16)}…</dd></div>
-                <div><dt>Path</dt><dd class="mono break">{shown.path}</dd></div>
-              </dl>
             </div>
-          {/if}
+          {/key}
         </aside>
       {/if}
     </div>
@@ -1671,41 +1704,112 @@
     color: var(--muted);
   }
 
-  /* ---------- Detail inspector (slides in/out) ---------- */
+  /* ---------- Right sidebar: overview ---------- */
 
-  .detail {
+  .overview {
     flex: none;
-    width: 321.5px;
+    width: 340px;
     overflow: hidden;
     border-left: 1.5px solid var(--ink);
-    transition:
-      width 210ms cubic-bezier(0.2, 0.8, 0.2, 1),
-      border-left-width 210ms cubic-bezier(0.2, 0.8, 0.2, 1),
-      border-color 160ms ease;
   }
 
-  .detail.closed {
-    width: 0;
-    border-left-width: 0;
-    border-left-color: transparent;
-  }
-
-  .detail-inner {
-    width: 320px;
+  .overview-body {
+    display: flex;
+    flex-direction: column;
     height: 100%;
     padding: 20px 24px 28px;
     overflow-y: auto;
-    transition:
-      opacity 140ms ease 30ms,
-      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
-  .detail.closed .detail-inner {
-    opacity: 0;
-    transform: translateX(18px);
-    transition:
-      opacity 90ms ease,
-      transform 150ms ease;
+  .overview-label {
+    margin: 0 0 6px;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .overview-count {
+    margin: 0;
+    font-family: var(--f-display);
+    font-weight: 800;
+    font-size: 72px;
+    line-height: 0.8;
+  }
+
+  .overview-count-label {
+    margin: 8px 0 0;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .overview-hint {
+    margin: 18px 0 0;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--muted);
+  }
+
+  .overview-section {
+    margin-top: 22px;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+  }
+
+  .overview-format {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    padding: 5px 0;
+    font-size: 13px;
+  }
+
+  .overview-format-count {
+    margin-left: auto;
+    font-family: var(--f-mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .overview-progress {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    padding: 7px 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    transition: color 110ms ease;
+  }
+
+  .overview-progress:hover {
+    color: var(--field);
+  }
+
+  .overview-progress-title {
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .overview-progress-value {
+    flex: none;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    color: var(--muted);
   }
 
   .plate {
@@ -2157,8 +2261,8 @@
 
   /* ---------- Responsive ---------- */
 
-  @media (max-width: 980px) {
-    .detail {
+  @media (max-width: 1040px) {
+    .overview {
       display: none;
     }
 
