@@ -38,6 +38,21 @@ export function formatFormat(format: string): string {
   return format === "markdown" ? "MD" : format.toUpperCase();
 }
 
+export function formatName(format: string): string {
+  switch (format) {
+    case "epub":
+      return "EPUB";
+    case "pdf":
+      return "PDF";
+    case "markdown":
+      return "Markdown";
+    case "txt":
+      return "Text";
+    default:
+      return format.toUpperCase();
+  }
+}
+
 /** Catalogue-style date: 01 JAN 1970. UTC so the index reads identically everywhere. */
 export function formatAdded(unixSeconds: number): string {
   if (!Number.isFinite(unixSeconds)) return "—";

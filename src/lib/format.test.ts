@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatAdded, formatBytes, formatFormat, titleFromPath } from "./format";
+import { formatAdded, formatBytes, formatFormat, formatName, titleFromPath } from "./format";
 
 describe("titleFromPath", () => {
   it("drops directories and the final extension", () => {
@@ -32,6 +32,14 @@ describe("formatFormat", () => {
     expect(formatFormat("markdown")).toBe("MD");
     expect(formatFormat("epub")).toBe("EPUB");
     expect(formatFormat("pdf")).toBe("PDF");
+  });
+});
+
+describe("formatName", () => {
+  it("gives human labels for sidebar filters", () => {
+    expect(formatName("markdown")).toBe("Markdown");
+    expect(formatName("txt")).toBe("Text");
+    expect(formatName("epub")).toBe("EPUB");
   });
 });
 
