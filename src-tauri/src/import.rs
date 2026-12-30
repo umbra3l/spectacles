@@ -105,6 +105,40 @@ pub fn read_book_bytes(db_path: &Path, hash: &str) -> Result<Vec<u8>, String> {
     std::fs::read(&book.path).map_err(|error| error.to_string())
 }
 
+/// Overwrite a Markdown/text book's file with new content, re-keying it by its new hash.
+pub fn save_book_text(db_path: &Path, hash: &str, content: &str) -> Result<String, String> {
+    if !crate::preview::is_valid_hash(hash) {
+        return Err("invalid book hash".to_string());
+    }
+    if content.len() as u64 > MAX_TEXT_BYTES {
+        return Err("book is too large for the text editor".to_string());
+    }
+    let mut store = LibraryStore::open(db_path).map_err(|error| error.to_string())?;
+    let book = store
+        .get_book(hash)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "book not found".to_string())?;
+    if !matches!(book.format, BookFormat::Markdown | BookFormat::Txt) {
+        return Err("only Markdown and text books can be edited".to_string());
+    }
+    let new_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+    if new_hash != hash
+        && store
+            .get_book(&new_hash)
+            .map_err(|error| error.to_string())?
+            .is_some()
+    {
+        return Err("another book with identical content already exists".to_string());
+    }
+    std::fs::write(&book.path, content.as_bytes()).map_err(|error| error.to_string())?;
+    if new_hash != hash {
+        store
+            .rekey_book(hash, &new_hash, content.len() as u64)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(new_hash)
+}
+
 pub(crate) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

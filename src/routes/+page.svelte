@@ -128,6 +128,11 @@
   let epubReloadTimer: ReturnType<typeof setTimeout> | undefined;
   let readerOptions = $state<ReaderOptions>({ ...DEFAULT_READER_OPTIONS });
   let settingsOpen = $state(false);
+  let editing = $state(false);
+  let draft = $state("");
+  let saving = $state(false);
+  let editError = $state<string | null>(null);
+  let editorEl: HTMLTextAreaElement | undefined = $state();
 
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -239,6 +244,71 @@
         }
       });
     }
+  }
+
+  function startEditing() {
+    if (!reading || reading.format !== "markdown") return;
+    draft = readerText;
+    editError = null;
+    settingsOpen = false;
+    editing = true;
+    void tick().then(() => editorEl?.focus());
+  }
+
+  function cancelEditing() {
+    editing = false;
+    draft = "";
+    editError = null;
+  }
+
+  async function saveEditing() {
+    if (!reading || reading.format !== "markdown" || saving) return;
+    saving = true;
+    editError = null;
+    try {
+      const oldHash = reading.hash;
+      const content = draft;
+      const newHash = await invoke<string>("save_book_text", { hash: oldHash, content });
+      const size = new Blob([content]).size;
+      if (newHash !== oldHash) {
+        books = books.map((book) =>
+          book.hash === oldHash ? { ...book, hash: newHash, size } : book,
+        );
+        if (selectedHash === oldHash) selectedHash = newHash;
+        if (oldHash in progress) {
+          progress[newHash] = progress[oldHash];
+          delete progress[oldHash];
+        }
+      }
+      reading = { ...reading, hash: newHash, size };
+      readerText = content;
+      const rendered = marked.parse(content, { async: false, gfm: true });
+      readerHtml = DOMPurify.sanitize(String(rendered));
+      editing = false;
+      draft = "";
+      await tick();
+      if (readerEl) {
+        const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
+        readerEl.scrollTop = max * readPercent;
+      }
+      await persistProgress(newHash, readPercent, makeScrollLocator(readPercent));
+    } catch (cause) {
+      editError = `Could not save: ${String(cause)}`;
+    } finally {
+      saving = false;
+    }
+  }
+
+  function onEditorKeydown(event: KeyboardEvent) {
+    if (event.key !== "Tab" || !editorEl) return;
+    event.preventDefault();
+    const start = editorEl.selectionStart;
+    const end = editorEl.selectionEnd;
+    draft = `${draft.slice(0, start)}  ${draft.slice(end)}`;
+    void tick().then(() => {
+      if (!editorEl) return;
+      editorEl.selectionStart = editorEl.selectionEnd = start + 2;
+    });
   }
 
   async function persistProgress(hash: string, percent: number, locator: string) {
@@ -635,6 +705,9 @@
     clearTimeout(saveTimer);
     clearTimeout(epubReloadTimer);
     settingsOpen = false;
+    editing = false;
+    draft = "";
+    editError = null;
     epubBuffer = undefined;
     teardownPdf();
     teardownEpub();
@@ -688,6 +761,9 @@
     cancelAnimationFrame(scrollFrame);
     clearTimeout(epubReloadTimer);
     settingsOpen = false;
+    editing = false;
+    draft = "";
+    editError = null;
     epubBuffer = undefined;
     teardownPdf();
     teardownEpub();
@@ -699,7 +775,7 @@
   }
 
   function onReaderScroll() {
-    if (!reading) return;
+    if (!reading || editing) return;
     cancelAnimationFrame(scrollFrame);
     if (reading.format === "pdf") {
       if (readerOptions.mode !== "scroll") return;
@@ -803,6 +879,16 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
+    if (editing) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        cancelEditing();
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        void saveEditing();
+      }
+      return;
+    }
     if (event.key === "Escape") {
       if (settingsOpen) {
         settingsOpen = false;
@@ -882,7 +968,7 @@
         <span class="reader-name">{titleFromPath(reading.path)}</span>
         <span class="reader-meta">{formatName(reading.format)} · {formatBytes(reading.size)}</span>
       </div>
-      {#if reading.format === "pdf" || (reading.format === "epub" && readerOptions.mode === "paged")}
+      {#if !editing && (reading.format === "pdf" || (reading.format === "epub" && readerOptions.mode === "paged"))}
         <div class="page-controls">
           <button
             class="step-button"
@@ -911,23 +997,45 @@
           </button>
         </div>
       {/if}
-      <button
-        class="step-button"
-        class:active={settingsOpen}
-        type="button"
-        onclick={() => (settingsOpen = !settingsOpen)}
-        aria-label="Reading options"
-        aria-expanded={settingsOpen}
-        title="Reading options"
-      >
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-          <path d="M2 4.5h7M12 4.5h2M2 8h2M7 8h7M2 11.5h5M10 11.5h4"></path>
-          <circle cx="10.5" cy="4.5" r="1.5"></circle>
-          <circle cx="5.5" cy="8" r="1.5"></circle>
-          <circle cx="8.5" cy="11.5" r="1.5"></circle>
-        </svg>
-      </button>
-      <span class="reader-percent">{formatPercent(readPercent)}</span>
+      {#if !editing}
+        <button
+          class="step-button"
+          class:active={settingsOpen}
+          type="button"
+          onclick={() => (settingsOpen = !settingsOpen)}
+          aria-label="Reading options"
+          aria-expanded={settingsOpen}
+          title="Reading options"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <path d="M2 4.5h7M12 4.5h2M2 8h2M7 8h7M2 11.5h5M10 11.5h4"></path>
+            <circle cx="10.5" cy="4.5" r="1.5"></circle>
+            <circle cx="5.5" cy="8" r="1.5"></circle>
+            <circle cx="8.5" cy="11.5" r="1.5"></circle>
+          </svg>
+        </button>
+      {/if}
+      {#if reading.format === "markdown" && !editing}
+        <button class="edit-button" type="button" onclick={startEditing} title="Edit Markdown">
+          Edit
+        </button>
+      {/if}
+      {#if editing}
+        <button
+          class="edit-button primary"
+          type="button"
+          onclick={() => void saveEditing()}
+          disabled={saving}
+        >
+          {saving ? "Saving…" : "Save"}
+        </button>
+        <button class="edit-button" type="button" onclick={cancelEditing} disabled={saving}>
+          Cancel
+        </button>
+      {/if}
+      {#if !editing}
+        <span class="reader-percent">{formatPercent(readPercent)}</span>
+      {/if}
     </header>
 
     {#if settingsOpen}
@@ -1043,10 +1151,26 @@
               </div>
             {/if}
           {:else if reading.format === "markdown"}
-            <article
-              class="prose"
-              style="font-size: {(18 * readerOptions.fontSize) / 100}px"
-            >{@html readerHtml}</article>
+            {#if editing}
+              <div class="editor-wrap">
+                {#if editError}
+                  <p class="editor-error" role="alert">{editError}</p>
+                {/if}
+                <textarea
+                  class="md-editor"
+                  bind:this={editorEl}
+                  bind:value={draft}
+                  spellcheck="false"
+                  aria-label="Markdown source"
+                  onkeydown={onEditorKeydown}
+                ></textarea>
+              </div>
+            {:else}
+              <article
+                class="prose"
+                style="font-size: {(18 * readerOptions.fontSize) / 100}px"
+              >{@html readerHtml}</article>
+            {/if}
           {:else}
             <div
               class="prose plain-text"
@@ -3304,6 +3428,92 @@
 
   .plain-text {
     white-space: pre-wrap;
+  }
+
+  .edit-button {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    height: 32px;
+    padding: 0 12px;
+    border: 1.5px solid var(--ink);
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--f-mono);
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition:
+      background 130ms ease,
+      color 130ms ease,
+      border-color 130ms ease,
+      transform 80ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .edit-button:hover:not(:disabled) {
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .edit-button:active:not(:disabled) {
+    transform: scale(0.96);
+  }
+
+  .edit-button.primary {
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .edit-button.primary:hover:not(:disabled) {
+    border-color: var(--field);
+    background: var(--field);
+    color: var(--on-field);
+  }
+
+  .edit-button:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .editor-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-width: 920px;
+    margin: 0 auto;
+  }
+
+  .editor-error {
+    margin: 0;
+    font-family: var(--f-mono);
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--danger);
+  }
+
+  .md-editor {
+    width: 100%;
+    min-height: calc(100dvh - 210px);
+    padding: 18px 20px;
+    border: 1.5px solid var(--ink);
+    border-radius: 0;
+    background: var(--surface);
+    color: var(--ink);
+    font-family: var(--f-mono);
+    font-size: 13px;
+    line-height: 1.7;
+    resize: vertical;
+    tab-size: 2;
+  }
+
+  .md-editor:focus-visible {
+    outline: 2px solid var(--field);
+    outline-offset: -1px;
+    box-shadow: none;
   }
 
   .reader-progress {
