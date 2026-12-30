@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { formatPercent, makeScrollLocator, parseScrollRatio, scrollRatio } from "./reader";
+import {
+  formatPercent,
+  makePdfLocator,
+  makeScrollLocator,
+  parsePdfPage,
+  parseScrollRatio,
+  scrollRatio,
+} from "./reader";
 
 describe("scrollRatio", () => {
   it("is 0 when there is nothing to scroll", () => {
@@ -38,5 +45,22 @@ describe("formatPercent", () => {
     expect(formatPercent(0.425)).toBe("43%");
     expect(formatPercent(1)).toBe("100%");
     expect(formatPercent(3)).toBe("100%");
+  });
+});
+
+describe("pdf locators", () => {
+  it("round-trips a clamped page number", () => {
+    expect(makePdfLocator(12, 300)).toBe('{"kind":"page","page":12,"total":300}');
+    expect(parsePdfPage(makePdfLocator(12, 300), 0, 300)).toBe(12);
+    expect(parsePdfPage('{"kind":"page","page":999}', 0, 300)).toBe(300);
+    expect(parsePdfPage('{"kind":"page","page":0}', 0, 300)).toBe(1);
+  });
+
+  it("falls back to percent when the locator is missing or foreign", () => {
+    expect(parsePdfPage(null, 0.5, 200)).toBe(100);
+    expect(parsePdfPage("{}", 1, 200)).toBe(200);
+    expect(parsePdfPage('{"kind":"scroll","ratio":0.2}', 0.5, 200)).toBe(100);
+    expect(parsePdfPage("garbage", 0.5, 200)).toBe(100);
+    expect(parsePdfPage(null, Number.NaN, 200)).toBe(1);
   });
 });

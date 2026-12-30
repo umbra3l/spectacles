@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use spectacles_lib::import::{import_directory_at, list_library, read_book_text};
+use spectacles_lib::import::{import_directory_at, list_library, read_book_bytes, read_book_text};
 use tempfile::TempDir;
 
 fn temp() -> TempDir {
@@ -60,4 +60,34 @@ fn invalid_utf8_text_is_read_lossily() {
     assert!(text.starts_with("fo"));
     assert!(text.ends_with('o'));
     assert!(text.contains('\u{FFFD}'));
+}
+
+#[test]
+fn reads_pdf_and_epub_bytes() {
+    let dir = temp();
+    let library = dir.path().join("books");
+    write(&library, "paper.pdf", b"%PDF-1.4 bytes");
+    write(&library, "book.epub", b"PK\x03\x04 epub bytes");
+    write(&library, "notes.md", b"# text");
+    let db = dir.path().join("library.db");
+    import_directory_at(&db, &library, 1).unwrap();
+    let books = list_library(&db).unwrap();
+    let pdf = books
+        .iter()
+        .find(|b| b.path.ends_with("paper.pdf"))
+        .unwrap();
+    let epub = books
+        .iter()
+        .find(|b| b.path.ends_with("book.epub"))
+        .unwrap();
+    let md = books.iter().find(|b| b.path.ends_with("notes.md")).unwrap();
+
+    assert_eq!(read_book_bytes(&db, &pdf.hash).unwrap(), b"%PDF-1.4 bytes");
+    assert_eq!(
+        read_book_bytes(&db, &epub.hash).unwrap(),
+        b"PK\x03\x04 epub bytes"
+    );
+    assert!(read_book_bytes(&db, &md.hash).is_err());
+    assert!(read_book_bytes(&db, &"f".repeat(64)).is_err());
+    assert!(read_book_bytes(&db, "not-a-hash").is_err());
 }

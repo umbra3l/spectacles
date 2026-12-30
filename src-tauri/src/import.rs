@@ -83,6 +83,28 @@ pub fn read_book_text(db_path: &Path, hash: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+const MAX_BOOK_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Read the raw bytes of a PDF or EPUB book for its renderer.
+pub fn read_book_bytes(db_path: &Path, hash: &str) -> Result<Vec<u8>, String> {
+    if !crate::preview::is_valid_hash(hash) {
+        return Err("invalid book hash".to_string());
+    }
+    let book = LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .get_book(hash)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "book not found".to_string())?;
+    if !matches!(book.format, BookFormat::Pdf | BookFormat::Epub) {
+        return Err("binary reader only supports PDF and EPUB".to_string());
+    }
+    let metadata = std::fs::metadata(&book.path).map_err(|error| error.to_string())?;
+    if metadata.len() > MAX_BOOK_BYTES {
+        return Err("book is too large for the in-memory reader".to_string());
+    }
+    std::fs::read(&book.path).map_err(|error| error.to_string())
+}
+
 pub(crate) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -31,3 +31,32 @@ export function parseScrollRatio(locator: string | null | undefined, fallback = 
 export function formatPercent(ratio: number): string {
   return `${Math.round(clamp01(ratio) * 100)}%`;
 }
+
+export function makePdfLocator(page: number, totalPages: number): string {
+  const total = Math.max(1, Math.round(totalPages));
+  const clamped = Math.min(total, Math.max(1, Math.round(page)));
+  return JSON.stringify({ kind: "page", page: clamped, total });
+}
+
+export function parsePdfPage(
+  locator: string | null | undefined,
+  fallbackPercent: number,
+  totalPages: number,
+): number {
+  const total = Math.max(1, Math.floor(totalPages));
+  if (locator) {
+    try {
+      const parsed: unknown = JSON.parse(locator);
+      if (parsed && typeof parsed === "object" && (parsed as { kind?: unknown }).kind === "page") {
+        const page = (parsed as { page?: unknown }).page;
+        if (typeof page === "number" && Number.isFinite(page)) {
+          return Math.min(total, Math.max(1, Math.round(page)));
+        }
+      }
+    } catch {
+      // fall through to the stored percent
+    }
+  }
+  const ratio = Number.isFinite(fallbackPercent) ? Math.min(1, Math.max(0, fallbackPercent)) : 0;
+  return Math.min(total, Math.max(1, Math.round(ratio * total) || 1));
+}
