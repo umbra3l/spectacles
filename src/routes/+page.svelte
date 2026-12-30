@@ -3,7 +3,14 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import DOMPurify from "dompurify";
   import { marked } from "marked";
-  import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
+  import type {
+    PageViewport,
+    PDFDocumentLoadingTask,
+    PDFDocumentProxy,
+    PDFPageProxy,
+    RenderTask,
+    TextLayer,
+  } from "pdfjs-dist";
   import { onDestroy, onMount, tick } from "svelte";
   import { flip } from "svelte/animate";
   import { prefersReducedMotion } from "svelte/motion";
@@ -103,6 +110,10 @@
   let pdfScrollRendered: boolean[] = [];
   let pdfScrollBusy: boolean[] = [];
   let pdfScrollSeq = 0;
+  let pdfJs: typeof import("pdfjs-dist") | undefined;
+  let pdfTextLayer: TextLayer | undefined;
+  let pdfTextLayerHost: HTMLDivElement | undefined = $state();
+  let pdfScrollTextLayers: TextLayer[] = [];
   let pdfPages = $state(0);
   let pdfPage = $state(1);
   let pdfDoc: PDFDocumentProxy | undefined;
@@ -270,6 +281,9 @@
     teardownPdfScroll();
     pdfRenderTask?.cancel();
     pdfRenderTask = undefined;
+    pdfTextLayer?.cancel();
+    pdfTextLayer = undefined;
+    if (pdfTextLayerHost) pdfTextLayerHost.replaceChildren();
     if (pdfLoadingTask) {
       void pdfLoadingTask.destroy();
       pdfLoadingTask = undefined;
@@ -288,16 +302,17 @@
     if (sequence !== renderSeq) return;
     const canvas = pdfCanvas;
     if (!canvas) return;
-    const stage = canvas.parentElement;
-    const available = Math.max(240, Math.min(stage?.clientWidth ?? 760, 920));
+    const stage = canvas.closest(".pdf-stage") ?? canvas.parentElement;
+    const available = Math.max(240, Math.min((stage as HTMLElement | null)?.clientWidth ?? 760, 920));
     const base = page.getViewport({ scale: 1 });
     const scale = available / base.width;
     const dpr = window.devicePixelRatio || 1;
+    const cssViewport = page.getViewport({ scale });
     const viewport = page.getViewport({ scale: scale * dpr });
     canvas.width = Math.max(1, Math.floor(viewport.width));
     canvas.height = Math.max(1, Math.floor(viewport.height));
-    canvas.style.width = `${Math.floor(viewport.width / dpr)}px`;
-    canvas.style.height = `${Math.floor(viewport.height / dpr)}px`;
+    canvas.style.width = `${Math.floor(cssViewport.width)}px`;
+    canvas.style.height = `${Math.floor(cssViewport.height)}px`;
     const task = page.render({ canvas, viewport });
     pdfRenderTask = task;
     try {
@@ -305,10 +320,22 @@
     } catch (error) {
       if ((error as { name?: string })?.name !== "RenderingCancelledException") throw error;
     }
+    if (sequence !== renderSeq) return;
+    const host = pdfTextLayerHost;
+    if (host) {
+      pdfTextLayer?.cancel();
+      pdfTextLayer = undefined;
+      host.replaceChildren();
+      host.style.width = `${Math.floor(cssViewport.width)}px`;
+      host.style.height = `${Math.floor(cssViewport.height)}px`;
+      pdfTextLayer = await renderPdfTextLayer(page, cssViewport, host);
+    }
   }
 
   function teardownPdfScroll() {
     pdfScrollSeq += 1;
+    for (const layer of pdfScrollTextLayers) layer.cancel();
+    pdfScrollTextLayers = [];
     pdfScrollObserver?.disconnect();
     pdfScrollObserver = undefined;
     pdfScrollShells = [];
@@ -316,6 +343,26 @@
     pdfScrollRendered = [];
     pdfScrollBusy = [];
     if (pdfScrollHost) pdfScrollHost.replaceChildren();
+  }
+
+  async function renderPdfTextLayer(
+    page: PDFPageProxy,
+    viewport: PageViewport,
+    host: HTMLElement,
+  ): Promise<TextLayer | undefined> {
+    const library = pdfJs;
+    if (!library) return undefined;
+    const layer = new library.TextLayer({
+      textContentSource: page.streamTextContent({ includeMarkedContent: true }),
+      container: host,
+      viewport,
+    });
+    try {
+      await layer.render();
+    } catch {
+      // layer cancelled because the page changed
+    }
+    return layer;
   }
 
   async function renderPdfScrollPage(index: number) {
@@ -345,6 +392,17 @@
       await task.promise;
       if (seq !== pdfScrollSeq) return;
       pdfScrollRendered[index] = true;
+      const cssViewport = page.getViewport({ scale });
+      let textHost = shell.querySelector<HTMLElement>(":scope > .textLayer");
+      if (!textHost) {
+        textHost = document.createElement("div");
+        textHost.className = "textLayer";
+        textHost.style.width = `${Math.floor(cssViewport.width)}px`;
+        textHost.style.height = `${Math.floor(cssViewport.height)}px`;
+        shell.append(textHost);
+      }
+      const layer = await renderPdfTextLayer(page, cssViewport, textHost);
+      if (layer && seq === pdfScrollSeq) pdfScrollTextLayers.push(layer);
     } catch (error) {
       if ((error as { name?: string })?.name !== "RenderingCancelledException") {
         // Leave the placeholder; the observer retries when it re-enters the viewport.
@@ -454,6 +512,7 @@
       void loadingTask.destroy();
       return;
     }
+    pdfJs = pdfjs;
     pdfLoadingTask = loadingTask;
     pdfDoc = doc;
     pdfPages = doc.numPages;
@@ -977,7 +1036,10 @@
               <div class="pdf-scroll" bind:this={pdfScrollHost}></div>
             {:else}
               <div class="pdf-stage">
-                <canvas bind:this={pdfCanvas}></canvas>
+                <div class="pdf-page">
+                  <canvas bind:this={pdfCanvas}></canvas>
+                  <div class="textLayer" bind:this={pdfTextLayerHost}></div>
+                </div>
               </div>
             {/if}
           {:else if reading.format === "markdown"}
@@ -3002,12 +3064,43 @@
     justify-content: center;
   }
 
-  .pdf-stage canvas {
-    display: block;
+  .pdf-page {
+    position: relative;
     border: 1px solid var(--line);
     background: #fff;
     box-shadow: 0 18px 40px -32px color-mix(in srgb, var(--ink) 70%, transparent);
     animation: preview-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .pdf-page canvas {
+    display: block;
+    border: 0;
+    background: #fff;
+  }
+
+  :global(.textLayer) {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 2;
+    overflow: clip;
+    line-height: 1;
+    text-align: initial;
+    text-size-adjust: none;
+    forced-color-adjust: none;
+    transform-origin: 0 0;
+  }
+
+  :global(.textLayer) :is(span, br) {
+    position: absolute;
+    color: transparent;
+    white-space: pre;
+    cursor: text;
+    transform-origin: 0% 0%;
+  }
+
+  :global(.textLayer) ::selection {
+    background: color-mix(in srgb, var(--field) 32%, transparent);
   }
 
   .pdf-scroll {
