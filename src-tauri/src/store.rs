@@ -51,6 +51,7 @@ impl From<rusqlite::Error> for StoreError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StoredBook {
     pub hash: String,
     pub path: String,
@@ -60,6 +61,7 @@ pub struct StoredBook {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportSummary {
     pub scanned: usize,
     pub imported: usize,

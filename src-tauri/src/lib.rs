@@ -14,12 +14,6 @@ struct AppState {
     db_path: Arc<std::path::PathBuf>,
 }
 
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
 #[tauri::command]
 async fn import_directory(
     state: State<'_, AppState>,
@@ -52,6 +46,7 @@ where
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
@@ -62,11 +57,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            greet,
-            import_directory,
-            list_books
-        ])
+        .invoke_handler(tauri::generate_handler![import_directory, list_books])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
