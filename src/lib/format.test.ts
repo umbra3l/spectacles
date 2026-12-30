@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatBytes, formatFormat, titleFromPath } from "./format";
+import { formatAdded, formatBytes, formatFormat, titleFromPath } from "./format";
 
 describe("titleFromPath", () => {
   it("drops directories and the final extension", () => {
@@ -32,5 +32,16 @@ describe("formatFormat", () => {
     expect(formatFormat("markdown")).toBe("MD");
     expect(formatFormat("epub")).toBe("EPUB");
     expect(formatFormat("pdf")).toBe("PDF");
+  });
+});
+
+describe("formatAdded", () => {
+  it("prints a catalogue date in UTC", () => {
+    expect(formatAdded(0)).toBe("01 JAN 1970");
+    expect(formatAdded(1767225600)).toBe("01 JAN 2026");
+  });
+
+  it("rejects nonsense", () => {
+    expect(formatAdded(Number.NaN)).toBe("—");
   });
 });
