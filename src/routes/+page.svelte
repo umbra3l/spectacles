@@ -6,6 +6,7 @@
   import { prefersReducedMotion } from "svelte/motion";
   import { fade, fly } from "svelte/transition";
   import { formatAdded, formatBytes, formatFormat, formatName, titleFromPath } from "$lib/format";
+  import { canHavePreview, ensurePreview, previews } from "$lib/previews.svelte";
   import {
     filterBooks,
     formatCounts,
@@ -21,8 +22,11 @@
     alreadyPresent: number;
   }
 
+  type ViewMode = "gallery" | "list";
+
   const FORMAT_ORDER: LibraryBook["format"][] = ["epub", "pdf", "markdown", "txt"];
   const SIDEBAR_KEY = "spectacles.sidebar-collapsed";
+  const VIEW_KEY = "spectacles.view";
 
   let books = $state<LibraryBook[]>([]);
   let loading = $state(true);
@@ -35,6 +39,7 @@
   let sortMode = $state<SortMode>("newest");
   let selectedHash = $state<string | null>(null);
   let sidebarCollapsed = $state(false);
+  let view = $state<ViewMode>("gallery");
 
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let lastSelected = $state<LibraryBook | null>(null);
@@ -48,6 +53,12 @@
       sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
     } catch {
       // localStorage unavailable; keep the default expanded state
+    }
+    try {
+      const storedView = localStorage.getItem(VIEW_KEY);
+      if (storedView === "list" || storedView === "gallery") view = storedView;
+    } catch {
+      // keep the default gallery view
     }
     try {
       await refresh();
@@ -76,6 +87,15 @@
     sidebarCollapsed = !sidebarCollapsed;
     try {
       localStorage.setItem(SIDEBAR_KEY, sidebarCollapsed ? "1" : "0");
+    } catch {
+      // ignore persistence failures
+    }
+  }
+
+  function setView(next: ViewMode) {
+    view = next;
+    try {
+      localStorage.setItem(VIEW_KEY, next);
     } catch {
       // ignore persistence failures
     }
@@ -145,6 +165,15 @@
 
   $effect(() => {
     if (selected) lastSelected = selected;
+  });
+
+  $effect(() => {
+    if (loading) return;
+    if (view === "gallery") {
+      for (const book of visible) ensurePreview(book.hash, book.format);
+    } else if (selected) {
+      ensurePreview(selected.hash, selected.format);
+    }
   });
 
   const shown = $derived(selected ?? lastSelected);
@@ -320,6 +349,38 @@
       </div>
 
       <div class="controls">
+        <div class="view-switch" role="group" aria-label="Library view">
+          <button
+            class="view-button"
+            class:active={view === "gallery"}
+            type="button"
+            aria-label="Gallery view"
+            aria-pressed={view === "gallery"}
+            title="Gallery"
+            onclick={() => setView("gallery")}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <rect x="2" y="2" width="5" height="5"></rect>
+              <rect x="9" y="2" width="5" height="5"></rect>
+              <rect x="2" y="9" width="5" height="5"></rect>
+              <rect x="9" y="9" width="5" height="5"></rect>
+            </svg>
+          </button>
+          <button
+            class="view-button"
+            class:active={view === "list"}
+            type="button"
+            aria-label="List view"
+            aria-pressed={view === "list"}
+            title="List"
+            onclick={() => setView("list")}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <path d="M2 3.5h2M6.5 3.5h7.5M2 8h2M6.5 8h7.5M2 12.5h2M6.5 12.5h7.5"></path>
+            </svg>
+          </button>
+        </div>
+
         <label class="search">
           <span class="sr-only">Search books</span>
           <input type="search" placeholder="Search titles" bind:value={query} />
@@ -378,57 +439,111 @@
           </aside>
         </div>
       {:else}
-        <div class="list-pane">
-          <div class="columns" aria-hidden="true">
-            <span>№</span>
-            <span>Title</span>
-            <span>Format</span>
-            <span>Size</span>
-            <span>Added</span>
-          </div>
-
-          {#if visible.length === 0}
-            <div
-              class="no-matches"
-              in:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
-            >
-              <p>No books match{query.trim() ? ` “${query.trim()}”` : ""}.</p>
-              <button class="text-action" type="button" onclick={clearFilters}>Clear filters</button>
-            </div>
-          {:else}
-            <ul class="rows">
-              {#each visible as book, index (book.hash)}
-                <li
-                  in:fly={{
-                    y: prefersReducedMotion.current ? 0 : 7,
-                    duration: prefersReducedMotion.current ? 0 : 170,
-                    delay: prefersReducedMotion.current ? 0 : Math.min(index, 8) * 15,
-                  }}
-                  animate:flip={{ duration: prefersReducedMotion.current ? 0 : 170 }}
-                >
-                  <button
-                    class="row"
-                    class:selected={selectedHash === book.hash}
-                    type="button"
-                    aria-pressed={selectedHash === book.hash}
-                    title={book.path}
-                    onclick={() => (selectedHash = selectedHash === book.hash ? null : book.hash)}
+        {#if view === "gallery"}
+          <div
+            class="gallery-pane"
+            in:fade={{ duration: prefersReducedMotion.current ? 0 : 130 }}
+          >
+            {#if visible.length === 0}
+              <div class="no-matches">
+                <p>No books match{query.trim() ? ` “${query.trim()}”` : ""}.</p>
+                <button class="text-action" type="button" onclick={clearFilters}>Clear filters</button>
+              </div>
+            {:else}
+              <ul class="gallery">
+                {#each visible as book, index (book.hash)}
+                  {@const preview = previews[book.hash]}
+                  <li
+                    in:fly={{
+                      y: prefersReducedMotion.current ? 0 : 10,
+                      duration: prefersReducedMotion.current ? 0 : 160,
+                      delay: prefersReducedMotion.current ? 0 : Math.min(index, 10) * 12,
+                    }}
+                    animate:flip={{ duration: prefersReducedMotion.current ? 0 : 160 }}
                   >
-                    <span class="num">{String(index + 1).padStart(2, "0")}</span>
-                    <span class="row-title">{titleFromPath(book.path)}</span>
-                    <span class="row-format">
-                      <span class="swatch" data-format={book.format} aria-hidden="true"></span>{formatFormat(
-                        book.format,
-                      )}
-                    </span>
-                    <span class="size">{formatBytes(book.size)}</span>
-                    <span class="added">{formatAdded(book.addedAt)}</span>
-                  </button>
-                </li>
-              {/each}
-            </ul>
-          {/if}
-        </div>
+                    <button
+                      class="tile"
+                      class:selected={selectedHash === book.hash}
+                      type="button"
+                      aria-pressed={selectedHash === book.hash}
+                      title={book.path}
+                      onclick={() => (selectedHash = selectedHash === book.hash ? null : book.hash)}
+                    >
+                      <span class="tile-cover" data-format={book.format}>
+                        {#if canHavePreview(book.format) && preview === undefined}
+                          <span class="skeleton" aria-hidden="true"></span>
+                        {:else if preview}
+                          <img src={preview} alt="" loading="lazy" decoding="async" />
+                        {:else}
+                          <span class="tile-format">{formatFormat(book.format)}</span>
+                          <span class="tile-initial" aria-hidden="true">
+                            {titleFromPath(book.path).charAt(0).toUpperCase()}
+                          </span>
+                        {/if}
+                      </span>
+                      <span class="tile-title">{titleFromPath(book.path)}</span>
+                      <span class="tile-meta">
+                        {formatFormat(book.format)} · {formatBytes(book.size)}
+                      </span>
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {:else}
+          <div
+            class="list-pane"
+            in:fade={{ duration: prefersReducedMotion.current ? 0 : 130 }}
+          >
+            <div class="columns" aria-hidden="true">
+              <span>№</span>
+              <span>Title</span>
+              <span>Format</span>
+              <span>Size</span>
+              <span>Added</span>
+            </div>
+
+            {#if visible.length === 0}
+              <div class="no-matches">
+                <p>No books match{query.trim() ? ` “${query.trim()}”` : ""}.</p>
+                <button class="text-action" type="button" onclick={clearFilters}>Clear filters</button>
+              </div>
+            {:else}
+              <ul class="rows">
+                {#each visible as book, index (book.hash)}
+                  <li
+                    in:fly={{
+                      y: prefersReducedMotion.current ? 0 : 5,
+                      duration: prefersReducedMotion.current ? 0 : 140,
+                      delay: prefersReducedMotion.current ? 0 : Math.min(index, 6) * 10,
+                    }}
+                    animate:flip={{ duration: prefersReducedMotion.current ? 0 : 140 }}
+                  >
+                    <button
+                      class="row"
+                      class:selected={selectedHash === book.hash}
+                      type="button"
+                      aria-pressed={selectedHash === book.hash}
+                      title={book.path}
+                      onclick={() => (selectedHash = selectedHash === book.hash ? null : book.hash)}
+                    >
+                      <span class="num">{String(index + 1).padStart(2, "0")}</span>
+                      <span class="row-title">{titleFromPath(book.path)}</span>
+                      <span class="row-format">
+                        <span class="swatch" data-format={book.format} aria-hidden="true"></span>{formatFormat(
+                          book.format,
+                        )}
+                      </span>
+                      <span class="size">{formatBytes(book.size)}</span>
+                      <span class="added">{formatAdded(book.addedAt)}</span>
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {/if}
 
         <aside
           class="detail"
@@ -438,10 +553,19 @@
           inert={!selected}
         >
           {#if shown}
+            {@const detailPreview = previews[shown.hash]}
             <div class="detail-inner">
-              <div class="plate" data-format={shown.format} aria-hidden="true">
-                <span class="plate-format">{formatFormat(shown.format)}</span>
-                <span class="plate-initial">{titleFromPath(shown.path).charAt(0).toUpperCase()}</span>
+              <div class="plate" data-format={shown.format}>
+                {#if canHavePreview(shown.format) && detailPreview === undefined}
+                  <span class="skeleton" aria-hidden="true"></span>
+                {:else if detailPreview}
+                  <img src={detailPreview} alt="" decoding="async" />
+                {:else}
+                  <span class="plate-format">{formatFormat(shown.format)}</span>
+                  <span class="plate-initial" aria-hidden="true">
+                    {titleFromPath(shown.path).charAt(0).toUpperCase()}
+                  </span>
+                {/if}
               </div>
               <h2 class="detail-title">{titleFromPath(shown.path)}</h2>
               <dl class="facts">
@@ -494,7 +618,7 @@
     overflow: hidden;
     background: var(--surface);
     box-shadow: inset -1.5px 0 0 var(--ink);
-    transition: width 240ms cubic-bezier(0.32, 0.72, 0, 1);
+    transition: width 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   .sidebar.collapsed {
@@ -508,8 +632,8 @@
     height: 100%;
     min-height: 0;
     transition:
-      opacity 130ms ease,
-      transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+      opacity 110ms ease,
+      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   .sidebar.collapsed .sidebar-expanded {
@@ -531,8 +655,8 @@
     pointer-events: none;
     transform: translateX(10px);
     transition:
-      opacity 130ms ease,
-      transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+      opacity 120ms ease,
+      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   .sidebar.collapsed .sidebar-rail {
@@ -540,8 +664,8 @@
     pointer-events: auto;
     transform: translateX(0);
     transition:
-      opacity 160ms ease 70ms,
-      transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+      opacity 140ms ease 50ms,
+      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   .rail-brand {
@@ -821,6 +945,44 @@
     justify-content: flex-end;
     gap: 8px;
     flex-wrap: wrap;
+  }
+
+  .view-switch {
+    display: inline-flex;
+    border: 1px solid var(--line);
+    transition: border-color 120ms ease;
+  }
+
+  .view-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 30px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    transition:
+      background 120ms ease,
+      color 120ms ease,
+      transform 80ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .view-button:hover {
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+    color: var(--ink);
+  }
+
+  .view-button.active {
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .view-button:active {
+    transform: scale(0.92);
   }
 
   .search input {
@@ -1178,6 +1340,174 @@
     cursor: pointer;
   }
 
+  /* ---------- Gallery pane ---------- */
+
+  .gallery-pane {
+    flex: 1;
+    min-width: 0;
+    padding: 20px clamp(16px, 2.4vw, 28px) 28px;
+    overflow-y: auto;
+  }
+
+  .gallery {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
+    gap: clamp(16px, 2vw, 26px) clamp(14px, 1.8vw, 24px);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    align-content: start;
+  }
+
+  .tile {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .tile-cover {
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    aspect-ratio: 2 / 3;
+    width: 100%;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    transition:
+      transform 170ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      box-shadow 170ms ease,
+      border-color 130ms ease;
+  }
+
+  .tile-cover[data-format="epub"] {
+    border-color: transparent;
+    background: var(--field);
+    color: var(--on-field);
+  }
+
+  .tile-cover[data-format="pdf"] {
+    border-color: transparent;
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .tile:hover .tile-cover {
+    transform: translateY(-3px);
+    border-color: color-mix(in srgb, var(--ink) 35%, transparent);
+    box-shadow: 0 16px 30px -24px color-mix(in srgb, var(--ink) 65%, transparent);
+  }
+
+  .tile:active .tile-cover {
+    transform: translateY(-1px) scale(0.995);
+  }
+
+  .tile.selected .tile-cover {
+    border-color: var(--field);
+    box-shadow: 0 0 0 1.5px var(--field);
+  }
+
+  .tile.selected .tile-title {
+    color: var(--field);
+  }
+
+  .tile-cover img,
+  .plate img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    background: var(--surface);
+    object-fit: contain;
+    animation: preview-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  @keyframes preview-in {
+    from {
+      opacity: 0;
+      transform: scale(1.025);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  .skeleton {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      100deg,
+      color-mix(in srgb, var(--ink) 5%, transparent) 30%,
+      color-mix(in srgb, var(--ink) 11%, transparent) 45%,
+      color-mix(in srgb, var(--ink) 5%, transparent) 60%
+    );
+    background-size: 220% 100%;
+    animation: shimmer 1.05s linear infinite;
+  }
+
+  @keyframes shimmer {
+    from {
+      background-position: 130% 0;
+    }
+    to {
+      background-position: -110% 0;
+    }
+  }
+
+  .tile-format {
+    position: relative;
+    padding: 10px 11px;
+    font-family: var(--f-mono);
+    font-size: 9px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+  }
+
+  .tile-initial {
+    position: absolute;
+    top: -4px;
+    right: 6px;
+    font-family: var(--f-display);
+    font-weight: 800;
+    font-size: 84px;
+    line-height: 0.8;
+    opacity: 0.16;
+    user-select: none;
+  }
+
+  .tile-cover[data-format="pdf"] .tile-initial {
+    opacity: 0.22;
+  }
+
+  .tile-title {
+    display: -webkit-box;
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.3;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow-wrap: anywhere;
+    transition: color 120ms ease;
+  }
+
+  .tile-meta {
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
   /* ---------- Detail inspector (slides in/out) ---------- */
 
   .detail {
@@ -1186,9 +1516,9 @@
     overflow: hidden;
     border-left: 1.5px solid var(--ink);
     transition:
-      width 240ms cubic-bezier(0.32, 0.72, 0, 1),
-      border-left-width 240ms cubic-bezier(0.32, 0.72, 0, 1),
-      border-color 180ms ease;
+      width 210ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      border-left-width 210ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      border-color 160ms ease;
   }
 
   .detail.closed {
@@ -1203,23 +1533,23 @@
     padding: 20px 24px 28px;
     overflow-y: auto;
     transition:
-      opacity 170ms ease 40ms,
-      transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+      opacity 140ms ease 30ms,
+      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   .detail.closed .detail-inner {
     opacity: 0;
     transform: translateX(18px);
     transition:
-      opacity 110ms ease,
-      transform 180ms ease;
+      opacity 90ms ease,
+      transform 150ms ease;
   }
 
   .plate {
     position: relative;
     display: flex;
     align-items: flex-end;
-    aspect-ratio: 4 / 3;
+    aspect-ratio: 3 / 4;
     margin-bottom: 16px;
     padding: 12px;
     overflow: hidden;
@@ -1428,6 +1758,12 @@
       width: 100%;
       animation: none;
       opacity: 0.5;
+    }
+
+    .skeleton,
+    .tile-cover img,
+    .plate img {
+      animation: none;
     }
   }
 </style>
