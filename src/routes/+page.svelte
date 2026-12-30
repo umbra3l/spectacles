@@ -3325,60 +3325,6 @@
     background: #fff;
   }
 
-  :global(.textLayer) {
-    position: absolute;
-    inset: 0;
-    z-index: 2;
-    overflow: clip;
-    line-height: 1;
-    letter-spacing: normal;
-    word-spacing: normal;
-    text-align: initial;
-    text-size-adjust: none;
-    forced-color-adjust: none;
-    transform-origin: 0 0;
-    --min-font-size: 1;
-    --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
-    --min-font-size-inv: calc(1 / var(--min-font-size));
-  }
-
-  :global(.textLayer) :is(span, br) {
-    position: absolute;
-    color: transparent;
-    white-space: pre;
-    cursor: text;
-    transform-origin: 0% 0%;
-    user-select: text;
-  }
-
-  :global(.textLayer > :not(.markedContent)),
-  :global(.textLayer .markedContent span:not(.markedContent)) {
-    z-index: 1;
-    --font-height: 0;
-    font-size: calc(var(--text-scale-factor) * var(--font-height));
-    --scale-x: 1;
-    --rotate: 0deg;
-    transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
-  }
-
-  :global(.textLayer .markedContent) {
-    display: contents;
-  }
-
-  :global(.textLayer span[role="img"]) {
-    cursor: default;
-    user-select: none;
-  }
-
-  :global(.textLayer) ::selection {
-    background: color-mix(in srgb, var(--field) 30%, transparent);
-    color: transparent;
-  }
-
-  :global(.textLayer) br::selection {
-    background: transparent;
-  }
-
   .pdf-scroll {
     display: flex;
     flex-direction: column;
