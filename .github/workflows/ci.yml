@@ -42,7 +42,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> target
+          workspaces: |
+            src-tauri -> target
+            sync-server -> target
 
       - name: Install Linux system dependencies
         run: |
@@ -66,3 +68,12 @@ jobs:
 
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Sync server format
+        run: cargo fmt --manifest-path sync-server/Cargo.toml --check
+
+      - name: Sync server clippy
+        run: cargo clippy --manifest-path sync-server/Cargo.toml --all-targets -- -D warnings
+
+      - name: Sync server tests
+        run: cargo test --manifest-path sync-server/Cargo.toml
