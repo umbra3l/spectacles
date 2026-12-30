@@ -8,6 +8,7 @@
   import { flip } from "svelte/animate";
   import { prefersReducedMotion } from "svelte/motion";
   import { fade, fly } from "svelte/transition";
+  import { EPUB_STYLES, makeCfiLocator, parseCfi, stripEpubScripts } from "$lib/epub";
   import { formatAdded, formatBytes, formatFormat, formatName, titleFromPath } from "$lib/format";
   import { canHavePreview, ensurePreview, previews } from "$lib/previews.svelte";
   import {
@@ -40,8 +41,21 @@
     updatedAt: number;
   }
 
+  interface FoliateView extends HTMLElement {
+    open(source: File): Promise<void>;
+    init(options?: {
+      lastLocation?: string | { fraction: number };
+      showTextStart?: boolean;
+    }): Promise<void>;
+    prev(): Promise<void>;
+    next(): Promise<void>;
+    close(): void;
+    book?: { transformTarget?: EventTarget };
+    renderer?: { setStyles(styles: string): void };
+  }
+
   function canRead(format: string): boolean {
-    return format === "markdown" || format === "txt" || format === "pdf";
+    return format === "markdown" || format === "txt" || format === "pdf" || format === "epub";
   }
 
   type ViewMode = "gallery" | "list";
@@ -79,6 +93,9 @@
   let pdfRenderTask: RenderTask | undefined;
   let renderSeq = 0;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+  let epubHost: HTMLDivElement | undefined = $state();
+  let epubView: FoliateView | undefined;
+  let lastCfi = "";
 
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -124,6 +141,7 @@
     clearTimeout(resizeTimer);
     cancelAnimationFrame(scrollFrame);
     teardownPdf();
+    teardownEpub();
   });
 
   async function persistProgress(hash: string, percent: number, locator: string) {
@@ -145,7 +163,21 @@
   function currentLocator(): string {
     if (!reading) return "{}";
     if (reading.format === "pdf") return makePdfLocator(pdfPage, pdfPages || 1);
+    if (reading.format === "epub") return makeCfiLocator(lastCfi, readPercent);
     return makeScrollLocator(readPercent);
+  }
+
+  function teardownEpub() {
+    if (epubView) {
+      try {
+        epubView.close();
+      } catch {
+        // element already detached
+      }
+      epubView.remove();
+      epubView = undefined;
+    }
+    lastCfi = "";
   }
 
   function teardownPdf() {
@@ -233,10 +265,77 @@
     }, 120);
   }
 
+  async function openEpub(buffer: ArrayBuffer, saved: ProgressEntry | null, hash: string) {
+    await import("$lib/foliate-js/view.js");
+    if (reading?.hash !== hash) return;
+    await tick();
+    if (!epubHost || reading?.hash !== hash) return;
+    teardownEpub();
+    const view = document.createElement("foliate-view") as FoliateView;
+    view.style.display = "block";
+    view.style.width = "100%";
+    view.style.height = "100%";
+    epubView = view;
+    epubHost.append(view);
+    const file = new File([buffer], `${titleFromPath(reading.path)}.epub`, {
+      type: "application/epub+zip",
+    });
+    await view.open(file);
+    if (reading?.hash !== hash) {
+      teardownEpub();
+      return;
+    }
+    view.book?.transformTarget?.addEventListener("data", (event) => {
+      const detail = (event as CustomEvent).detail as { type?: unknown; data?: unknown };
+      if (detail && typeof detail.type === "string" && /html/i.test(detail.type)) {
+        detail.data = Promise.resolve(detail.data).then((data: unknown) =>
+          typeof data === "string" ? stripEpubScripts(data) : data,
+        );
+      }
+    });
+    view.addEventListener("relocate", (event) => {
+      if (reading?.hash !== hash) return;
+      const detail = (event as CustomEvent).detail as { cfi?: string; fraction?: number };
+      const fraction =
+        typeof detail.fraction === "number" && Number.isFinite(detail.fraction)
+          ? Math.min(1, Math.max(0, detail.fraction))
+          : readPercent;
+      readPercent = fraction;
+      if (typeof detail.cfi === "string" && detail.cfi.length > 0) lastCfi = detail.cfi;
+      scheduleSave(hash, fraction, makeCfiLocator(lastCfi, fraction));
+    });
+    view.renderer?.setStyles(EPUB_STYLES);
+    const restored = saved ? parseCfi(saved.locator, saved.percent) : { cfi: null, fraction: 0 };
+    readPercent = restored.fraction;
+    if (restored.cfi) lastCfi = restored.cfi;
+    await view.init(
+      restored.cfi
+        ? { lastLocation: restored.cfi }
+        : { lastLocation: { fraction: restored.fraction } },
+    );
+  }
+
+  async function epubStep(forward: boolean) {
+    if (!epubView) return;
+    try {
+      if (forward) await epubView.next();
+      else await epubView.prev();
+    } catch {
+      // ignore page-turn errors at book ends
+    }
+  }
+
+  function stepReader(delta: number) {
+    if (!reading) return;
+    if (reading.format === "pdf") pdfStep(delta);
+    else if (reading.format === "epub") void epubStep(delta > 0);
+  }
+
   async function openBook(book: LibraryBook) {
     if (!canRead(book.format)) return;
     clearTimeout(saveTimer);
     teardownPdf();
+    teardownEpub();
     reading = book;
     readerLoading = true;
     readerError = null;
@@ -246,6 +345,12 @@
     try {
       const saved = await invoke<ProgressEntry | null>("get_progress", { hash: book.hash });
       if (reading?.hash !== book.hash) return;
+      if (book.format === "epub") {
+        const buffer = await invoke<ArrayBuffer>("read_book_bytes", { hash: book.hash });
+        if (reading?.hash !== book.hash) return;
+        await openEpub(buffer, saved, book.hash);
+        return;
+      }
       if (book.format === "pdf") {
         const buffer = await invoke<ArrayBuffer>("read_book_bytes", { hash: book.hash });
         if (reading?.hash !== book.hash) return;
@@ -280,6 +385,7 @@
     }
     cancelAnimationFrame(scrollFrame);
     teardownPdf();
+    teardownEpub();
     reading = null;
     readerText = "";
     readerHtml = "";
@@ -385,6 +491,14 @@
           event.preventDefault();
           pdfStep(1);
         }
+      } else if (reading.format === "epub") {
+        if (event.key === "ArrowLeft" || event.key === "PageUp") {
+          event.preventDefault();
+          void epubStep(false);
+        } else if (event.key === "ArrowRight" || event.key === "PageDown" || event.key === " ") {
+          event.preventDefault();
+          void epubStep(true);
+        }
       }
       return;
     }
@@ -437,24 +551,28 @@
         <span class="reader-name">{titleFromPath(reading.path)}</span>
         <span class="reader-meta">{formatName(reading.format)} · {formatBytes(reading.size)}</span>
       </div>
-      {#if reading.format === "pdf"}
+      {#if reading.format === "pdf" || reading.format === "epub"}
         <div class="page-controls">
           <button
             class="step-button"
             type="button"
-            onclick={() => pdfStep(-1)}
-            disabled={pdfPage <= 1}
+            onclick={() => stepReader(-1)}
+            disabled={reading.format === "pdf" ? pdfPage <= 1 : readerLoading}
             aria-label="Previous page"
             title="Previous page (←)"
           >
             ←
           </button>
-          <span class="page-count">{pdfPage} / {pdfPages || "…"}</span>
+          {#if reading.format === "pdf"}
+            <span class="page-count">{pdfPage} / {pdfPages || "…"}</span>
+          {/if}
           <button
             class="step-button"
             type="button"
-            onclick={() => pdfStep(1)}
-            disabled={pdfPages === 0 || pdfPage >= pdfPages}
+            onclick={() => stepReader(1)}
+            disabled={reading.format === "pdf"
+              ? pdfPages === 0 || pdfPage >= pdfPages
+              : readerLoading}
             aria-label="Next page"
             title="Next page (→)"
           >
@@ -465,17 +583,21 @@
       <span class="reader-percent">{formatPercent(readPercent)}</span>
     </header>
     <div class="reader-stage">
-      <div class="reader-scroll" bind:this={readerEl} onscroll={onReaderScroll}>
-        {#if reading.format === "pdf"}
-          <div class="pdf-stage">
-            <canvas bind:this={pdfCanvas}></canvas>
-          </div>
-        {:else if reading.format === "markdown"}
-          <article class="prose">{@html readerHtml}</article>
-        {:else}
-          <div class="prose plain-text">{readerText}</div>
-        {/if}
-      </div>
+      {#if reading.format === "epub"}
+        <div class="epub-host" bind:this={epubHost}></div>
+      {:else}
+        <div class="reader-scroll" bind:this={readerEl} onscroll={onReaderScroll}>
+          {#if reading.format === "pdf"}
+            <div class="pdf-stage">
+              <canvas bind:this={pdfCanvas}></canvas>
+            </div>
+          {:else if reading.format === "markdown"}
+            <article class="prose">{@html readerHtml}</article>
+          {:else}
+            <div class="prose plain-text">{readerText}</div>
+          {/if}
+        </div>
+      {/if}
       {#if readerLoading}
         <p class="reader-overlay" role="status">Opening…</p>
       {:else if readerError}
@@ -896,7 +1018,7 @@
                 <p class="overview-count-label">
                   {books.length === 1 ? "book" : "books"} · {formatBytes(totalSize)} on this machine
                 </p>
-                <p class="overview-hint">Select a book to see its details here.</p>
+                <p class="overview-hint">Click a book to inspect it. Double-click to read.</p>
 
                 <div class="overview-section">
                   <p class="overview-label">Formats</p>
@@ -2201,6 +2323,12 @@
     flex: 1;
     flex-direction: column;
     min-height: 0;
+  }
+
+  .epub-host {
+    flex: 1;
+    min-height: 0;
+    padding: 10px clamp(16px, 3vw, 36px) 8px;
   }
 
   .reader-scroll {
