@@ -20,14 +20,20 @@
   import { canHavePreview, ensurePreview, previews } from "$lib/previews.svelte";
   import {
     DEFAULT_READER_OPTIONS,
+    PDF_CSS_UNITS_PER_POINT,
+    PDF_ZOOM_MAX,
+    PDF_ZOOM_MIN,
     formatPercent,
     makePdfLocator,
     makeScrollLocator,
     parsePdfPage,
     parseReaderOptions,
     parseScrollRatio,
+    pdfSpreadPage,
+    pdfZoomLabel,
     scrollRatio,
     serializeReaderOptions,
+    stepPdfZoom,
     type ReaderOptions,
   } from "$lib/reader";
   import {
@@ -102,7 +108,9 @@
   let readerError = $state<string | null>(null);
   let readPercent = $state(0);
   let readerEl: HTMLDivElement | undefined = $state();
-  let pdfCanvas: HTMLCanvasElement | undefined = $state();
+  let pdfPagedHost: HTMLDivElement | undefined = $state();
+  let pdfPagedTextLayers: TextLayer[] = [];
+  let pdfBase = { width: 612, height: 792 };
   let pdfScrollHost: HTMLDivElement | undefined = $state();
   let pdfScrollObserver: IntersectionObserver | undefined;
   let pdfScrollShells: HTMLDivElement[] = [];
@@ -111,8 +119,6 @@
   let pdfScrollBusy: boolean[] = [];
   let pdfScrollSeq = 0;
   let pdfJs: typeof import("pdfjs-dist") | undefined;
-  let pdfTextLayer: TextLayer | undefined;
-  let pdfTextLayerHost: HTMLDivElement | undefined = $state();
   let pdfScrollTextLayers: TextLayer[] = [];
   let pdfPages = $state(0);
   let pdfPage = $state(1);
@@ -236,9 +242,11 @@
     if (reading?.format === "epub") {
       scheduleEpubReload();
     } else if (reading?.format === "pdf") {
-      if (patch.mode !== undefined && patch.mode !== previous.mode) {
-        void applyPdfMode();
-      }
+      const relayout =
+        (patch.mode !== undefined && patch.mode !== previous.mode) ||
+        (patch.pdfZoom !== undefined && patch.pdfZoom !== previous.pdfZoom) ||
+        (patch.pdfSpread !== undefined && patch.pdfSpread !== previous.pdfSpread);
+      if (relayout) void applyPdfMode();
     } else if (reading && (reading.format === "markdown" || reading.format === "txt")) {
       const ratio = readPercent;
       void tick().then(() => {
@@ -410,58 +418,144 @@
     lastCfi = "";
   }
 
-  function teardownPdf() {
-    teardownPdfScroll();
+  const PDF_SPREAD_GAP = 16;
+
+  function pdfLayoutBox(): { width: number; height: number } {
+    if (!readerEl) return { width: 760, height: 800 };
+    const styles = getComputedStyle(readerEl);
+    const padX = parseFloat(styles.paddingLeft) + parseFloat(styles.paddingRight);
+    const padY = parseFloat(styles.paddingTop) + parseFloat(styles.paddingBottom);
+    return {
+      width: Math.max(240, readerEl.clientWidth - padX),
+      height: Math.max(200, readerEl.clientHeight - padY),
+    };
+  }
+
+  function pdfScaleFor(
+    base: { width: number; height: number },
+    perPageWidth: number,
+    availableHeight: number,
+  ): number {
+    const zoom = readerOptions.pdfZoom;
+    if (zoom === "fit-width") {
+      return Math.max(240, Math.min(perPageWidth, 920)) / base.width;
+    }
+    if (zoom === "fit-page") {
+      return Math.min(
+        Math.max(240, Math.min(perPageWidth, 920)) / base.width,
+        Math.max(200, availableHeight) / base.height,
+      );
+    }
+    return (zoom / 100) * PDF_CSS_UNITS_PER_POINT;
+  }
+
+  function pdfRenderDpr(cssViewport: PageViewport): number {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pixels = cssViewport.width * cssViewport.height * dpr * dpr;
+    const budget = 24_000_000;
+    if (pixels <= budget) return dpr;
+    return Math.max(1, Math.sqrt(budget / (cssViewport.width * cssViewport.height)));
+  }
+
+  function pdfCurrentSpread(): 1 | 2 {
+    return readerOptions.mode === "paged" && readerOptions.pdfSpread === 2 ? 2 : 1;
+  }
+
+  function pdfShownCount(): number {
+    if (pdfCurrentSpread() !== 2) return 1;
+    return pdfPage + 1 <= pdfPages ? 2 : 1;
+  }
+
+  function pdfAtEnd(): boolean {
+    return pdfPages === 0 || pdfPage + pdfShownCount() - 1 >= pdfPages;
+  }
+
+  function currentPdfZoomPercent(): number {
+    const box = pdfLayoutBox();
+    const perPageWidth =
+      pdfCurrentSpread() === 2 ? (box.width - PDF_SPREAD_GAP) / 2 : box.width;
+    const scale = pdfScaleFor(pdfBase, perPageWidth, box.height);
+    return Math.round((scale / PDF_CSS_UNITS_PER_POINT) * 100);
+  }
+
+  function pdfStepZoom(direction: 1 | -1) {
+    if (reading?.format !== "pdf") return;
+    const next = stepPdfZoom(readerOptions.pdfZoom, currentPdfZoomPercent(), direction);
+    if (next !== readerOptions.pdfZoom) setReaderOption({ pdfZoom: next });
+  }
+
+  function teardownPdfPaged() {
+    renderSeq += 1;
     pdfRenderTask?.cancel();
     pdfRenderTask = undefined;
-    pdfTextLayer?.cancel();
-    pdfTextLayer = undefined;
-    if (pdfTextLayerHost) pdfTextLayerHost.replaceChildren();
+    for (const layer of pdfPagedTextLayers) layer.cancel();
+    pdfPagedTextLayers = [];
+    pdfPagedHost?.replaceChildren();
+  }
+
+  function teardownPdf() {
+    teardownPdfScroll();
+    teardownPdfPaged();
     if (pdfLoadingTask) {
       void pdfLoadingTask.destroy();
       pdfLoadingTask = undefined;
     }
     pdfDoc = undefined;
-    renderSeq += 1;
     pdfPages = 0;
     pdfPage = 1;
   }
 
   async function renderPdfPage() {
-    if (!pdfDoc || !pdfCanvas) return;
+    const doc = pdfDoc;
+    const host = pdfPagedHost;
+    if (!doc || !host) return;
     const sequence = ++renderSeq;
     pdfRenderTask?.cancel();
-    const page = await pdfDoc.getPage(pdfPage);
-    if (sequence !== renderSeq) return;
-    const canvas = pdfCanvas;
-    if (!canvas) return;
-    const stage = canvas.closest(".pdf-stage") ?? canvas.parentElement;
-    const available = Math.max(240, Math.min((stage as HTMLElement | null)?.clientWidth ?? 760, 920));
-    const base = page.getViewport({ scale: 1 });
-    const scale = available / base.width;
-    const dpr = window.devicePixelRatio || 1;
-    const cssViewport = page.getViewport({ scale });
-    const viewport = page.getViewport({ scale: scale * dpr });
-    canvas.width = Math.max(1, Math.floor(viewport.width));
-    canvas.height = Math.max(1, Math.floor(viewport.height));
-    canvas.style.width = `${Math.floor(cssViewport.width)}px`;
-    canvas.style.height = `${Math.floor(cssViewport.height)}px`;
-    const task = page.render({ canvas, viewport });
-    pdfRenderTask = task;
-    try {
-      await task.promise;
-    } catch (error) {
-      if ((error as { name?: string })?.name !== "RenderingCancelledException") throw error;
-    }
-    if (sequence !== renderSeq) return;
-    const host = pdfTextLayerHost;
-    if (host) {
-      pdfTextLayer?.cancel();
-      pdfTextLayer = undefined;
-      host.replaceChildren();
-      host.style.width = `${Math.floor(cssViewport.width)}px`;
-      host.style.height = `${Math.floor(cssViewport.height)}px`;
-      pdfTextLayer = await renderPdfTextLayer(page, cssViewport, host);
+    pdfRenderTask = undefined;
+    for (const layer of pdfPagedTextLayers) layer.cancel();
+    pdfPagedTextLayers = [];
+    host.replaceChildren();
+    const numbers = [pdfPage];
+    if (pdfCurrentSpread() === 2 && pdfPage + 1 <= pdfPages) numbers.push(pdfPage + 1);
+    const box = pdfLayoutBox();
+    const perPageWidth =
+      numbers.length > 1 ? (box.width - PDF_SPREAD_GAP) / 2 : box.width;
+    for (const number of numbers) {
+      const page = await doc.getPage(number);
+      if (sequence !== renderSeq) return;
+      const base = page.getViewport({ scale: 1 });
+      pdfBase = { width: base.width, height: base.height };
+      const scale = pdfScaleFor(base, perPageWidth, box.height);
+      const cssViewport = page.getViewport({ scale });
+      const dpr = pdfRenderDpr(cssViewport);
+      const viewport = page.getViewport({ scale: scale * dpr });
+      const wrap = document.createElement("div");
+      wrap.className = "pdf-page";
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.floor(viewport.width));
+      canvas.height = Math.max(1, Math.floor(viewport.height));
+      canvas.style.width = `${Math.floor(cssViewport.width)}px`;
+      canvas.style.height = `${Math.floor(cssViewport.height)}px`;
+      const textHost = document.createElement("div");
+      textHost.className = "textLayer";
+      textHost.style.width = `${Math.floor(cssViewport.width)}px`;
+      textHost.style.height = `${Math.floor(cssViewport.height)}px`;
+      wrap.append(canvas, textHost);
+      host.append(wrap);
+      const task = page.render({ canvas, viewport });
+      pdfRenderTask = task;
+      try {
+        await task.promise;
+      } catch (error) {
+        if ((error as { name?: string })?.name !== "RenderingCancelledException") throw error;
+      }
+      if (sequence !== renderSeq) return;
+      const layer = await renderPdfTextLayer(page, cssViewport, textHost);
+      if (sequence !== renderSeq) {
+        layer?.cancel();
+        return;
+      }
+      if (layer) pdfPagedTextLayers.push(layer);
     }
   }
 
@@ -517,11 +611,15 @@
       const page = await doc.getPage(index + 1);
       if (seq !== pdfScrollSeq || !pdfScrollHost) return;
       const base = page.getViewport({ scale: 1 });
-      shell.style.aspectRatio = `${base.width} / ${base.height}`;
-      const available = Math.max(240, Math.min(host.clientWidth || 760, 920));
-      const scale = available / base.width;
-      const dpr = window.devicePixelRatio || 1;
+      pdfBase = { width: base.width, height: base.height };
+      const box = pdfLayoutBox();
+      const scale = pdfScaleFor(base, box.width, box.height);
+      const cssViewport = page.getViewport({ scale });
+      const dpr = pdfRenderDpr(cssViewport);
       const viewport = page.getViewport({ scale: scale * dpr });
+      shell.style.aspectRatio = `${base.width} / ${base.height}`;
+      shell.style.width = `${Math.floor(cssViewport.width)}px`;
+      shell.style.height = `${Math.floor(cssViewport.height)}px`;
       canvas.width = Math.max(1, Math.floor(viewport.width));
       canvas.height = Math.max(1, Math.floor(viewport.height));
       canvas.style.width = "100%";
@@ -530,7 +628,6 @@
       await task.promise;
       if (seq !== pdfScrollSeq) return;
       pdfScrollRendered[index] = true;
-      const cssViewport = page.getViewport({ scale });
       let textHost = shell.querySelector<HTMLElement>(":scope > .textLayer");
       if (!textHost) {
         textHost = document.createElement("div");
@@ -581,10 +678,13 @@
     const seq = ++pdfScrollSeq;
     const total = doc.numPages;
     let aspect = 1.414;
+    let initialWidth = 600;
     try {
       const first = await doc.getPage(1);
       const base = first.getViewport({ scale: 1 });
       aspect = base.height / base.width;
+      const box = pdfLayoutBox();
+      initialWidth = Math.floor(base.width * pdfScaleFor(base, box.width, box.height));
     } catch {
       // keep a default portrait ratio
     }
@@ -593,6 +693,7 @@
       const shell = document.createElement("div");
       shell.className = "pdf-page-shell";
       shell.style.aspectRatio = `1 / ${aspect}`;
+      shell.style.width = `${initialWidth}px`;
       shell.dataset.index = String(index);
       const canvas = document.createElement("canvas");
       shell.append(canvas);
@@ -625,16 +726,15 @@
     if (reading?.format !== "pdf" || !pdfDoc) return;
     const page = pdfPage;
     if (readerOptions.mode === "scroll") {
-      pdfRenderTask?.cancel();
-      pdfRenderTask = undefined;
+      teardownPdfPaged();
       await tick();
       if (reading?.format !== "pdf" || !pdfScrollHost) return;
       await setupPdfScroll(page);
     } else {
       teardownPdfScroll();
       await tick();
-      if (reading?.format !== "pdf" || !pdfCanvas) return;
-      pdfPage = Math.min(pdfPages || 1, Math.max(1, page));
+      if (reading?.format !== "pdf" || !pdfPagedHost) return;
+      pdfPage = pdfSpreadPage(page, pdfPages, readerOptions.pdfSpread);
       readPercent = pdfPages > 0 ? pdfPage / pdfPages : 0;
       await renderPdfPage();
     }
@@ -655,16 +755,16 @@
     pdfDoc = doc;
     pdfPages = doc.numPages;
     const page = saved ? parsePdfPage(saved.locator, saved.percent, doc.numPages) : 1;
-    pdfPage = page;
-    readPercent = doc.numPages > 0 ? page / doc.numPages : 0;
+    pdfPage = pdfSpreadPage(page, doc.numPages, pdfCurrentSpread());
+    readPercent = doc.numPages > 0 ? pdfPage / doc.numPages : 0;
     await tick();
-    if (readerOptions.mode === "scroll") await setupPdfScroll(page);
+    if (readerOptions.mode === "scroll") await setupPdfScroll(pdfPage);
     else await renderPdfPage();
   }
 
   async function goToPdfPage(target: number) {
     if (!pdfDoc || pdfPages === 0) return;
-    const next = Math.min(pdfPages, Math.max(1, Math.round(target)));
+    const next = pdfSpreadPage(target, pdfPages, pdfCurrentSpread());
     if (next === pdfPage) return;
     pdfPage = next;
     readPercent = next / pdfPages;
@@ -681,7 +781,7 @@
       if (next === pdfPage) return;
       scrollToPdfPage(next, prefersReducedMotion.current ? "auto" : "smooth");
     } else {
-      void goToPdfPage(pdfPage + delta);
+      void goToPdfPage(pdfPage + delta * pdfCurrentSpread());
     }
   }
 
@@ -989,6 +1089,23 @@
     }
     if (reading) {
       if (reading.format === "pdf") {
+        if (event.ctrlKey || event.metaKey) {
+          if (event.key === "=" || event.key === "+") {
+            event.preventDefault();
+            pdfStepZoom(1);
+            return;
+          }
+          if (event.key === "-" || event.key === "_") {
+            event.preventDefault();
+            pdfStepZoom(-1);
+            return;
+          }
+          if (event.key === "0") {
+            event.preventDefault();
+            setReaderOption({ pdfZoom: "fit-width" });
+            return;
+          }
+        }
         if (event.key === "ArrowLeft" || event.key === "PageUp") {
           event.preventDefault();
           pdfStep(-1);
@@ -1081,7 +1198,7 @@
             ←
           </button>
           {#if reading.format === "pdf"}
-            <span class="page-count">{pdfPage} / {pdfPages || "…"}</span>
+            <span class="page-count">{pdfPage}{pdfShownCount() === 2 ? `–${pdfPage + 1}` : ""} / {pdfPages || "…"}</span>
           {:else if reading.format !== "epub"}
             <span class="page-count">{textPage} / {textPages}</span>
           {/if}
@@ -1090,7 +1207,7 @@
             type="button"
             onclick={() => stepReader(1)}
             disabled={reading.format === "pdf"
-              ? pdfPages === 0 || pdfPage >= pdfPages
+              ? pdfAtEnd()
               : reading.format === "epub"
                 ? readerLoading
                 : readerLoading || textPage >= textPages}
@@ -1098,6 +1215,33 @@
             title="Next page (→)"
           >
             →
+          </button>
+        </div>
+      {/if}
+      {#if !editing && reading.format === "pdf"}
+        <div class="zoom-controls">
+          <button
+            class="step-button"
+            type="button"
+            onclick={() => pdfStepZoom(-1)}
+            disabled={typeof readerOptions.pdfZoom === "number" &&
+              readerOptions.pdfZoom <= PDF_ZOOM_MIN}
+            aria-label="Zoom out"
+            title="Zoom out (Ctrl −)"
+          >
+            −
+          </button>
+          <span class="zoom-value" title="PDF zoom">{pdfZoomLabel(readerOptions.pdfZoom)}</span>
+          <button
+            class="step-button"
+            type="button"
+            onclick={() => pdfStepZoom(1)}
+            disabled={typeof readerOptions.pdfZoom === "number" &&
+              readerOptions.pdfZoom >= PDF_ZOOM_MAX}
+            aria-label="Zoom in"
+            title="Zoom in (Ctrl +)"
+          >
+            +
           </button>
         </div>
       {/if}
@@ -1169,6 +1313,55 @@
             </button>
           </div>
         </div>
+        {#if reading.format === "pdf"}
+          <div class="option-row">
+            <span class="option-label">Zoom</span>
+            <div class="option-group">
+              <button
+                type="button"
+                class:active={readerOptions.pdfZoom === "fit-width"}
+                onclick={() => setReaderOption({ pdfZoom: "fit-width" })}
+              >
+                Fit width
+              </button>
+              <button
+                type="button"
+                class:active={readerOptions.pdfZoom === "fit-page"}
+                onclick={() => setReaderOption({ pdfZoom: "fit-page" })}
+              >
+                Fit page
+              </button>
+              <button
+                type="button"
+                class:active={readerOptions.pdfZoom === 100}
+                onclick={() => setReaderOption({ pdfZoom: 100 })}
+              >
+                100%
+              </button>
+            </div>
+          </div>
+          {#if readerOptions.mode === "paged"}
+            <div class="option-row">
+              <span class="option-label">Pages</span>
+              <div class="option-group">
+                <button
+                  type="button"
+                  class:active={readerOptions.pdfSpread === 1}
+                  onclick={() => setReaderOption({ pdfSpread: 1 })}
+                >
+                  Single
+                </button>
+                <button
+                  type="button"
+                  class:active={readerOptions.pdfSpread === 2}
+                  onclick={() => setReaderOption({ pdfSpread: 2 })}
+                >
+                  Two-page
+                </button>
+              </div>
+            </div>
+          {/if}
+        {/if}
         {#if reading.format === "epub"}
           <div class="option-row">
             <span class="option-label">Direction</span>
@@ -1254,12 +1447,7 @@
             {#if readerOptions.mode === "scroll"}
               <div class="pdf-scroll" bind:this={pdfScrollHost}></div>
             {:else}
-              <div class="pdf-stage">
-                <div class="pdf-page">
-                  <canvas bind:this={pdfCanvas}></canvas>
-                  <div class="textLayer" bind:this={pdfTextLayerHost}></div>
-                </div>
-              </div>
+              <div class="pdf-stage" bind:this={pdfPagedHost}></div>
             {/if}
           {:else if editing}
             <div class="editor-wrap">
@@ -3308,34 +3496,20 @@
 
   .pdf-stage {
     display: flex;
-    justify-content: center;
-  }
-
-  .pdf-page {
-    position: relative;
-    border: 1px solid var(--line);
-    background: #fff;
-    box-shadow: 0 18px 40px -32px color-mix(in srgb, var(--ink) 70%, transparent);
-    animation: preview-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-
-  .pdf-page canvas {
-    display: block;
-    border: 0;
-    background: #fff;
+    gap: 16px;
+    align-items: flex-start;
+    width: max-content;
+    margin: 0 auto;
   }
 
   .pdf-scroll {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 18px;
+    display: block;
   }
 
   .pdf-scroll :global(.pdf-page-shell) {
     position: relative;
-    width: 100%;
-    max-width: 920px;
+    box-sizing: content-box;
+    margin: 0 auto 18px;
     overflow: hidden;
     border: 1px solid var(--line);
     background: var(--surface);
@@ -3349,11 +3523,22 @@
     background: #fff;
   }
 
-  .page-controls {
+  .page-controls,
+  .zoom-controls {
     display: flex;
     flex: none;
     align-items: center;
     gap: 6px;
+  }
+
+  .zoom-value {
+    min-width: 72px;
+    font-family: var(--f-mono);
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    text-align: center;
+    white-space: nowrap;
+    color: var(--muted);
   }
 
   .step-button {
