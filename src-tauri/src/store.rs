@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::library::{BookFormat, ScannedBook};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -15,6 +15,7 @@ pub enum StoreError {
     UnsupportedSchema { found: i64, supported: i64 },
     NonUtf8Path(PathBuf),
     UnknownFormat(String),
+    InvalidProgress,
 }
 
 impl fmt::Display for StoreError {
@@ -31,6 +32,7 @@ impl fmt::Display for StoreError {
             StoreError::UnknownFormat(format) => {
                 write!(f, "unknown book format in database: {format}")
             }
+            StoreError::InvalidProgress => write!(f, "progress percent must be a finite number"),
         }
     }
 }
@@ -68,6 +70,17 @@ pub struct ImportSummary {
     pub already_present: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub hash: String,
+    /// Format-specific locator, opaque to the store (JSON for the text reader).
+    pub locator: String,
+    /// Reading position from 0.0 to 1.0.
+    pub percent: f64,
+    pub updated_at: i64,
+}
+
 pub struct LibraryStore {
     conn: Connection,
 }
@@ -85,6 +98,7 @@ impl LibraryStore {
 
     fn from_conn(conn: Connection) -> Result<Self, StoreError> {
         conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         // WAL keeps readers from blocking the importer; in-memory databases report "memory".
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         let mut store = Self { conn };
@@ -93,7 +107,7 @@ impl LibraryStore {
     }
 
     fn migrate(&mut self) -> Result<(), StoreError> {
-        let version: i64 = self
+        let mut version: i64 = self
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > SCHEMA_VERSION {
@@ -102,19 +116,31 @@ impl LibraryStore {
                 supported: SCHEMA_VERSION,
             });
         }
-        if version == 0 {
+        while version < SCHEMA_VERSION {
             let tx = self.conn.transaction()?;
-            tx.execute_batch(
-                "CREATE TABLE books (
-                     hash TEXT PRIMARY KEY NOT NULL,
-                     path TEXT NOT NULL,
-                     format TEXT NOT NULL,
-                     size INTEGER NOT NULL,
-                     added_at INTEGER NOT NULL
-                 );
-                 CREATE INDEX books_added_at ON books (added_at DESC, hash ASC);",
-            )?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            match version {
+                0 => tx.execute_batch(
+                    "CREATE TABLE books (
+                         hash TEXT PRIMARY KEY NOT NULL,
+                         path TEXT NOT NULL,
+                         format TEXT NOT NULL,
+                         size INTEGER NOT NULL,
+                         added_at INTEGER NOT NULL
+                     );
+                     CREATE INDEX books_added_at ON books (added_at DESC, hash ASC);",
+                )?,
+                1 => tx.execute_batch(
+                    "CREATE TABLE progress (
+                         hash TEXT PRIMARY KEY NOT NULL REFERENCES books(hash) ON DELETE CASCADE,
+                         locator TEXT NOT NULL,
+                         percent REAL NOT NULL,
+                         updated_at INTEGER NOT NULL
+                     );",
+                )?,
+                _ => unreachable!("missing migration for schema version {version}"),
+            }
+            version += 1;
+            tx.pragma_update(None, "user_version", version)?;
             tx.commit()?;
         }
         Ok(())
@@ -205,6 +231,63 @@ impl LibraryStore {
             None => Ok(None),
         }
     }
+
+    /// Upsert the reading position for an existing book.
+    pub fn save_progress(
+        &mut self,
+        hash: &str,
+        locator: &str,
+        percent: f64,
+        updated_at: i64,
+    ) -> Result<(), StoreError> {
+        if !percent.is_finite() {
+            return Err(StoreError::InvalidProgress);
+        }
+        let percent = percent.clamp(0.0, 1.0);
+        self.conn.execute(
+            "INSERT INTO progress (hash, locator, percent, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(hash) DO UPDATE SET
+                 locator = excluded.locator,
+                 percent = excluded.percent,
+                 updated_at = excluded.updated_at",
+            params![hash, locator, percent, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_progress(&self, hash: &str) -> Result<Option<Progress>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT hash, locator, percent, updated_at FROM progress WHERE hash = ?1")?;
+        let mut rows = statement.query_map(params![hash], progress_from_row)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// All saved positions, most recently updated first.
+    pub fn list_progress(&self) -> Result<Vec<Progress>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT hash, locator, percent, updated_at FROM progress ORDER BY updated_at DESC",
+        )?;
+        let rows = statement.query_map([], progress_from_row)?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+}
+
+fn progress_from_row(row: &rusqlite::Row<'_>) -> Result<Progress, rusqlite::Error> {
+    Ok(Progress {
+        hash: row.get(0)?,
+        locator: row.get(1)?,
+        percent: row.get(2)?,
+        updated_at: row.get(3)?,
+    })
 }
 
 fn book_from_row(
@@ -401,5 +484,88 @@ mod tests {
         let error = store.list_books().unwrap_err();
 
         assert!(matches!(error, StoreError::UnknownFormat(ref value) if value == "mobi"));
+    }
+
+    #[test]
+    fn saves_updates_and_lists_progress() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store
+            .import_books(&[scanned("a", "/a.epub"), scanned("b", "/b.epub")], 1)
+            .unwrap();
+
+        assert!(store.get_progress("a").unwrap().is_none());
+        store
+            .save_progress("a", r#"{"kind":"scroll","ratio":0.4}"#, 0.4, 100)
+            .unwrap();
+        store.save_progress("b", "{}", 0.9, 200).unwrap();
+
+        let first = store.get_progress("a").unwrap().expect("progress a");
+        assert_eq!(first.percent, 0.4);
+        assert_eq!(first.locator, r#"{"kind":"scroll","ratio":0.4}"#);
+        assert_eq!(first.updated_at, 100);
+
+        store.save_progress("a", "{}", 0.75, 300).unwrap();
+        let updated = store.get_progress("a").unwrap().unwrap();
+        assert_eq!(updated.percent, 0.75);
+        assert_eq!(updated.updated_at, 300);
+
+        let listed = store.list_progress().unwrap();
+        let hashes: Vec<&str> = listed.iter().map(|entry| entry.hash.as_str()).collect();
+        assert_eq!(hashes, ["a", "b"]);
+    }
+
+    #[test]
+    fn clamps_progress_and_rejects_non_finite_values() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("a", "/a.epub")], 1).unwrap();
+
+        store.save_progress("a", "{}", 1.5, 1).unwrap();
+        assert_eq!(store.get_progress("a").unwrap().unwrap().percent, 1.0);
+        store.save_progress("a", "{}", -0.2, 2).unwrap();
+        assert_eq!(store.get_progress("a").unwrap().unwrap().percent, 0.0);
+        assert!(matches!(
+            store.save_progress("a", "{}", f64::NAN, 3),
+            Err(StoreError::InvalidProgress)
+        ));
+        assert!(matches!(
+            store.save_progress("a", "{}", f64::INFINITY, 3),
+            Err(StoreError::InvalidProgress)
+        ));
+    }
+
+    #[test]
+    fn progress_for_unknown_book_is_rejected() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        assert!(store.save_progress("missing", "{}", 0.5, 1).is_err());
+        assert!(store.get_progress("missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn migrates_a_version_1_database_to_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                     hash TEXT PRIMARY KEY NOT NULL,
+                     path TEXT NOT NULL,
+                     format TEXT NOT NULL,
+                     size INTEGER NOT NULL,
+                     added_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX books_added_at ON books (added_at DESC, hash ASC);
+                 INSERT INTO books (hash, path, format, size, added_at)
+                     VALUES ('legacy', '/legacy.epub', 'epub', 10, 1);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let mut store = LibraryStore::open(&path).unwrap();
+
+        assert_eq!(store.list_books().unwrap()[0].hash, "legacy");
+        store.save_progress("legacy", "{}", 0.5, 10).unwrap();
+        assert_eq!(store.get_progress("legacy").unwrap().unwrap().percent, 0.5);
     }
 }
