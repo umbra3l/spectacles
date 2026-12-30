@@ -6,12 +6,14 @@ use tauri::{Manager, State};
 
 pub mod import;
 pub mod library;
+pub mod preview;
 pub mod store;
 
 use store::{ImportSummary, StoredBook};
 
 struct AppState {
     db_path: Arc<std::path::PathBuf>,
+    preview_dir: Arc<std::path::PathBuf>,
 }
 
 #[tauri::command]
@@ -27,6 +29,32 @@ async fn import_directory(
 async fn list_books(state: State<'_, AppState>) -> Result<Vec<StoredBook>, String> {
     let db_path = state.db_path.clone();
     run_blocking(move || crate::import::list_library(&db_path)).await
+}
+
+#[tauri::command]
+async fn ensure_preview(
+    state: State<'_, AppState>,
+    hash: String,
+) -> Result<Option<String>, String> {
+    let db_path = state.db_path.clone();
+    let preview_dir = state.preview_dir.clone();
+    run_blocking(move || {
+        if !preview::is_valid_hash(&hash) {
+            return Err("invalid book hash".to_string());
+        }
+        let book = store::LibraryStore::open(&db_path)
+            .map_err(|error| error.to_string())?
+            .get_book(&hash)
+            .map_err(|error| error.to_string())?;
+        let Some(book) = book else {
+            return Ok(None);
+        };
+        let preview =
+            preview::ensure_preview(&hash, Path::new(&book.path), book.format, &preview_dir)
+                .map_err(|error| error.to_string())?;
+        Ok(preview.map(|jpeg| preview::to_data_url(&jpeg)))
+    })
+    .await
 }
 
 async fn run_blocking<T, E>(
@@ -51,13 +79,20 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
             let db_path = data_dir.join("library.db");
+            let preview_dir = data_dir.join("previews");
+            fs::create_dir_all(&preview_dir)?;
             store::LibraryStore::open(&db_path)?;
             app.manage(AppState {
                 db_path: Arc::new(db_path),
+                preview_dir: Arc::new(preview_dir),
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![import_directory, list_books])
+        .invoke_handler(tauri::generate_handler![
+            import_directory,
+            list_books,
+            ensure_preview
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

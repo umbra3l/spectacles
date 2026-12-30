@@ -179,18 +179,49 @@ impl LibraryStore {
         let mut books = Vec::new();
         for row in rows {
             let (hash, path, format, size, added_at) = row?;
-            let format = BookFormat::parse(&format)
-                .ok_or_else(|| StoreError::UnknownFormat(format.clone()))?;
-            books.push(StoredBook {
-                hash,
-                path,
-                format,
-                size: size as u64,
-                added_at,
-            });
+            books.push(book_from_row(hash, path, format, size, added_at)?);
         }
         Ok(books)
     }
+
+    pub fn get_book(&self, hash: &str) -> Result<Option<StoredBook>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT hash, path, format, size, added_at FROM books WHERE hash = ?1")?;
+        let mut rows = statement.query_map(params![hash], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        match rows.next() {
+            Some(row) => {
+                let (hash, path, format, size, added_at) = row?;
+                Ok(Some(book_from_row(hash, path, format, size, added_at)?))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+fn book_from_row(
+    hash: String,
+    path: String,
+    format: String,
+    size: i64,
+    added_at: i64,
+) -> Result<StoredBook, StoreError> {
+    let parsed = BookFormat::parse(&format).ok_or(StoreError::UnknownFormat(format))?;
+    Ok(StoredBook {
+        hash,
+        path,
+        format: parsed,
+        size: size as u64,
+        added_at,
+    })
 }
 
 #[cfg(test)]
@@ -343,6 +374,19 @@ mod tests {
             error,
             StoreError::UnsupportedSchema { found: 99, .. }
         ));
+    }
+
+    #[test]
+    fn fetches_a_single_book_by_hash() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store
+            .import_books(&[scanned("a", "/a.epub"), scanned("b", "/b.epub")], 10)
+            .unwrap();
+
+        let found = store.get_book("b").unwrap().expect("book b");
+
+        assert_eq!(found.path, "/b.epub");
+        assert!(store.get_book("missing").unwrap().is_none());
     }
 
     #[test]
