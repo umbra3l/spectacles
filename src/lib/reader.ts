@@ -60,3 +60,44 @@ export function parsePdfPage(
   const ratio = Number.isFinite(fallbackPercent) ? Math.min(1, Math.max(0, fallbackPercent)) : 0;
   return Math.min(total, Math.max(1, Math.round(ratio * total) || 1));
 }
+
+export type ReadingMode = "paged" | "scroll";
+export type ReadingDirection = "horizontal" | "vertical";
+
+export interface ReaderOptions {
+  /** Paged (next/prev) or continuous scroll, for formats that support both. */
+  mode: ReadingMode;
+  direction: ReadingDirection;
+  /** Text size percentage, clamped to 80..160 in steps of 10. */
+  fontSize: number;
+}
+
+export const DEFAULT_READER_OPTIONS: ReaderOptions = {
+  mode: "paged",
+  direction: "horizontal",
+  fontSize: 100,
+};
+
+export function parseReaderOptions(raw: string | null | undefined): ReaderOptions {
+  if (!raw) return { ...DEFAULT_READER_OPTIONS };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return { ...DEFAULT_READER_OPTIONS };
+    const value = parsed as Record<string, unknown>;
+    const fontSize =
+      typeof value.fontSize === "number" && Number.isFinite(value.fontSize)
+        ? Math.min(160, Math.max(80, Math.round(value.fontSize / 10) * 10))
+        : 100;
+    return {
+      mode: value.mode === "scroll" ? "scroll" : "paged",
+      direction: value.direction === "vertical" ? "vertical" : "horizontal",
+      fontSize,
+    };
+  } catch {
+    return { ...DEFAULT_READER_OPTIONS };
+  }
+}
+
+export function serializeReaderOptions(options: ReaderOptions): string {
+  return JSON.stringify(options);
+}

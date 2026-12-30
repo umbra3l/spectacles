@@ -66,3 +66,13 @@ img, svg { max-width: 100%; height: auto; }
   a:link { color: #7ea2ff; }
 }
 `;
+
+export function buildEpubStyles(fontSize: number, vertical: boolean): string {
+  const size = Number.isFinite(fontSize)
+    ? Math.min(160, Math.max(80, Math.round(fontSize / 10) * 10))
+    : 100;
+  const readingMode = vertical
+    ? "html, body { writing-mode: vertical-rl !important; }\n"
+    : "";
+  return `${readingMode}${EPUB_STYLES}\nbody { font-size: ${size}% !important; }\n`;
+}
