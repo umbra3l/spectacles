@@ -116,6 +116,21 @@ mark.annotation-mark-text {
   box-decoration-break: clone;
 }
 
+/* PDF annotation highlights — percentages of the page box, above canvas, below text. */
+.annotation-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.pdf-annotation-mark {
+  position: absolute;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--signal) 55%, transparent);
+  mix-blend-mode: multiply;
+}
+
 /* PDF page box — built imperatively by the paged renderer (single page or spread). */
 .pdf-page {
   position: relative;
