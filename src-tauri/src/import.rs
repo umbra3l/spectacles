@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::library::{ScanError, scan_library};
+use crate::library::{BookFormat, ScanError, scan_library};
 use crate::store::{ImportSummary, LibraryStore, StoreError, StoredBook};
 
 #[derive(Debug)]
@@ -60,7 +60,30 @@ pub fn list_library(db_path: &Path) -> Result<Vec<StoredBook>, ImportError> {
     Ok(LibraryStore::open(db_path)?.list_books()?)
 }
 
-fn now_unix() -> i64 {
+const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Read a Markdown or plain-text book's contents as UTF-8 (lossy for invalid bytes).
+pub fn read_book_text(db_path: &Path, hash: &str) -> Result<String, String> {
+    if !crate::preview::is_valid_hash(hash) {
+        return Err("invalid book hash".to_string());
+    }
+    let book = LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .get_book(hash)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "book not found".to_string())?;
+    if !matches!(book.format, BookFormat::Markdown | BookFormat::Txt) {
+        return Err("text reader only supports Markdown and plain text".to_string());
+    }
+    let metadata = std::fs::metadata(&book.path).map_err(|error| error.to_string())?;
+    if metadata.len() > MAX_TEXT_BYTES {
+        return Err("book is too large for the text reader".to_string());
+    }
+    let bytes = std::fs::read(&book.path).map_err(|error| error.to_string())?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)

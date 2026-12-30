@@ -32,6 +32,63 @@ async fn list_books(state: State<'_, AppState>) -> Result<Vec<StoredBook>, Strin
 }
 
 #[tauri::command]
+async fn save_progress(
+    state: State<'_, AppState>,
+    hash: String,
+    locator: String,
+    percent: f64,
+) -> Result<(), String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || {
+        if !preview::is_valid_hash(&hash) {
+            return Err("invalid book hash".to_string());
+        }
+        let updated_at = import::now_unix();
+        store::LibraryStore::open(&db_path)
+            .map_err(|error| error.to_string())?
+            .save_progress(&hash, &locator, percent, updated_at)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_progress(
+    state: State<'_, AppState>,
+    hash: String,
+) -> Result<Option<store::Progress>, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || {
+        if !preview::is_valid_hash(&hash) {
+            return Err("invalid book hash".to_string());
+        }
+        store::LibraryStore::open(&db_path)
+            .map_err(|error| error.to_string())?
+            .get_progress(&hash)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list_progress(state: State<'_, AppState>) -> Result<Vec<store::Progress>, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || {
+        store::LibraryStore::open(&db_path)
+            .map_err(|error| error.to_string())?
+            .list_progress()
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn read_text(state: State<'_, AppState>, hash: String) -> Result<String, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::read_book_text(&db_path, &hash)).await
+}
+
+#[tauri::command]
 async fn ensure_preview(
     state: State<'_, AppState>,
     hash: String,
@@ -91,7 +148,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             import_directory,
             list_books,
-            ensure_preview
+            ensure_preview,
+            save_progress,
+            get_progress,
+            list_progress,
+            read_text
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
