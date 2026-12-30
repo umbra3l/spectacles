@@ -39,3 +39,16 @@ describe("CFI locators", () => {
     expect(parseCfi("not json", 5)).toEqual({ cfi: null, fraction: 1 });
   });
 });
+
+describe("buildEpubStyles", () => {
+  it("injects text size and optional vertical writing", async () => {
+    const { buildEpubStyles } = await import("./epub");
+    const horizontal = buildEpubStyles(120, false);
+    expect(horizontal).toContain("font-size: 120%");
+    expect(horizontal).not.toContain("writing-mode: vertical-rl");
+    const vertical = buildEpubStyles(85, true);
+    expect(vertical).toContain("writing-mode: vertical-rl");
+    expect(vertical).toContain("font-size: 90%");
+    expect(buildEpubStyles(999, false)).toContain("font-size: 160%");
+  });
+});

@@ -8,16 +8,20 @@
   import { flip } from "svelte/animate";
   import { prefersReducedMotion } from "svelte/motion";
   import { fade, fly } from "svelte/transition";
-  import { EPUB_STYLES, makeCfiLocator, parseCfi, stripEpubScripts } from "$lib/epub";
+  import { buildEpubStyles, makeCfiLocator, parseCfi, stripEpubScripts } from "$lib/epub";
   import { formatAdded, formatBytes, formatFormat, formatName, titleFromPath } from "$lib/format";
   import { canHavePreview, ensurePreview, previews } from "$lib/previews.svelte";
   import {
+    DEFAULT_READER_OPTIONS,
     formatPercent,
     makePdfLocator,
     makeScrollLocator,
     parsePdfPage,
+    parseReaderOptions,
     parseScrollRatio,
     scrollRatio,
+    serializeReaderOptions,
+    type ReaderOptions,
   } from "$lib/reader";
   import {
     filterBooks,
@@ -51,7 +55,10 @@
     next(): Promise<void>;
     close(): void;
     book?: { transformTarget?: EventTarget };
-    renderer?: { setStyles(styles: string): void };
+    renderer?: {
+      setStyles(styles: string): void;
+      setAttribute?(name: string, value: string): void;
+    };
   }
 
   function canRead(format: string): boolean {
@@ -64,6 +71,7 @@
   const SIDEBAR_KEY = "spectacles.sidebar-collapsed";
   const OVERVIEW_KEY = "spectacles.overview-collapsed";
   const VIEW_KEY = "spectacles.view";
+  const READER_OPTIONS_KEY = "spectacles.reader";
 
   let books = $state<LibraryBook[]>([]);
   let loading = $state(true);
@@ -98,6 +106,10 @@
   let epubHost: HTMLDivElement | undefined = $state();
   let epubView: FoliateView | undefined;
   let lastCfi = "";
+  let epubBuffer: ArrayBuffer | undefined;
+  let epubReloadTimer: ReturnType<typeof setTimeout> | undefined;
+  let readerOptions = $state<ReaderOptions>({ ...DEFAULT_READER_OPTIONS });
+  let settingsOpen = $state(false);
 
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -127,6 +139,11 @@
       // keep the default expanded state
     }
     try {
+      readerOptions = parseReaderOptions(localStorage.getItem(READER_OPTIONS_KEY));
+    } catch {
+      // keep default reader options
+    }
+    try {
       const storedView = localStorage.getItem(VIEW_KEY);
       if (storedView === "list" || storedView === "gallery") view = storedView;
     } catch {
@@ -146,10 +163,60 @@
     clearTimeout(statusTimer);
     clearTimeout(saveTimer);
     clearTimeout(resizeTimer);
+    clearTimeout(epubReloadTimer);
     cancelAnimationFrame(scrollFrame);
     teardownPdf();
     teardownEpub();
   });
+
+  function persistReaderOptions() {
+    try {
+      localStorage.setItem(READER_OPTIONS_KEY, serializeReaderOptions(readerOptions));
+    } catch {
+      // ignore persistence failures
+    }
+  }
+
+  async function reloadEpub() {
+    if (reading?.format !== "epub" || !epubBuffer) return;
+    const hash = reading.hash;
+    const buffer = epubBuffer.slice(0);
+    const saved: ProgressEntry = {
+      hash,
+      locator: makeCfiLocator(lastCfi, readPercent),
+      percent: readPercent,
+      updatedAt: 0,
+    };
+    teardownEpub();
+    await openEpub(buffer, saved, hash);
+  }
+
+  function scheduleEpubReload() {
+    clearTimeout(epubReloadTimer);
+    epubReloadTimer = setTimeout(() => {
+      void reloadEpub();
+    }, 120);
+  }
+
+  function setReaderOption(patch: Partial<ReaderOptions>) {
+    const next = { ...readerOptions, ...patch };
+    if (patch.fontSize !== undefined) {
+      next.fontSize = Math.min(160, Math.max(80, Math.round(patch.fontSize / 10) * 10));
+    }
+    readerOptions = next;
+    persistReaderOptions();
+    if (reading?.format === "epub") {
+      scheduleEpubReload();
+    } else if (reading && (reading.format === "markdown" || reading.format === "txt")) {
+      const ratio = readPercent;
+      void tick().then(() => {
+        if (readerEl) {
+          const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
+          readerEl.scrollTop = max * ratio;
+        }
+      });
+    }
+  }
 
   async function persistProgress(hash: string, percent: number, locator: string) {
     progress[hash] = percent;
@@ -275,6 +342,7 @@
   async function openEpub(buffer: ArrayBuffer, saved: ProgressEntry | null, hash: string) {
     await import("$lib/foliate-js/view.js");
     if (reading?.hash !== hash) return;
+    epubBuffer = buffer;
     await tick();
     if (!epubHost || reading?.hash !== hash) return;
     teardownEpub();
@@ -311,7 +379,13 @@
       if (typeof detail.cfi === "string" && detail.cfi.length > 0) lastCfi = detail.cfi;
       scheduleSave(hash, fraction, makeCfiLocator(lastCfi, fraction));
     });
-    view.renderer?.setStyles(EPUB_STYLES);
+    view.renderer?.setAttribute?.(
+      "flow",
+      readerOptions.mode === "scroll" ? "scrolled" : "paginated",
+    );
+    view.renderer?.setStyles(
+      buildEpubStyles(readerOptions.fontSize, readerOptions.direction === "vertical"),
+    );
     const restored = saved ? parseCfi(saved.locator, saved.percent) : { cfi: null, fraction: 0 };
     readPercent = restored.fraction;
     if (restored.cfi) lastCfi = restored.cfi;
@@ -341,6 +415,9 @@
   async function openBook(book: LibraryBook) {
     if (!canRead(book.format)) return;
     clearTimeout(saveTimer);
+    clearTimeout(epubReloadTimer);
+    settingsOpen = false;
+    epubBuffer = undefined;
     teardownPdf();
     teardownEpub();
     reading = book;
@@ -391,6 +468,9 @@
       void persistProgress(reading.hash, readPercent, currentLocator());
     }
     cancelAnimationFrame(scrollFrame);
+    clearTimeout(epubReloadTimer);
+    settingsOpen = false;
+    epubBuffer = undefined;
     teardownPdf();
     teardownEpub();
     reading = null;
@@ -494,8 +574,13 @@
 
   function onKeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
-      if (reading) closeReader();
-      else selectedHash = null;
+      if (settingsOpen) {
+        settingsOpen = false;
+      } else if (reading) {
+        closeReader();
+      } else {
+        selectedHash = null;
+      }
       return;
     }
     if (reading) {
@@ -567,7 +652,7 @@
         <span class="reader-name">{titleFromPath(reading.path)}</span>
         <span class="reader-meta">{formatName(reading.format)} · {formatBytes(reading.size)}</span>
       </div>
-      {#if reading.format === "pdf" || reading.format === "epub"}
+      {#if reading.format === "pdf" || (reading.format === "epub" && readerOptions.mode === "paged")}
         <div class="page-controls">
           <button
             class="step-button"
@@ -596,8 +681,102 @@
           </button>
         </div>
       {/if}
+      {#if reading.format !== "pdf"}
+        <button
+          class="step-button"
+          class:active={settingsOpen}
+          type="button"
+          onclick={() => (settingsOpen = !settingsOpen)}
+          aria-label="Reading options"
+          aria-expanded={settingsOpen}
+          title="Reading options"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <path d="M2 4.5h7M12 4.5h2M2 8h2M7 8h7M2 11.5h5M10 11.5h4"></path>
+            <circle cx="10.5" cy="4.5" r="1.5"></circle>
+            <circle cx="5.5" cy="8" r="1.5"></circle>
+            <circle cx="8.5" cy="11.5" r="1.5"></circle>
+          </svg>
+        </button>
+      {/if}
       <span class="reader-percent">{formatPercent(readPercent)}</span>
     </header>
+
+    {#if settingsOpen}
+      <button
+        class="settings-scrim"
+        type="button"
+        aria-label="Close reading options"
+        onclick={() => (settingsOpen = false)}
+      ></button>
+      <div class="settings-panel" role="dialog" aria-label="Reading options">
+        {#if reading.format === "epub"}
+          <div class="option-row">
+            <span class="option-label">Mode</span>
+            <div class="option-group">
+              <button
+                type="button"
+                class:active={readerOptions.mode === "paged"}
+                onclick={() => setReaderOption({ mode: "paged" })}
+              >
+                Paged
+              </button>
+              <button
+                type="button"
+                class:active={readerOptions.mode === "scroll"}
+                onclick={() => setReaderOption({ mode: "scroll" })}
+              >
+                Scroll
+              </button>
+            </div>
+          </div>
+          <div class="option-row">
+            <span class="option-label">Direction</span>
+            <div class="option-group">
+              <button
+                type="button"
+                class:active={readerOptions.direction === "horizontal"}
+                onclick={() => setReaderOption({ direction: "horizontal" })}
+              >
+                Horizontal
+              </button>
+              <button
+                type="button"
+                class:active={readerOptions.direction === "vertical"}
+                onclick={() => setReaderOption({ direction: "vertical" })}
+              >
+                Vertical
+              </button>
+            </div>
+          </div>
+        {/if}
+        {#if reading.format === "epub" || reading.format === "markdown" || reading.format === "txt"}
+          <div class="option-row">
+            <span class="option-label">Text size</span>
+            <div class="option-group size-group">
+              <button
+                type="button"
+                onclick={() => setReaderOption({ fontSize: readerOptions.fontSize - 10 })}
+                disabled={readerOptions.fontSize <= 80}
+                aria-label="Decrease text size"
+              >
+                A−
+              </button>
+              <span class="option-value">{readerOptions.fontSize}%</span>
+              <button
+                type="button"
+                onclick={() => setReaderOption({ fontSize: readerOptions.fontSize + 10 })}
+                disabled={readerOptions.fontSize >= 160}
+                aria-label="Increase text size"
+              >
+                A+
+              </button>
+            </div>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
     <div class="reader-stage">
       {#if reading.format === "epub"}
         <div class="epub-host" bind:this={epubHost}></div>
@@ -608,9 +787,15 @@
               <canvas bind:this={pdfCanvas}></canvas>
             </div>
           {:else if reading.format === "markdown"}
-            <article class="prose">{@html readerHtml}</article>
+            <article
+              class="prose"
+              style="font-size: {(18 * readerOptions.fontSize) / 100}px"
+            >{@html readerHtml}</article>
           {:else}
-            <div class="prose plain-text">{readerText}</div>
+            <div
+              class="prose plain-text"
+              style="font-size: {(18 * readerOptions.fontSize) / 100}px"
+            >{readerText}</div>
           {/if}
         </div>
       {/if}
@@ -2387,12 +2572,115 @@
   /* ---------- Reader ---------- */
 
   .reader {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100vh;
     height: 100dvh;
     overflow: hidden;
     background: var(--paper);
+  }
+
+  .settings-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 5;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: default;
+  }
+
+  .settings-panel {
+    position: absolute;
+    top: 54px;
+    right: clamp(16px, 3vw, 32px);
+    z-index: 6;
+    width: 248px;
+    padding: 14px 16px;
+    border: 1.5px solid var(--ink);
+    background: var(--paper);
+    box-shadow: 0 24px 48px -34px color-mix(in srgb, var(--ink) 60%, transparent);
+    animation: preview-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .option-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 14px;
+  }
+
+  .option-row:last-child {
+    margin-bottom: 0;
+  }
+
+  .option-label {
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .option-group {
+    display: flex;
+    align-items: stretch;
+    border: 1px solid var(--line);
+  }
+
+  .option-group button {
+    flex: 1;
+    height: 30px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition:
+      background 120ms ease,
+      color 120ms ease;
+  }
+
+  .option-group button + button {
+    border-left: 1px solid var(--line);
+  }
+
+  .option-group button:hover:not(:disabled):not(.active) {
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+  }
+
+  .option-group button.active {
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .option-group button:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .size-group {
+    align-items: center;
+  }
+
+  .size-group .option-value {
+    flex: 1;
+    font-family: var(--f-mono);
+    font-size: 11px;
+    text-align: center;
+    color: var(--muted);
+  }
+
+  .step-button.active {
+    border-color: var(--ink);
+    background: var(--ink);
+    color: var(--paper);
   }
 
   .reader-bar {

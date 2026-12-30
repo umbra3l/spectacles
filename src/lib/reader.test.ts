@@ -64,3 +64,20 @@ describe("pdf locators", () => {
     expect(parsePdfPage(null, Number.NaN, 200)).toBe(1);
   });
 });
+
+describe("reader options", () => {
+  it("round-trips and clamps values", async () => {
+    const { DEFAULT_READER_OPTIONS, parseReaderOptions, serializeReaderOptions } = await import("./reader");
+    const raw = serializeReaderOptions({ mode: "scroll", direction: "vertical", fontSize: 130 });
+    expect(parseReaderOptions(raw)).toEqual({ mode: "scroll", direction: "vertical", fontSize: 130 });
+    expect(parseReaderOptions(null)).toEqual(DEFAULT_READER_OPTIONS);
+    expect(parseReaderOptions("garbage")).toEqual(DEFAULT_READER_OPTIONS);
+    expect(parseReaderOptions('{"mode":"weird","direction":3,"fontSize":999}')).toEqual({
+      mode: "paged",
+      direction: "horizontal",
+      fontSize: 160,
+    });
+    expect(parseReaderOptions('{"fontSize":42}').fontSize).toBe(80);
+    expect(parseReaderOptions('{"fontSize":117}').fontSize).toBe(120);
+  });
+});
