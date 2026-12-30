@@ -89,6 +89,8 @@
   let books = $state<LibraryBook[]>([]);
   let loading = $state(true);
   let importing = $state(false);
+  let removing = $state<string | null>(null);
+  let confirmRemove = $state<string | null>(null);
   let error = $state<string | null>(null);
   let status = $state<string | null>(null);
 
@@ -1024,31 +1026,42 @@
     }
   }
 
-  async function importFolder() {
+  function selectBook(hash: string) {
+    selectedHash = selectedHash === hash ? null : hash;
+    confirmRemove = null;
+  }
+
+  async function importFiles() {
     if (importing) return;
     error = null;
     status = null;
     clearTimeout(statusTimer);
 
-    let root: string | null = null;
+    let picked: string | string[] | null = null;
     try {
-      const selected = await open({ directory: true, multiple: false, title: "Import a folder" });
-      root = typeof selected === "string" ? selected : null;
+      picked = await open({
+        multiple: true,
+        title: "Add books",
+        filters: [
+          { name: "Books", extensions: ["epub", "pdf", "md", "markdown", "txt"] },
+        ],
+      });
     } catch (cause) {
-      error = `Could not open the folder picker: ${String(cause)}`;
+      error = `Could not open the file picker: ${String(cause)}`;
       return;
     }
-    if (!root) return;
+    const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+    if (paths.length === 0) return;
 
     importing = true;
     try {
-      const summary = await invoke<ImportSummary>("import_directory", { root });
+      const summary = await invoke<ImportSummary>("import_files", { paths });
       await refresh();
       if (summary.imported === 0) {
         flashStatus(
           summary.alreadyPresent > 0
-            ? `Nothing new — all ${plural(summary.scanned, "book")} already indexed.`
-            : "No supported files in that folder.",
+            ? `Nothing new — ${plural(summary.alreadyPresent, "book")} already in the library.`
+            : "No supported books among the selected files.",
         );
       } else {
         const already = summary.alreadyPresent ? ` · ${summary.alreadyPresent} already present` : "";
@@ -1058,6 +1071,27 @@
       error = `Import failed: ${String(cause)}`;
     } finally {
       importing = false;
+    }
+  }
+
+  async function removeSelected(book: LibraryBook) {
+    if (removing) return;
+    removing = book.hash;
+    try {
+      await invoke<boolean>("remove_book", { hash: book.hash });
+      books = books.filter((entry) => entry.hash !== book.hash);
+      if (progress[book.hash] !== undefined) {
+        const next = { ...progress };
+        delete next[book.hash];
+        progress = next;
+      }
+      if (selectedHash === book.hash) selectedHash = null;
+      confirmRemove = null;
+      flashStatus(`Removed “${titleFromPath(book.path)}” from the library — the file is still on disk.`);
+    } catch (cause) {
+      error = `Could not remove book: ${String(cause)}`;
+    } finally {
+      removing = null;
     }
   }
 
@@ -1713,8 +1747,8 @@
         </label>
 
         {#if !loading && books.length > 0}
-          <button class="action" type="button" onclick={importFolder} disabled={importing}>
-            {importing ? "Importing…" : "Import folder"}<span class="arrow" aria-hidden="true">→</span>
+          <button class="action" type="button" onclick={importFiles} disabled={importing}>
+            {importing ? "Importing…" : "Import files"}<span class="arrow" aria-hidden="true">→</span>
           </button>
         {/if}
       </div>
@@ -1735,8 +1769,8 @@
           <div class="empty-copy">
             <h2>Nothing<br />on the shelf<br />yet.</h2>
             <p class="lede">
-              Choose a folder of books and Spectacles will index what is inside — one catalogue, stored
-              on this machine.
+              Pick the books you want on the shelf and Spectacles will index them — one catalogue,
+              stored on this machine.
             </p>
           </div>
           <aside class="field-card">
@@ -1748,8 +1782,8 @@
               <p class="field-note">
                 Content-hashed with BLAKE3, indexed in SQLite. No account. No network.
               </p>
-              <button class="action" type="button" onclick={importFolder} disabled={importing}>
-                {importing ? "Importing…" : "Import a folder"}
+              <button class="action" type="button" onclick={importFiles} disabled={importing}>
+                {importing ? "Importing…" : "Import files"}
                 <span class="arrow" aria-hidden="true">→</span>
               </button>
             </div>
@@ -1785,7 +1819,7 @@
                       type="button"
                       aria-pressed={selectedHash === book.hash}
                       title={book.path}
-                      onclick={() => (selectedHash = selectedHash === book.hash ? null : book.hash)}
+                      onclick={() => selectBook(book.hash)}
                       ondblclick={() => openBook(book)}
                     >
                       <span class="tile-cover" data-format={book.format}>
@@ -1851,7 +1885,7 @@
                       type="button"
                       aria-pressed={selectedHash === book.hash}
                       title={book.path}
-                      onclick={() => (selectedHash = selectedHash === book.hash ? null : book.hash)}
+                      onclick={() => selectBook(book.hash)}
                       ondblclick={() => openBook(book)}
                     >
                       <span class="num">{String(index + 1).padStart(2, "0")}</span>
@@ -1921,6 +1955,37 @@
                   <div><dt>Hash</dt><dd class="mono break">{selected.hash.slice(0, 16)}…</dd></div>
                   <div><dt>Path</dt><dd class="mono break">{selected.path}</dd></div>
                 </dl>
+                {#if confirmRemove === selected.hash}
+                  <div class="remove-confirm">
+                    <p>Remove from the library? The file stays on disk.</p>
+                    <div class="remove-actions">
+                      <button
+                        class="danger"
+                        type="button"
+                        onclick={() => void removeSelected(selected)}
+                        disabled={removing === selected.hash}
+                      >
+                        {removing === selected.hash ? "Removing…" : "Remove"}
+                      </button>
+                      <button
+                        class="keep"
+                        type="button"
+                        onclick={() => (confirmRemove = null)}
+                        disabled={removing === selected.hash}
+                      >
+                        Keep
+                      </button>
+                    </div>
+                  </div>
+                {:else}
+                  <button
+                    class="remove-button"
+                    type="button"
+                    onclick={() => (confirmRemove = selected.hash)}
+                  >
+                    Remove from library
+                  </button>
+                {/if}
               {:else}
                 <p class="overview-label">Overview</p>
                 <p class="overview-count">{String(books.length).padStart(2, "0")}</p>
@@ -1946,7 +2011,10 @@
                       <button
                         class="overview-progress"
                         type="button"
-                        onclick={() => (selectedHash = book.hash)}
+                        onclick={() => {
+                          selectedHash = book.hash;
+                          confirmRemove = null;
+                        }}
                       >
                         <span class="overview-progress-title">{titleFromPath(book.path)}</span>
                         <span class="overview-progress-value">
@@ -3213,6 +3281,90 @@
 
   .break {
     word-break: break-all;
+  }
+
+  .remove-button {
+    align-self: flex-start;
+    margin-top: 20px;
+    padding: 0 0 2px;
+    border: 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--ink) 25%, transparent);
+    border-radius: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition:
+      color 120ms ease,
+      border-color 120ms ease;
+  }
+
+  .remove-button:hover {
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+
+  .remove-confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 20px;
+    padding: 12px;
+    border: 1px solid var(--line);
+  }
+
+  .remove-confirm p {
+    margin: 0;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    line-height: 1.6;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+
+  .remove-actions {
+    display: flex;
+    gap: 8px;
+  }
+
+  .remove-actions button {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition:
+      background 120ms ease,
+      border-color 120ms ease,
+      color 120ms ease;
+  }
+
+  .remove-actions button.danger {
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+
+  .remove-actions button.danger:hover:not(:disabled) {
+    background: var(--danger);
+    color: var(--paper);
+  }
+
+  .remove-actions button.keep:hover:not(:disabled) {
+    border-color: var(--ink);
+  }
+
+  .remove-actions button:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .tile-progress {

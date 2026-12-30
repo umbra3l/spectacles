@@ -26,6 +26,31 @@ async fn import_directory(
 }
 
 #[tauri::command]
+async fn import_files(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<ImportSummary, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || {
+        let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
+        crate::import::import_files(&db_path, &paths)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn remove_book(state: State<'_, AppState>, hash: String) -> Result<bool, String> {
+    let db_path = state.db_path.clone();
+    let preview_dir = state.preview_dir.clone();
+    run_blocking(move || {
+        let removed = import::remove_book(&db_path, &hash)?;
+        preview::clear_preview(&preview_dir, &hash);
+        Ok::<bool, String>(removed)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn list_books(state: State<'_, AppState>) -> Result<Vec<StoredBook>, String> {
     let db_path = state.db_path.clone();
     run_blocking(move || crate::import::list_library(&db_path)).await
@@ -167,6 +192,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             import_directory,
+            import_files,
+            remove_book,
             list_books,
             ensure_preview,
             save_progress,

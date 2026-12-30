@@ -60,6 +60,16 @@ pub fn is_valid_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Delete any cached preview files for `hash` (when a book leaves the library).
+pub fn clear_preview(cache_dir: &Path, hash: &str) {
+    if !is_valid_hash(hash) {
+        return;
+    }
+    for name in [format!("{hash}.jpg"), format!("{hash}.none")] {
+        let _ = std::fs::remove_file(cache_dir.join(name));
+    }
+}
+
 pub fn to_data_url(jpeg: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", BASE64.encode(jpeg))
 }

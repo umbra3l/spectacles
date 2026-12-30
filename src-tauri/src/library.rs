@@ -115,6 +115,26 @@ pub fn scan_library(root: &Path) -> Result<Vec<ScannedBook>, ScanError> {
 
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
+    collect_books(candidates)
+}
+
+/// Hash the supported book files among `paths`.
+///
+/// Unsupported extensions and non-files are skipped; identical contents are
+/// deduplicated by hash, keeping the lexicographically first path.
+pub fn scan_files(paths: &[PathBuf]) -> Result<Vec<ScannedBook>, ScanError> {
+    let mut candidates: Vec<(PathBuf, BookFormat)> = paths
+        .iter()
+        .filter(|path| path.is_file())
+        .filter_map(|path| format_of(path).map(|format| (path.clone(), format)))
+        .collect();
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    collect_books(candidates)
+}
+
+fn collect_books(candidates: Vec<(PathBuf, BookFormat)>) -> Result<Vec<ScannedBook>, ScanError> {
     let mut seen = HashSet::new();
     let mut books = Vec::new();
 
