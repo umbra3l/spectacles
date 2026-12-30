@@ -133,6 +133,10 @@
   let saving = $state(false);
   let editError = $state<string | null>(null);
   let editorEl: HTMLTextAreaElement | undefined = $state();
+  let pagedHost: HTMLDivElement | undefined = $state();
+  let pagedContent: HTMLDivElement | undefined = $state();
+  let textPages = $state(1);
+  let textPage = $state(1);
 
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -238,7 +242,11 @@
     } else if (reading && (reading.format === "markdown" || reading.format === "txt")) {
       const ratio = readPercent;
       void tick().then(() => {
-        if (readerEl) {
+        if (!reading || (reading.format !== "markdown" && reading.format !== "txt")) return;
+        if (readerOptions.mode === "paged") {
+          layoutTextPages(1);
+          textPageTo(Math.max(1, Math.round(ratio * textPages)), false);
+        } else if (readerEl) {
           const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
           readerEl.scrollTop = max * ratio;
         }
@@ -287,11 +295,18 @@
       editing = false;
       draft = "";
       await tick();
-      if (readerEl) {
-        const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
-        readerEl.scrollTop = max * readPercent;
+      if (readerOptions.mode === "paged") {
+        const ratio = readPercent;
+        layoutTextPages(1);
+        textPageTo(Math.max(1, Math.round(ratio * textPages)), false);
+        await persistProgress(newHash, readPercent, makePdfLocator(textPage, textPages || 1));
+      } else {
+        if (readerEl) {
+          const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
+          readerEl.scrollTop = max * readPercent;
+        }
+        await persistProgress(newHash, readPercent, makeScrollLocator(readPercent));
       }
-      await persistProgress(newHash, readPercent, makeScrollLocator(readPercent));
     } catch (cause) {
       editError = `Could not save: ${String(cause)}`;
     } finally {
@@ -309,6 +324,53 @@
       if (!editorEl) return;
       editorEl.selectionStart = editorEl.selectionEnd = start + 2;
     });
+  }
+
+  function layoutTextPages(targetPage?: number) {
+    const host = pagedHost;
+    const content = pagedContent;
+    if (!host || !content) return;
+    const width = Math.max(200, host.clientWidth);
+    const height = Math.max(160, host.clientHeight);
+    const gap = 48;
+    content.style.transition = "none";
+    content.style.transform = "translateX(0px)";
+    content.style.height = `${height}px`;
+    content.style.width = `${width}px`;
+    content.style.columnWidth = `${width}px`;
+    content.style.columnGap = `${gap}px`;
+    const total = Math.max(1, Math.round((content.scrollWidth + gap) / (width + gap)));
+    textPages = total;
+    const page = Math.min(total, Math.max(1, Math.round(targetPage ?? textPage)));
+    textPage = page;
+    content.style.transform = `translateX(${-(page - 1) * (width + gap)}px)`;
+    readPercent = total > 0 ? page / total : 0;
+  }
+
+  function textPageTo(page: number, smooth = true) {
+    const host = pagedHost;
+    const content = pagedContent;
+    if (!host || !content) return;
+    const width = Math.max(200, host.clientWidth);
+    const gap = 48;
+    const total = Math.max(1, textPages);
+    const next = Math.min(total, Math.max(1, Math.round(page)));
+    textPage = next;
+    content.style.transition =
+      smooth && !prefersReducedMotion.current
+        ? "transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1)"
+        : "none";
+    content.style.transform = `translateX(${-(next - 1) * (width + gap)}px)`;
+    readPercent = next / total;
+    if (reading) {
+      scheduleSave(reading.hash, readPercent, makePdfLocator(next, total));
+    }
+  }
+
+  function textStep(delta: number) {
+    if (!reading || (reading.format !== "markdown" && reading.format !== "txt")) return;
+    if (readerOptions.mode !== "paged") return;
+    textPageTo(textPage + delta);
   }
 
   async function persistProgress(hash: string, percent: number, locator: string) {
@@ -331,6 +393,7 @@
     if (!reading) return "{}";
     if (reading.format === "pdf") return makePdfLocator(pdfPage, pdfPages || 1);
     if (reading.format === "epub") return makeCfiLocator(lastCfi, readPercent);
+    if (readerOptions.mode === "paged") return makePdfLocator(textPage, textPages || 1);
     return makeScrollLocator(readPercent);
   }
 
@@ -618,12 +681,22 @@
   }
 
   function onWindowResize() {
-    if (reading?.format !== "pdf") return;
+    if (!reading) return;
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
-      if (reading?.format !== "pdf") return;
-      if (readerOptions.mode === "scroll") void setupPdfScroll(pdfPage);
-      else void renderPdfPage();
+      if (!reading) return;
+      if (reading.format === "pdf") {
+        if (readerOptions.mode === "scroll") void setupPdfScroll(pdfPage);
+        else void renderPdfPage();
+      } else if (
+        (reading.format === "markdown" || reading.format === "txt") &&
+        readerOptions.mode === "paged" &&
+        !editing
+      ) {
+        const ratio = readPercent;
+        layoutTextPages(1);
+        textPageTo(Math.max(1, Math.round(ratio * textPages)), false);
+      }
     }, 140);
   }
 
@@ -671,6 +744,7 @@
       "flow",
       readerOptions.mode === "scroll" ? "scrolled" : "paginated",
     );
+    view.renderer?.setAttribute?.("max-column-count", String(readerOptions.columns));
     view.renderer?.setStyles(
       buildEpubStyles(readerOptions.fontSize, readerOptions.direction === "vertical"),
     );
@@ -698,6 +772,7 @@
     if (!reading) return;
     if (reading.format === "pdf") pdfStep(delta);
     else if (reading.format === "epub") void epubStep(delta > 0);
+    else textStep(delta);
   }
 
   async function openBook(book: LibraryBook) {
@@ -739,12 +814,20 @@
         const rendered = marked.parse(text, { async: false, gfm: true });
         readerHtml = DOMPurify.sanitize(String(rendered));
       }
-      const ratio = saved ? parseScrollRatio(saved.locator, saved.percent) : 0;
-      readPercent = ratio;
       await tick();
-      if (readerEl) {
-        const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
-        readerEl.scrollTop = max * ratio;
+      if (readerOptions.mode === "paged") {
+        textPage = 1;
+        textPages = 1;
+        layoutTextPages(1);
+        const target = saved ? parsePdfPage(saved.locator, saved.percent, textPages) : 1;
+        textPageTo(target, false);
+      } else {
+        const ratio = saved ? parseScrollRatio(saved.locator, saved.percent) : 0;
+        readPercent = ratio;
+        if (readerEl) {
+          const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
+          readerEl.scrollTop = max * ratio;
+        }
       }
     } catch (cause) {
       readerError = `Could not open this book: ${String(cause)}`;
@@ -916,6 +999,14 @@
           event.preventDefault();
           void epubStep(true);
         }
+      } else if (readerOptions.mode === "paged") {
+        if (event.key === "ArrowLeft" || event.key === "PageUp") {
+          event.preventDefault();
+          textStep(-1);
+        } else if (event.key === "ArrowRight" || event.key === "PageDown" || event.key === " ") {
+          event.preventDefault();
+          textStep(1);
+        }
       }
       return;
     }
@@ -968,13 +1059,17 @@
         <span class="reader-name">{titleFromPath(reading.path)}</span>
         <span class="reader-meta">{formatName(reading.format)} · {formatBytes(reading.size)}</span>
       </div>
-      {#if !editing && (reading.format === "pdf" || (reading.format === "epub" && readerOptions.mode === "paged"))}
+      {#if !editing && (reading.format === "pdf" || ((reading.format === "epub" || reading.format === "markdown" || reading.format === "txt") && readerOptions.mode === "paged"))}
         <div class="page-controls">
           <button
             class="step-button"
             type="button"
             onclick={() => stepReader(-1)}
-            disabled={reading.format === "pdf" ? pdfPage <= 1 : readerLoading}
+            disabled={reading.format === "pdf"
+              ? pdfPage <= 1
+              : reading.format === "epub"
+                ? readerLoading
+                : readerLoading || textPage <= 1}
             aria-label="Previous page"
             title="Previous page (←)"
           >
@@ -982,6 +1077,8 @@
           </button>
           {#if reading.format === "pdf"}
             <span class="page-count">{pdfPage} / {pdfPages || "…"}</span>
+          {:else if reading.format !== "epub"}
+            <span class="page-count">{textPage} / {textPages}</span>
           {/if}
           <button
             class="step-button"
@@ -989,7 +1086,9 @@
             onclick={() => stepReader(1)}
             disabled={reading.format === "pdf"
               ? pdfPages === 0 || pdfPage >= pdfPages
-              : readerLoading}
+              : reading.format === "epub"
+                ? readerLoading
+                : readerLoading || textPage >= textPages}
             aria-label="Next page"
             title="Next page (→)"
           >
@@ -1046,26 +1145,26 @@
         onclick={() => (settingsOpen = false)}
       ></button>
       <div class="settings-panel" role="dialog" aria-label="Reading options">
-        {#if reading.format === "epub"}
-          <div class="option-row">
-            <span class="option-label">Mode</span>
-            <div class="option-group">
-              <button
-                type="button"
-                class:active={readerOptions.mode === "paged"}
-                onclick={() => setReaderOption({ mode: "paged" })}
-              >
-                Paged
-              </button>
-              <button
-                type="button"
-                class:active={readerOptions.mode === "scroll"}
-                onclick={() => setReaderOption({ mode: "scroll" })}
-              >
-                Scroll
-              </button>
-            </div>
+        <div class="option-row">
+          <span class="option-label">Mode</span>
+          <div class="option-group">
+            <button
+              type="button"
+              class:active={readerOptions.mode === "paged"}
+              onclick={() => setReaderOption({ mode: "paged" })}
+            >
+              Paged
+            </button>
+            <button
+              type="button"
+              class:active={readerOptions.mode === "scroll"}
+              onclick={() => setReaderOption({ mode: "scroll" })}
+            >
+              Scroll
+            </button>
           </div>
+        </div>
+        {#if reading.format === "epub"}
           <div class="option-row">
             <span class="option-label">Direction</span>
             <div class="option-group">
@@ -1085,27 +1184,27 @@
               </button>
             </div>
           </div>
-        {/if}
-        {#if reading.format === "pdf"}
-          <div class="option-row">
-            <span class="option-label">Mode</span>
-            <div class="option-group">
-              <button
-                type="button"
-                class:active={readerOptions.mode === "paged"}
-                onclick={() => setReaderOption({ mode: "paged" })}
-              >
-                Paged
-              </button>
-              <button
-                type="button"
-                class:active={readerOptions.mode === "scroll"}
-                onclick={() => setReaderOption({ mode: "scroll" })}
-              >
-                Scroll
-              </button>
+          {#if readerOptions.mode === "paged"}
+            <div class="option-row">
+              <span class="option-label">Columns</span>
+              <div class="option-group">
+                <button
+                  type="button"
+                  class:active={readerOptions.columns === 1}
+                  onclick={() => setReaderOption({ columns: 1 })}
+                >
+                  Single
+                </button>
+                <button
+                  type="button"
+                  class:active={readerOptions.columns === 2}
+                  onclick={() => setReaderOption({ columns: 2 })}
+                >
+                  Spread
+                </button>
+              </div>
             </div>
-          </div>
+          {/if}
         {/if}
         {#if reading.format === "epub" || reading.format === "markdown" || reading.format === "txt"}
           <div class="option-row">
@@ -1138,7 +1237,14 @@
       {#if reading.format === "epub"}
         <div class="epub-host" bind:this={epubHost}></div>
       {:else}
-        <div class="reader-scroll" bind:this={readerEl} onscroll={onReaderScroll}>
+        <div
+          class="reader-scroll"
+          class:paged-text={!editing &&
+            readerOptions.mode === "paged" &&
+            (reading.format === "markdown" || reading.format === "txt")}
+          bind:this={readerEl}
+          onscroll={onReaderScroll}
+        >
           {#if reading.format === "pdf"}
             {#if readerOptions.mode === "scroll"}
               <div class="pdf-scroll" bind:this={pdfScrollHost}></div>
@@ -1150,27 +1256,39 @@
                 </div>
               </div>
             {/if}
-          {:else if reading.format === "markdown"}
-            {#if editing}
-              <div class="editor-wrap">
-                {#if editError}
-                  <p class="editor-error" role="alert">{editError}</p>
-                {/if}
-                <textarea
-                  class="md-editor"
-                  bind:this={editorEl}
-                  bind:value={draft}
-                  spellcheck="false"
-                  aria-label="Markdown source"
-                  onkeydown={onEditorKeydown}
-                ></textarea>
-              </div>
-            {:else}
-              <article
-                class="prose"
+          {:else if editing}
+            <div class="editor-wrap">
+              {#if editError}
+                <p class="editor-error" role="alert">{editError}</p>
+              {/if}
+              <textarea
+                class="md-editor"
+                bind:this={editorEl}
+                bind:value={draft}
+                spellcheck="false"
+                aria-label="Markdown source"
+                onkeydown={onEditorKeydown}
+              ></textarea>
+            </div>
+          {:else if readerOptions.mode === "paged"}
+            <div class="text-paged" bind:this={pagedHost}>
+              <div
+                class="prose text-columns"
+                bind:this={pagedContent}
                 style="font-size: {(18 * readerOptions.fontSize) / 100}px"
-              >{@html readerHtml}</article>
-            {/if}
+              >
+                {#if reading.format === "markdown"}
+                  {@html readerHtml}
+                {:else}
+                  <div class="plain-text">{readerText}</div>
+                {/if}
+              </div>
+            </div>
+          {:else if reading.format === "markdown"}
+            <article
+              class="prose"
+              style="font-size: {(18 * readerOptions.fontSize) / 100}px"
+            >{@html readerHtml}</article>
           {:else}
             <div
               class="prose plain-text"
@@ -3428,6 +3546,28 @@
 
   .plain-text {
     white-space: pre-wrap;
+  }
+
+  .reader-scroll.paged-text {
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 28px;
+    overflow: hidden;
+  }
+
+  .text-paged {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .text-columns {
+    height: 100%;
+    max-width: none;
+    margin: 0;
+    column-fill: auto;
+    will-change: transform;
   }
 
   .edit-button {

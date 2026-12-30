@@ -70,12 +70,15 @@ export interface ReaderOptions {
   direction: ReadingDirection;
   /** Text size percentage, clamped to 80..160 in steps of 10. */
   fontSize: number;
+  /** EPUB columns in paged mode: 1 (single) or 2 (spread). */
+  columns: 1 | 2;
 }
 
 export const DEFAULT_READER_OPTIONS: ReaderOptions = {
   mode: "paged",
   direction: "horizontal",
   fontSize: 100,
+  columns: 2,
 };
 
 export function parseReaderOptions(raw: string | null | undefined): ReaderOptions {
@@ -92,6 +95,7 @@ export function parseReaderOptions(raw: string | null | undefined): ReaderOption
       mode: value.mode === "scroll" ? "scroll" : "paged",
       direction: value.direction === "vertical" ? "vertical" : "horizontal",
       fontSize,
+      columns: value.columns === 1 ? 1 : 2,
     };
   } catch {
     return { ...DEFAULT_READER_OPTIONS };
