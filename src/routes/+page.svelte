@@ -96,6 +96,13 @@
   let readPercent = $state(0);
   let readerEl: HTMLDivElement | undefined = $state();
   let pdfCanvas: HTMLCanvasElement | undefined = $state();
+  let pdfScrollHost: HTMLDivElement | undefined = $state();
+  let pdfScrollObserver: IntersectionObserver | undefined;
+  let pdfScrollShells: HTMLDivElement[] = [];
+  let pdfScrollCanvases: HTMLCanvasElement[] = [];
+  let pdfScrollRendered: boolean[] = [];
+  let pdfScrollBusy: boolean[] = [];
+  let pdfScrollSeq = 0;
   let pdfPages = $state(0);
   let pdfPage = $state(1);
   let pdfDoc: PDFDocumentProxy | undefined;
@@ -199,6 +206,7 @@
   }
 
   function setReaderOption(patch: Partial<ReaderOptions>) {
+    const previous = readerOptions;
     const next = { ...readerOptions, ...patch };
     if (patch.fontSize !== undefined) {
       next.fontSize = Math.min(160, Math.max(80, Math.round(patch.fontSize / 10) * 10));
@@ -207,6 +215,10 @@
     persistReaderOptions();
     if (reading?.format === "epub") {
       scheduleEpubReload();
+    } else if (reading?.format === "pdf") {
+      if (patch.mode !== undefined && patch.mode !== previous.mode) {
+        void applyPdfMode();
+      }
     } else if (reading && (reading.format === "markdown" || reading.format === "txt")) {
       const ratio = readPercent;
       void tick().then(() => {
@@ -255,6 +267,7 @@
   }
 
   function teardownPdf() {
+    teardownPdfScroll();
     pdfRenderTask?.cancel();
     pdfRenderTask = undefined;
     if (pdfLoadingTask) {
@@ -294,6 +307,143 @@
     }
   }
 
+  function teardownPdfScroll() {
+    pdfScrollSeq += 1;
+    pdfScrollObserver?.disconnect();
+    pdfScrollObserver = undefined;
+    pdfScrollShells = [];
+    pdfScrollCanvases = [];
+    pdfScrollRendered = [];
+    pdfScrollBusy = [];
+    if (pdfScrollHost) pdfScrollHost.replaceChildren();
+  }
+
+  async function renderPdfScrollPage(index: number) {
+    const doc = pdfDoc;
+    const seq = pdfScrollSeq;
+    const host = pdfScrollHost;
+    const canvas = pdfScrollCanvases[index];
+    const shell = pdfScrollShells[index];
+    if (!doc || !host || !canvas || !shell || pdfScrollRendered[index] || pdfScrollBusy[index]) {
+      return;
+    }
+    pdfScrollBusy[index] = true;
+    try {
+      const page = await doc.getPage(index + 1);
+      if (seq !== pdfScrollSeq || !pdfScrollHost) return;
+      const base = page.getViewport({ scale: 1 });
+      shell.style.aspectRatio = `${base.width} / ${base.height}`;
+      const available = Math.max(240, Math.min(host.clientWidth || 760, 920));
+      const scale = available / base.width;
+      const dpr = window.devicePixelRatio || 1;
+      const viewport = page.getViewport({ scale: scale * dpr });
+      canvas.width = Math.max(1, Math.floor(viewport.width));
+      canvas.height = Math.max(1, Math.floor(viewport.height));
+      canvas.style.width = "100%";
+      canvas.style.height = "100%";
+      const task = page.render({ canvas, viewport });
+      await task.promise;
+      if (seq !== pdfScrollSeq) return;
+      pdfScrollRendered[index] = true;
+    } catch (error) {
+      if ((error as { name?: string })?.name !== "RenderingCancelledException") {
+        // Leave the placeholder; the observer retries when it re-enters the viewport.
+      }
+    } finally {
+      pdfScrollBusy[index] = false;
+    }
+  }
+
+  function pdfPageFromScroll(): number {
+    if (!readerEl || pdfScrollShells.length === 0) return pdfPage;
+    const marker = readerEl.getBoundingClientRect().top + readerEl.clientHeight * 0.35;
+    let page = 1;
+    for (let index = 0; index < pdfScrollShells.length; index += 1) {
+      if (pdfScrollShells[index].getBoundingClientRect().top <= marker) page = index + 1;
+      else break;
+    }
+    return page;
+  }
+
+  function scrollToPdfPage(page: number, behavior: ScrollBehavior = "auto") {
+    if (!readerEl) return;
+    const shell = pdfScrollShells[Math.min(pdfScrollShells.length, Math.max(1, page)) - 1];
+    if (!shell) return;
+    const top =
+      shell.getBoundingClientRect().top -
+      readerEl.getBoundingClientRect().top +
+      readerEl.scrollTop -
+      12;
+    readerEl.scrollTo({ top: Math.max(0, top), behavior });
+  }
+
+  async function setupPdfScroll(startPage: number) {
+    teardownPdfScroll();
+    const doc = pdfDoc;
+    const host = pdfScrollHost;
+    if (!doc || !host || !readerEl) return;
+    const seq = ++pdfScrollSeq;
+    const total = doc.numPages;
+    let aspect = 1.414;
+    try {
+      const first = await doc.getPage(1);
+      const base = first.getViewport({ scale: 1 });
+      aspect = base.height / base.width;
+    } catch {
+      // keep a default portrait ratio
+    }
+    if (seq !== pdfScrollSeq || !pdfScrollHost || !readerEl) return;
+    for (let index = 0; index < total; index += 1) {
+      const shell = document.createElement("div");
+      shell.className = "pdf-page-shell";
+      shell.style.aspectRatio = `1 / ${aspect}`;
+      shell.dataset.index = String(index);
+      const canvas = document.createElement("canvas");
+      shell.append(canvas);
+      host.append(shell);
+      pdfScrollShells.push(shell);
+      pdfScrollCanvases.push(canvas);
+      pdfScrollRendered.push(false);
+      pdfScrollBusy.push(false);
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const index = Number((entry.target as HTMLElement).dataset.index);
+          if (Number.isInteger(index)) void renderPdfScrollPage(index);
+        }
+      },
+      { root: readerEl, rootMargin: "900px 0px" },
+    );
+    pdfScrollObserver = observer;
+    for (const shell of pdfScrollShells) observer.observe(shell);
+    const page = Math.min(total, Math.max(1, Math.round(startPage)));
+    pdfPage = page;
+    readPercent = total > 0 ? page / total : 0;
+    await tick();
+    scrollToPdfPage(page, "auto");
+  }
+
+  async function applyPdfMode() {
+    if (reading?.format !== "pdf" || !pdfDoc) return;
+    const page = pdfPage;
+    if (readerOptions.mode === "scroll") {
+      pdfRenderTask?.cancel();
+      pdfRenderTask = undefined;
+      await tick();
+      if (reading?.format !== "pdf" || !pdfScrollHost) return;
+      await setupPdfScroll(page);
+    } else {
+      teardownPdfScroll();
+      await tick();
+      if (reading?.format !== "pdf" || !pdfCanvas) return;
+      pdfPage = Math.min(pdfPages || 1, Math.max(1, page));
+      readPercent = pdfPages > 0 ? pdfPage / pdfPages : 0;
+      await renderPdfPage();
+    }
+  }
+
   async function openPdf(bytes: Uint8Array, saved: ProgressEntry | null, hash: string) {
     const pdfjs = await import("pdfjs-dist");
     const worker = await import("pdfjs-dist/build/pdf.worker.min.mjs?url");
@@ -311,7 +461,8 @@
     pdfPage = page;
     readPercent = doc.numPages > 0 ? page / doc.numPages : 0;
     await tick();
-    await renderPdfPage();
+    if (readerOptions.mode === "scroll") await setupPdfScroll(page);
+    else await renderPdfPage();
   }
 
   async function goToPdfPage(target: number) {
@@ -328,15 +479,23 @@
   }
 
   function pdfStep(delta: number) {
-    void goToPdfPage(pdfPage + delta);
+    if (readerOptions.mode === "scroll") {
+      const next = Math.min(pdfPages || 1, Math.max(1, pdfPage + delta));
+      if (next === pdfPage) return;
+      scrollToPdfPage(next, prefersReducedMotion.current ? "auto" : "smooth");
+    } else {
+      void goToPdfPage(pdfPage + delta);
+    }
   }
 
   function onWindowResize() {
     if (reading?.format !== "pdf") return;
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
-      if (reading?.format === "pdf") void renderPdfPage();
-    }, 120);
+      if (reading?.format !== "pdf") return;
+      if (readerOptions.mode === "scroll") void setupPdfScroll(pdfPage);
+      else void renderPdfPage();
+    }, 140);
   }
 
   async function openEpub(buffer: ArrayBuffer, saved: ProgressEntry | null, hash: string) {
@@ -481,8 +640,20 @@
   }
 
   function onReaderScroll() {
-    if (!reading || reading.format === "pdf") return;
+    if (!reading) return;
     cancelAnimationFrame(scrollFrame);
+    if (reading.format === "pdf") {
+      if (readerOptions.mode !== "scroll") return;
+      scrollFrame = requestAnimationFrame(() => {
+        if (!reading || reading.format !== "pdf" || readerOptions.mode !== "scroll") return;
+        const page = pdfPageFromScroll();
+        if (page === pdfPage) return;
+        pdfPage = page;
+        readPercent = pdfPages > 0 ? page / pdfPages : 0;
+        scheduleSave(reading.hash, readPercent, makePdfLocator(page, pdfPages));
+      });
+      return;
+    }
     scrollFrame = requestAnimationFrame(() => {
       if (!reading || !readerEl || reading.format === "pdf") return;
       const ratio = scrollRatio(readerEl.scrollTop, readerEl.scrollHeight, readerEl.clientHeight);
@@ -681,24 +852,22 @@
           </button>
         </div>
       {/if}
-      {#if reading.format !== "pdf"}
-        <button
-          class="step-button"
-          class:active={settingsOpen}
-          type="button"
-          onclick={() => (settingsOpen = !settingsOpen)}
-          aria-label="Reading options"
-          aria-expanded={settingsOpen}
-          title="Reading options"
-        >
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-            <path d="M2 4.5h7M12 4.5h2M2 8h2M7 8h7M2 11.5h5M10 11.5h4"></path>
-            <circle cx="10.5" cy="4.5" r="1.5"></circle>
-            <circle cx="5.5" cy="8" r="1.5"></circle>
-            <circle cx="8.5" cy="11.5" r="1.5"></circle>
-          </svg>
-        </button>
-      {/if}
+      <button
+        class="step-button"
+        class:active={settingsOpen}
+        type="button"
+        onclick={() => (settingsOpen = !settingsOpen)}
+        aria-label="Reading options"
+        aria-expanded={settingsOpen}
+        title="Reading options"
+      >
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+          <path d="M2 4.5h7M12 4.5h2M2 8h2M7 8h7M2 11.5h5M10 11.5h4"></path>
+          <circle cx="10.5" cy="4.5" r="1.5"></circle>
+          <circle cx="5.5" cy="8" r="1.5"></circle>
+          <circle cx="8.5" cy="11.5" r="1.5"></circle>
+        </svg>
+      </button>
       <span class="reader-percent">{formatPercent(readPercent)}</span>
     </header>
 
@@ -750,6 +919,27 @@
             </div>
           </div>
         {/if}
+        {#if reading.format === "pdf"}
+          <div class="option-row">
+            <span class="option-label">Mode</span>
+            <div class="option-group">
+              <button
+                type="button"
+                class:active={readerOptions.mode === "paged"}
+                onclick={() => setReaderOption({ mode: "paged" })}
+              >
+                Paged
+              </button>
+              <button
+                type="button"
+                class:active={readerOptions.mode === "scroll"}
+                onclick={() => setReaderOption({ mode: "scroll" })}
+              >
+                Scroll
+              </button>
+            </div>
+          </div>
+        {/if}
         {#if reading.format === "epub" || reading.format === "markdown" || reading.format === "txt"}
           <div class="option-row">
             <span class="option-label">Text size</span>
@@ -783,9 +973,13 @@
       {:else}
         <div class="reader-scroll" bind:this={readerEl} onscroll={onReaderScroll}>
           {#if reading.format === "pdf"}
-            <div class="pdf-stage">
-              <canvas bind:this={pdfCanvas}></canvas>
-            </div>
+            {#if readerOptions.mode === "scroll"}
+              <div class="pdf-scroll" bind:this={pdfScrollHost}></div>
+            {:else}
+              <div class="pdf-stage">
+                <canvas bind:this={pdfCanvas}></canvas>
+              </div>
+            {/if}
           {:else if reading.format === "markdown"}
             <article
               class="prose"
@@ -2814,6 +3008,30 @@
     background: #fff;
     box-shadow: 0 18px 40px -32px color-mix(in srgb, var(--ink) 70%, transparent);
     animation: preview-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .pdf-scroll {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+  }
+
+  .pdf-scroll :global(.pdf-page-shell) {
+    position: relative;
+    width: 100%;
+    max-width: 920px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    box-shadow: 0 18px 40px -32px color-mix(in srgb, var(--ink) 70%, transparent);
+  }
+
+  .pdf-scroll :global(.pdf-page-shell canvas) {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: #fff;
   }
 
   .page-controls {
