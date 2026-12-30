@@ -1,0 +1,389 @@
+use serde_json::{Value, json};
+use spectacles_sync::{Config, start};
+use tempfile::TempDir;
+
+struct TestServer {
+    _dir: TempDir,
+    base: String,
+    db_path: std::path::PathBuf,
+}
+
+impl TestServer {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sync.db");
+        let mut config = Config::new(&db_path);
+        config.port = 0;
+        let running = start(config).unwrap();
+        let base = format!("http://{}", running.addr);
+        Self {
+            _dir: dir,
+            base,
+            db_path,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+}
+
+fn call(method: &str, url: &str, token: Option<&str>, body: Option<Value>) -> (u16, Value) {
+    let mut request = match method {
+        "GET" => ureq::get(url),
+        "POST" => ureq::post(url),
+        other => panic!("unsupported method {other}"),
+    };
+    if let Some(token) = token {
+        request = request.set("Authorization", &format!("Bearer {token}"));
+    }
+    let result = match body {
+        Some(body) => request.send_json(body),
+        None => request.call(),
+    };
+    match result {
+        Ok(response) => (
+            response.status(),
+            response.into_json::<Value>().unwrap_or(Value::Null),
+        ),
+        Err(ureq::Error::Status(status, response)) => {
+            (status, response.into_json::<Value>().unwrap_or(Value::Null))
+        }
+        Err(error) => panic!("transport error: {error}"),
+    }
+}
+
+fn register(server: &TestServer, username: &str, password: &str) -> String {
+    let (status, body) = call(
+        "POST",
+        &server.url("/api/v1/register"),
+        None,
+        Some(json!({ "username": username, "password": password })),
+    );
+    assert_eq!(status, 200, "register failed: {body}");
+    body["token"].as_str().expect("token").to_string()
+}
+
+fn sync(
+    server: &TestServer,
+    token: &str,
+    cursor: i64,
+    progress: Value,
+    annotations: Value,
+) -> (u16, Value) {
+    call(
+        "POST",
+        &server.url("/api/v1/sync"),
+        Some(token),
+        Some(json!({ "cursor": cursor, "progress": progress, "annotations": annotations })),
+    )
+}
+
+#[test]
+fn health_and_account_lifecycle() {
+    let server = TestServer::new();
+
+    let (status, body) = call("GET", &server.url("/health"), None, None);
+    assert_eq!(status, 200);
+    assert_eq!(body["status"], "ok");
+
+    let (status, body) = call(
+        "POST",
+        &server.url("/api/v1/register"),
+        None,
+        Some(json!({ "username": "alice", "password": "secret123" })),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["username"], "alice");
+    let token = body["token"].as_str().unwrap().to_string();
+    assert_eq!(token.len(), 64);
+
+    let (status, _) = call(
+        "POST",
+        &server.url("/api/v1/register"),
+        None,
+        Some(json!({ "username": "ALICE", "password": "secret123" })),
+    );
+    assert_eq!(status, 409, "usernames are case-insensitively unique");
+
+    let (status, _) = call(
+        "POST",
+        &server.url("/api/v1/register"),
+        None,
+        Some(json!({ "username": "ab", "password": "secret123" })),
+    );
+    assert_eq!(status, 400);
+    let (status, _) = call(
+        "POST",
+        &server.url("/api/v1/register"),
+        None,
+        Some(json!({ "username": "bad name", "password": "secret123" })),
+    );
+    assert_eq!(status, 400);
+    let (status, _) = call(
+        "POST",
+        &server.url("/api/v1/register"),
+        None,
+        Some(json!({ "username": "carol", "password": "short" })),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _) = call(
+        "POST",
+        &server.url("/api/v1/login"),
+        None,
+        Some(json!({ "username": "alice", "password": "wrong-password" })),
+    );
+    assert_eq!(status, 401);
+
+    // Login is case-insensitive on the username and returns the stored casing.
+    let (status, body) = call(
+        "POST",
+        &server.url("/api/v1/login"),
+        None,
+        Some(json!({ "username": "ALICE", "password": "secret123" })),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["username"], "alice");
+    let second_token = body["token"].as_str().unwrap().to_string();
+    assert_ne!(token, second_token);
+
+    let (status, body) = call("GET", &server.url("/api/v1/me"), Some(&second_token), None);
+    assert_eq!(status, 200);
+    assert_eq!(body["username"], "alice");
+
+    let (status, _) = call("GET", &server.url("/api/v1/me"), None, None);
+    assert_eq!(status, 401);
+    let (status, _) = call("GET", &server.url("/api/v1/me"), Some("not-a-token"), None);
+    assert_eq!(status, 401);
+
+    let (status, _) = call(
+        "POST",
+        &server.url("/api/v1/logout"),
+        Some(&second_token),
+        None,
+    );
+    assert_eq!(status, 200);
+    let (status, _) = call("GET", &server.url("/api/v1/me"), Some(&second_token), None);
+    assert_eq!(status, 401);
+    // The other session is untouched.
+    let (status, _) = call("GET", &server.url("/api/v1/me"), Some(&token), None);
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn expired_sessions_are_rejected() {
+    let server = TestServer::new();
+    let token = register(&server, "alice", "secret123");
+    {
+        let conn = rusqlite::Connection::open(&server.db_path).unwrap();
+        conn.execute("UPDATE sessions SET expires_at = 1", [])
+            .unwrap();
+    }
+    let (status, _) = call("GET", &server.url("/api/v1/me"), Some(&token), None);
+    assert_eq!(status, 401);
+}
+
+#[test]
+fn sync_round_trip_cursor_and_last_write_wins() {
+    let server = TestServer::new();
+    let token = register(&server, "alice", "secret123");
+
+    let progress = json!([{
+        "hash": "book-a",
+        "locator": "{\"kind\":\"scroll\",\"ratio\":0.25}",
+        "percent": 0.25,
+        "updatedAt": 10
+    }]);
+    let annotations = json!([{
+        "id": "ann-1",
+        "hash": "book-a",
+        "locator": "{\"kind\":\"text\",\"start\":0,\"end\":4,\"percent\":0}",
+        "quote": "once",
+        "note": "first",
+        "createdAt": 10,
+        "updatedAt": 10
+    }]);
+
+    let (status, body) = sync(&server, &token, 0, progress, annotations);
+    assert_eq!(status, 200, "{body}");
+    let cursor = body["cursor"].as_i64().unwrap();
+    assert_eq!(cursor, 2);
+    assert_eq!(body["progress"].as_array().unwrap().len(), 1);
+    assert_eq!(body["annotations"].as_array().unwrap().len(), 1);
+    assert_eq!(body["annotations"][0]["note"], "first");
+
+    // Nothing new since the cursor.
+    let (status, body) = sync(&server, &token, cursor, json!([]), json!([]));
+    assert_eq!(status, 200);
+    assert_eq!(body["cursor"], cursor);
+    assert!(body["progress"].as_array().unwrap().is_empty());
+    assert!(body["annotations"].as_array().unwrap().is_empty());
+
+    // Older writes are ignored; newer ones win and appear in the pull.
+    let (_, body) = sync(
+        &server,
+        &token,
+        cursor,
+        json!([{ "hash": "book-a", "locator": "old", "percent": 0.01, "updatedAt": 5 }]),
+        json!([{
+            "id": "ann-1", "hash": "book-a", "locator": "old", "quote": "old", "note": "stale",
+            "createdAt": 1, "updatedAt": 5
+        }]),
+    );
+    assert_eq!(body["cursor"], cursor);
+    assert!(body["progress"].as_array().unwrap().is_empty());
+    assert!(body["annotations"].as_array().unwrap().is_empty());
+
+    let (_, body) = sync(
+        &server,
+        &token,
+        cursor,
+        json!([{ "hash": "book-a", "locator": "new", "percent": 0.75, "updatedAt": 20 }]),
+        json!([{
+            "id": "ann-1", "hash": "book-a", "locator": "new", "quote": "once", "note": "edited",
+            "createdAt": 10, "updatedAt": 20
+        }]),
+    );
+    let cursor2 = body["cursor"].as_i64().unwrap();
+    assert_eq!(cursor2, 4);
+    assert_eq!(body["progress"].as_array().unwrap().len(), 1);
+    assert_eq!(body["progress"][0]["percent"], 0.75);
+    assert_eq!(body["annotations"][0]["note"], "edited");
+
+    // Tombstones propagate.
+    let (_, body) = sync(
+        &server,
+        &token,
+        cursor2,
+        json!([]),
+        json!([{
+            "id": "ann-1", "hash": "book-a", "locator": "new", "quote": "once", "note": "edited",
+            "createdAt": 10, "updatedAt": 30, "deletedAt": 30
+        }]),
+    );
+    assert_eq!(body["cursor"], 5);
+    assert_eq!(body["annotations"][0]["deletedAt"], 30);
+
+    // A cursor ahead of the server (e.g. server database reset) re-pulls everything.
+    let (_, body) = sync(&server, &token, 9999, json!([]), json!([]));
+    assert_eq!(body["cursor"], 5);
+    assert_eq!(body["progress"].as_array().unwrap().len(), 1);
+    assert_eq!(body["annotations"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn data_is_isolated_per_account() {
+    let server = TestServer::new();
+    let alice = register(&server, "alice", "secret123");
+    let bob = register(&server, "bob", "secret123");
+
+    let (status, _) = sync(
+        &server,
+        &alice,
+        0,
+        json!([{ "hash": "shared-book", "locator": "a", "percent": 0.5, "updatedAt": 10 }]),
+        json!([{
+            "id": "same-id", "hash": "shared-book", "locator": "a", "quote": "alice quote",
+            "note": "alice note", "createdAt": 10, "updatedAt": 10
+        }]),
+    );
+    assert_eq!(status, 200);
+
+    // Bob can use the same hash and even the same annotation id without seeing or touching Alice's data.
+    let (status, body) = sync(
+        &server,
+        &bob,
+        0,
+        json!([{ "hash": "shared-book", "locator": "b", "percent": 0.9, "updatedAt": 11 }]),
+        json!([{
+            "id": "same-id", "hash": "shared-book", "locator": "b", "quote": "bob quote",
+            "note": "bob note", "createdAt": 11, "updatedAt": 11
+        }]),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["annotations"].as_array().unwrap().len(), 1);
+    assert_eq!(body["annotations"][0]["note"], "bob note");
+
+    let (_, alice_view) = sync(&server, &alice, 0, json!([]), json!([]));
+    assert_eq!(alice_view["progress"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_view["progress"][0]["locator"], "a");
+    let alice_anns = alice_view["annotations"].as_array().unwrap();
+    assert_eq!(alice_anns.len(), 1);
+    assert_eq!(alice_anns[0]["note"], "alice note");
+
+    let (_, bob_view) = sync(&server, &bob, 0, json!([]), json!([]));
+    assert_eq!(bob_view["progress"].as_array().unwrap().len(), 1);
+    assert_eq!(bob_view["progress"][0]["locator"], "b");
+    assert_eq!(bob_view["annotations"][0]["note"], "bob note");
+}
+
+#[test]
+fn sync_requests_are_validated() {
+    let server = TestServer::new();
+    let (status, _) = sync(&server, "no-such-token", 0, json!([]), json!([]));
+    assert_eq!(status, 401);
+
+    let token = register(&server, "alice", "secret123");
+    let sync_url = server.url("/api/v1/sync");
+
+    let (status, _) = call(
+        "POST",
+        &sync_url,
+        Some(&token),
+        Some(json!({ "cursor": -1 })),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _) = sync(
+        &server,
+        &token,
+        0,
+        json!([{ "hash": "", "locator": "", "percent": 0.5, "updatedAt": 1 }]),
+        json!([]),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _) = sync(
+        &server,
+        &token,
+        0,
+        json!([{ "hash": "book", "locator": "x", "percent": 0.5, "updatedAt": -1 }]),
+        json!([]),
+    );
+    assert_eq!(status, 400);
+
+    let long_note = "x".repeat(20_001);
+    let (status, _) = sync(
+        &server,
+        &token,
+        0,
+        json!([]),
+        json!([{
+            "id": "a1", "hash": "book", "locator": "x", "quote": "q", "note": long_note,
+            "createdAt": 1, "updatedAt": 1
+        }]),
+    );
+    assert_eq!(status, 400);
+
+    let (status, _) = sync(
+        &server,
+        &token,
+        0,
+        json!([]),
+        json!([{
+            "id": "", "hash": "book", "locator": "x", "quote": "q", "note": "",
+            "createdAt": 1, "updatedAt": 1
+        }]),
+    );
+    assert_eq!(status, 400);
+
+    // Bad JSON is a 400, not a crash.
+    let response = ureq::post(&sync_url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .send_string("not json");
+    match response {
+        Err(ureq::Error::Status(status, _)) => assert_eq!(status, 400),
+        other => panic!("expected 400, got {other:?}"),
+    }
+}
