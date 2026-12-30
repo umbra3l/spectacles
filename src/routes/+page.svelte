@@ -166,6 +166,22 @@
     </svg>
   {/snippet}
 
+  {#snippet collapseIcon()}
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+      <rect x="1.75" y="2.75" width="12.5" height="10.5"></rect>
+      <line x1="5.75" y1="2.75" x2="5.75" y2="13.25"></line>
+      <path d="M10.75 5.75 8.25 8l2.5 2.25"></path>
+    </svg>
+  {/snippet}
+
+  {#snippet expandIcon()}
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+      <rect x="1.75" y="2.75" width="12.5" height="10.5"></rect>
+      <line x1="5.75" y1="2.75" x2="5.75" y2="13.25"></line>
+      <path d="M8.25 5.75 10.75 8l-2.5 2.25"></path>
+    </svg>
+  {/snippet}
+
   {#snippet allIcon()}
     <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
       <rect x="2" y="2" width="5" height="5"></rect>
@@ -200,8 +216,20 @@
   <aside class="sidebar" class:collapsed={sidebarCollapsed} aria-label="Library navigation">
     <div class="sidebar-expanded" aria-hidden={sidebarCollapsed} inert={sidebarCollapsed}>
       <div class="brand">
-        <span class="wordmark">Spectacles</span>
-        <span class="tagline">Local reading library</span>
+        <div class="brand-text">
+          <span class="wordmark">Spectacles</span>
+          <span class="tagline">Local reading library</span>
+        </div>
+        <button
+          class="brand-toggle"
+          type="button"
+          onclick={toggleSidebar}
+          aria-label="Collapse sidebar"
+          aria-expanded={!sidebarCollapsed}
+          title="Collapse sidebar (Ctrl+B)"
+        >
+          {@render collapseIcon()}
+        </button>
       </div>
 
       <nav aria-label="Library filters">
@@ -242,7 +270,17 @@
     </div>
 
     <div class="sidebar-rail" aria-hidden={!sidebarCollapsed} inert={!sidebarCollapsed}>
-      <div class="rail-brand" title="Spectacles">{@render brandMark()}</div>
+      <button
+        class="rail-brand"
+        type="button"
+        onclick={toggleSidebar}
+        aria-label="Expand sidebar"
+        aria-expanded={!sidebarCollapsed}
+        title="Expand sidebar (Ctrl+B)"
+      >
+        <span class="icon-glasses">{@render brandMark()}</span>
+        <span class="icon-expand">{@render expandIcon()}</span>
+      </button>
       <nav class="rail-nav" aria-label="Library filters">
         <button
           class="rail-item"
@@ -275,19 +313,6 @@
   <section class="main">
     <header class="topbar">
       <div class="topbar-left">
-        <button
-          class="icon-button sidebar-toggle"
-          type="button"
-          onclick={toggleSidebar}
-          aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-          aria-expanded={!sidebarCollapsed}
-          title="Toggle sidebar (Ctrl+B)"
-        >
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-            <rect x="1.75" y="2.75" width="12.5" height="10.5"></rect>
-            <line x1="5.75" y1="2.75" x2="5.75" y2="13.25"></line>
-          </svg>
-        </button>
         <div class="view-head">
           <h1 class="view-title">{viewTitle}</h1>
           {#if !loading}<span class="view-count">{viewCount}</span>{/if}
@@ -520,13 +545,54 @@
   }
 
   .rail-brand {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
     width: 100%;
     height: 82px;
+    padding: 0;
+    border: 0;
     border-bottom: 1.5px solid var(--ink);
+    border-radius: 0;
+    background: transparent;
     color: var(--field);
+    cursor: pointer;
+    transition:
+      background 140ms ease,
+      color 140ms ease;
+  }
+
+  .rail-brand:hover,
+  .rail-brand:focus-visible {
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+    color: var(--ink);
+  }
+
+  .rail-brand .icon-glasses,
+  .rail-brand .icon-expand {
+    position: absolute;
+    display: inline-flex;
+    transition:
+      opacity 140ms ease,
+      transform 180ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  .rail-brand .icon-expand {
+    opacity: 0;
+    transform: translateX(-6px) scale(0.86);
+  }
+
+  .rail-brand:hover .icon-glasses,
+  .rail-brand:focus-visible .icon-glasses {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+
+  .rail-brand:hover .icon-expand,
+  .rail-brand:focus-visible .icon-expand {
+    opacity: 1;
+    transform: translateX(0) scale(1);
   }
 
   .rail-nav {
@@ -571,11 +637,49 @@
 
   .brand {
     display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    height: 82px;
+    padding: 18px 12px 16px 20px;
+    border-bottom: 1.5px solid var(--ink);
+  }
+
+  .brand-text {
+    display: flex;
     flex-direction: column;
     gap: 6px;
-    height: 82px;
-    padding: 18px 20px 16px;
-    border-bottom: 1.5px solid var(--ink);
+    min-width: 0;
+  }
+
+  .brand-toggle {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    transition:
+      background 140ms ease,
+      color 140ms ease,
+      border-color 140ms ease,
+      transform 90ms ease;
+  }
+
+  .brand-toggle:hover {
+    border-color: var(--ink);
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .brand-toggle:active {
+    transform: scale(0.92);
   }
 
   .wordmark {
@@ -682,36 +786,6 @@
     align-items: center;
     gap: 12px;
     min-width: 0;
-  }
-
-  .icon-button {
-    display: inline-flex;
-    flex: none;
-    align-items: center;
-    justify-content: center;
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    border: 1px solid var(--line);
-    border-radius: 0;
-    background: transparent;
-    color: var(--ink);
-    cursor: pointer;
-    transition:
-      background 140ms ease,
-      color 140ms ease,
-      border-color 140ms ease,
-      transform 90ms ease;
-  }
-
-  .icon-button:hover {
-    border-color: var(--ink);
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .icon-button:active {
-    transform: scale(0.93);
   }
 
   .view-head {
@@ -1329,10 +1403,6 @@
 
   @media (max-width: 760px) {
     .sidebar {
-      display: none;
-    }
-
-    .sidebar-toggle {
       display: none;
     }
 
