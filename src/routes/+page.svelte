@@ -90,7 +90,7 @@
   type ViewMode = "gallery" | "list";
 
   interface PendingSelection {
-    kind: "text";
+    kind: "text" | "pdf";
     locator: string;
     quote: string;
     x: number;
@@ -401,6 +401,10 @@
         pendingSelection = null;
         return;
       }
+      if (reading.format === "pdf") {
+        probePdfSelection();
+        return;
+      }
       if (reading.format !== "markdown" && reading.format !== "txt") {
         pendingSelection = null;
         return;
@@ -445,6 +449,110 @@
         y,
       };
     });
+  }
+
+  function round4(value: number): number {
+    return Math.round(value * 10_000) / 10_000;
+  }
+
+  function probePdfSelection() {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+      pendingSelection = null;
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    const textLayer = selectionOwner(range.startContainer)?.closest<HTMLElement>(".textLayer");
+    if (!textLayer || !textLayer.contains(range.endContainer)) {
+      pendingSelection = null;
+      return;
+    }
+    const host = textLayer.closest<HTMLElement>("[data-pdf-page]");
+    const page = host ? Number(host.dataset.pdfPage) : Number.NaN;
+    const rawQuote = selection.toString();
+    const box = textLayer.getBoundingClientRect();
+    if (
+      !host ||
+      !Number.isInteger(page) ||
+      page < 1 ||
+      !rawQuote.trim() ||
+      box.width <= 0 ||
+      box.height <= 0
+    ) {
+      pendingSelection = null;
+      return;
+    }
+    const rects: Array<{ x: number; y: number; w: number; h: number }> = [];
+    for (const rect of Array.from(range.getClientRects())) {
+      const left = Math.max(rect.left, box.left);
+      const top = Math.max(rect.top, box.top);
+      const right = Math.min(rect.right, box.right);
+      const bottom = Math.min(rect.bottom, box.bottom);
+      const width = right - left;
+      const height = bottom - top;
+      if (width < 0.5 || height < 0.5) continue;
+      const x = Math.min(1, Math.max(0, (left - box.left) / box.width));
+      const y = Math.min(1, Math.max(0, (top - box.top) / box.height));
+      const w = Math.min(1 - x, width / box.width);
+      const h = Math.min(1 - y, height / box.height);
+      if (w <= 0 || h <= 0) continue;
+      rects.push({ x: round4(x), y: round4(y), w: round4(w), h: round4(h) });
+      if (rects.length >= 200) break;
+    }
+    if (rects.length === 0) {
+      pendingSelection = null;
+      return;
+    }
+    const rangeBox = range.getBoundingClientRect();
+    const x = Math.min(window.innerWidth - 84, Math.max(84, rangeBox.left + rangeBox.width / 2));
+    let y = rangeBox.top - 28;
+    if (y < 30) y = rangeBox.bottom + 28;
+    y = Math.min(window.innerHeight - 26, Math.max(26, y));
+    pendingSelection = {
+      kind: "pdf",
+      quote: clipAnnotationQuote(rawQuote),
+      locator: JSON.stringify({
+        kind: "pdf",
+        page,
+        rects,
+        percent: pdfPages > 0 ? page / pdfPages : 0,
+      }),
+      x,
+      y,
+    };
+  }
+
+  function paintPdfAnnotationLayer(host: HTMLElement, page: number) {
+    let layer = host.querySelector<HTMLDivElement>(":scope > .annotation-layer");
+    if (!layer) {
+      layer = document.createElement("div");
+      layer.className = "annotation-layer";
+      host.append(layer);
+    }
+    layer.replaceChildren();
+    for (const annotation of annotations) {
+      const locator = parseAnnotationLocator(annotation.locator);
+      if (!locator || locator.kind !== "pdf" || locator.page !== page) continue;
+      for (const rect of locator.rects) {
+        const mark = document.createElement("span");
+        mark.className = "pdf-annotation-mark";
+        mark.dataset.annotationId = String(annotation.id);
+        mark.style.left = `${rect.x * 100}%`;
+        mark.style.top = `${rect.y * 100}%`;
+        mark.style.width = `${rect.w * 100}%`;
+        mark.style.height = `${rect.h * 100}%`;
+        layer.append(mark);
+      }
+    }
+    layer.hidden = layer.childElementCount === 0;
+  }
+
+  function refreshPdfAnnotationLayers() {
+    if (!readerEl) return;
+    for (const host of readerEl.querySelectorAll<HTMLElement>("[data-pdf-page]")) {
+      const page = Number(host.dataset.pdfPage);
+      if (Number.isInteger(page) && page > 0) paintPdfAnnotationLayer(host, page);
+    }
   }
 
   async function createAnnotation(openNote: boolean) {
@@ -801,6 +909,7 @@
       const viewport = page.getViewport({ scale: scale * dpr });
       const wrap = document.createElement("div");
       wrap.className = "pdf-page";
+      wrap.dataset.pdfPage = String(number);
       const canvas = document.createElement("canvas");
       canvas.width = Math.max(1, Math.floor(viewport.width));
       canvas.height = Math.max(1, Math.floor(viewport.height));
@@ -812,6 +921,7 @@
       textHost.style.height = `${Math.floor(cssViewport.height)}px`;
       wrap.append(canvas, textHost);
       host.append(wrap);
+      paintPdfAnnotationLayer(wrap, number);
       const task = page.render({ canvas, viewport });
       pdfRenderTask = task;
       try {
@@ -965,9 +1075,11 @@
       shell.style.aspectRatio = `1 / ${aspect}`;
       shell.style.width = `${initialWidth}px`;
       shell.dataset.index = String(index);
+      shell.dataset.pdfPage = String(index + 1);
       const canvas = document.createElement("canvas");
       shell.append(canvas);
       host.append(shell);
+      paintPdfAnnotationLayer(shell, index + 1);
       pdfScrollShells.push(shell);
       pdfScrollCanvases.push(canvas);
       pdfScrollRendered.push(false);
@@ -1494,6 +1606,15 @@
     const list = annotations;
     const isEditing = editing;
     if (!hash || isEditing) return;
+    if (format === "pdf") {
+      void mode;
+      void list;
+      void tick().then(() => {
+        if (reading?.hash !== hash) return;
+        refreshPdfAnnotationLayers();
+      });
+      return;
+    }
     if (format !== "markdown" && format !== "txt") return;
     void mode;
     void html;
