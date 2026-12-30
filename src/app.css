@@ -106,6 +106,33 @@ button {
   color: #101418;
 }
 
+/* PDF page box — built imperatively by the paged renderer (single page or spread). */
+.pdf-page {
+  position: relative;
+  flex: none;
+  border: 1px solid var(--line);
+  background: #fff;
+  box-shadow: 0 18px 40px -32px color-mix(in srgb, var(--ink) 70%, transparent);
+  animation: pdf-page-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.pdf-page canvas {
+  display: block;
+  border: 0;
+  background: #fff;
+}
+
+@keyframes pdf-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 /* pdf.js text layer — global because pdf.js creates the spans imperatively. */
 .textLayer {
   position: absolute;
