@@ -76,10 +76,14 @@
     next(): Promise<void>;
     close(): void;
     goTo?(target: string): Promise<unknown>;
+    getCFI?(index: number, range: Range): string;
+    addAnnotation?(annotation: { value: string }, remove?: boolean): Promise<unknown>;
+    deleteAnnotation?(annotation: { value: string }): Promise<unknown>;
     book?: { transformTarget?: EventTarget };
     renderer?: {
       setStyles(styles: string): void;
       setAttribute?(name: string, value: string): void;
+      getContents?(): Array<{ doc?: Document; index?: number }>;
     };
   }
 
@@ -90,7 +94,7 @@
   type ViewMode = "gallery" | "list";
 
   interface PendingSelection {
-    kind: "text" | "pdf";
+    kind: "text" | "pdf" | "epub";
     locator: string;
     quote: string;
     x: number;
@@ -155,6 +159,8 @@
   let epubHost: HTMLDivElement | undefined = $state();
   let epubView: FoliateView | undefined;
   let lastCfi = "";
+  let epubAnnotationTimer: ReturnType<typeof setTimeout> | undefined;
+  const epubAppliedAnnotations = new Set<string>();
   let epubBuffer: ArrayBuffer | undefined;
   let epubReloadTimer: ReturnType<typeof setTimeout> | undefined;
   let readerOptions = $state<ReaderOptions>({ ...DEFAULT_READER_OPTIONS });
@@ -405,6 +411,7 @@
         probePdfSelection();
         return;
       }
+      if (reading.format === "epub") return;
       if (reading.format !== "markdown" && reading.format !== "txt") {
         pendingSelection = null;
         return;
@@ -522,6 +529,105 @@
     };
   }
 
+  function clearSelectionEverywhere() {
+    window.getSelection()?.removeAllRanges();
+    for (const content of epubView?.renderer?.getContents?.() ?? []) {
+      content.doc?.getSelection()?.removeAllRanges();
+    }
+  }
+
+  function onWindowMouseDown(event: MouseEvent) {
+    if (!pendingSelection || reading?.format !== "epub") return;
+    const target = event.target as Element | null;
+    if (target?.closest?.(".selection-toolbar")) return;
+    pendingSelection = null;
+  }
+
+  function probeEpubSelection(view: FoliateView, doc: Document, index: number, hash: string) {
+    if (reading?.hash !== hash || reading.format !== "epub" || editing) return;
+    const selection = doc.getSelection();
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+      if (pendingSelection?.kind === "epub") pendingSelection = null;
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    const rawQuote = selection.toString();
+    if (!rawQuote.trim()) {
+      if (pendingSelection?.kind === "epub") pendingSelection = null;
+      return;
+    }
+    let cfi = "";
+    try {
+      cfi = view.getCFI?.(index, range) ?? "";
+    } catch {
+      cfi = "";
+    }
+    if (!cfi) {
+      pendingSelection = null;
+      return;
+    }
+    const frameRect = doc.defaultView?.frameElement?.getBoundingClientRect();
+    const readerRect = readerEl?.getBoundingClientRect();
+    const offsetLeft = frameRect?.left ?? readerRect?.left ?? 0;
+    const offsetTop = frameRect?.top ?? readerRect?.top ?? 0;
+    const rangeRect = range.getBoundingClientRect();
+    const x = Math.min(
+      window.innerWidth - 84,
+      Math.max(84, offsetLeft + rangeRect.left + rangeRect.width / 2),
+    );
+    let y = offsetTop + rangeRect.top - 28;
+    if (y < 30) y = offsetTop + rangeRect.bottom + 28;
+    y = Math.min(window.innerHeight - 26, Math.max(26, y));
+    pendingSelection = {
+      kind: "epub",
+      quote: clipAnnotationQuote(rawQuote),
+      locator: JSON.stringify({ kind: "epub", cfi, fraction: readPercent }),
+      x,
+      y,
+    };
+  }
+
+  function attachEpubSelection(view: FoliateView, doc: Document, index: number, hash: string) {
+    const check = () => probeEpubSelection(view, doc, index, hash);
+    doc.addEventListener("pointerup", check);
+    doc.addEventListener("keyup", check);
+  }
+
+  function scheduleEpubAnnotationSync() {
+    clearTimeout(epubAnnotationTimer);
+    epubAnnotationTimer = setTimeout(() => void syncEpubAnnotations(), 60);
+  }
+
+  async function syncEpubAnnotations() {
+    const view = epubView;
+    const book = reading;
+    if (!view || !book || book.format !== "epub") return;
+    if (typeof view.addAnnotation !== "function") return;
+    const wanted = new Set<string>();
+    for (const annotation of annotations) {
+      const locator = parseAnnotationLocator(annotation.locator);
+      if (locator?.kind === "epub") wanted.add(locator.cfi);
+    }
+    for (const cfi of [...epubAppliedAnnotations]) {
+      if (wanted.has(cfi)) continue;
+      epubAppliedAnnotations.delete(cfi);
+      try {
+        await view.deleteAnnotation?.({ value: cfi });
+      } catch {
+        // section not loaded
+      }
+    }
+    for (const cfi of wanted) {
+      if (reading?.hash !== book.hash) return;
+      epubAppliedAnnotations.add(cfi);
+      try {
+        await view.addAnnotation?.({ value: cfi });
+      } catch {
+        // section not loaded yet; retried when the section loads
+      }
+    }
+  }
+
   function paintPdfAnnotationLayer(host: HTMLElement, page: number) {
     let layer = host.querySelector<HTMLDivElement>(":scope > .annotation-layer");
     if (!layer) {
@@ -581,7 +687,7 @@
         }
       }
       pendingSelection = null;
-      window.getSelection()?.removeAllRanges();
+      clearSelectionEverywhere();
     } catch (cause) {
       annotationError = `Could not save highlight: ${String(cause)}`;
     } finally {
@@ -793,6 +899,8 @@
       epubView.remove();
       epubView = undefined;
     }
+    clearTimeout(epubAnnotationTimer);
+    epubAppliedAnnotations.clear();
     lastCfi = "";
   }
 
@@ -1227,6 +1335,28 @@
       if (typeof detail.cfi === "string" && detail.cfi.length > 0) lastCfi = detail.cfi;
       scheduleSave(hash, fraction, makeCfiLocator(lastCfi, fraction));
     });
+    const overlayerModule = await import("$lib/foliate-js/overlayer.js");
+    if (reading?.hash !== hash) {
+      teardownEpub();
+      return;
+    }
+    view.addEventListener("draw-annotation", (event) => {
+      const detail = (event as CustomEvent).detail as {
+        draw?: (drawer: (rects: DOMRectList) => Element, options?: unknown) => void;
+      };
+      detail?.draw?.(
+        (rects) => overlayerModule.Overlayer.highlight(rects, { color: "#ffd400" }),
+        {},
+      );
+    });
+    view.addEventListener("load", (event) => {
+      if (reading?.hash !== hash) return;
+      const detail = (event as CustomEvent).detail as { doc?: Document; index?: number };
+      if (detail?.doc && typeof detail.index === "number") {
+        attachEpubSelection(view, detail.doc, detail.index, hash);
+      }
+      scheduleEpubAnnotationSync();
+    });
     view.renderer?.setAttribute?.(
       "flow",
       readerOptions.mode === "scroll" ? "scrolled" : "paginated",
@@ -1243,6 +1373,7 @@
         ? { lastLocation: restored.cfi }
         : { lastLocation: { fraction: restored.fraction } },
     );
+    if (reading?.hash === hash) scheduleEpubAnnotationSync();
   }
 
   async function epubStep(forward: boolean) {
@@ -1505,7 +1636,7 @@
     if (event.key === "Escape") {
       if (pendingSelection) {
         pendingSelection = null;
-        window.getSelection()?.removeAllRanges();
+        clearSelectionEverywhere();
       } else if (settingsOpen) {
         settingsOpen = false;
       } else if (notesOpen) {
@@ -1615,6 +1746,12 @@
       });
       return;
     }
+    if (format === "epub") {
+      void mode;
+      void list;
+      scheduleEpubAnnotationSync();
+      return;
+    }
     if (format !== "markdown" && format !== "txt") return;
     void mode;
     void html;
@@ -1637,7 +1774,12 @@
   <title>Spectacles</title>
 </svelte:head>
 
-<svelte:window onkeydown={onKeydown} onmouseup={scheduleSelectionProbe} onkeyup={scheduleSelectionProbe} />
+<svelte:window
+  onkeydown={onKeydown}
+  onmousedown={onWindowMouseDown}
+  onmouseup={scheduleSelectionProbe}
+  onkeyup={scheduleSelectionProbe}
+/>
 
 {#if reading}
   <section class="reader" aria-label="Reader">
