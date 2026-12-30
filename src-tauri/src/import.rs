@@ -1,8 +1,8 @@
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::library::{BookFormat, ScanError, scan_library};
+use crate::library::{BookFormat, ScanError, scan_files, scan_library};
 use crate::store::{ImportSummary, LibraryStore, StoreError, StoredBook};
 
 #[derive(Debug)]
@@ -54,6 +54,32 @@ pub fn import_directory_at(
     let books = scan_library(root)?;
     let mut store = LibraryStore::open(db_path)?;
     Ok(store.import_books(&books, added_at)?)
+}
+
+/// Hash the chosen files and add unseen books to the library database at `db_path`.
+pub fn import_files(db_path: &Path, paths: &[PathBuf]) -> Result<ImportSummary, ImportError> {
+    import_files_at(db_path, paths, now_unix())
+}
+
+pub fn import_files_at(
+    db_path: &Path,
+    paths: &[PathBuf],
+    added_at: i64,
+) -> Result<ImportSummary, ImportError> {
+    let books = scan_files(paths)?;
+    let mut store = LibraryStore::open(db_path)?;
+    Ok(store.import_books(&books, added_at)?)
+}
+
+/// Remove a book (and its progress) from the library. The file on disk is untouched.
+pub fn remove_book(db_path: &Path, hash: &str) -> Result<bool, String> {
+    if !crate::preview::is_valid_hash(hash) {
+        return Err("invalid book hash".to_string());
+    }
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .remove_book(hash)
+        .map_err(|error| error.to_string())
 }
 
 pub fn list_library(db_path: &Path) -> Result<Vec<StoredBook>, ImportError> {

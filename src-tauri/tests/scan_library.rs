@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use spectacles_lib::library::{BookFormat, scan_library};
+use spectacles_lib::library::{BookFormat, scan_files, scan_library};
 use tempfile::TempDir;
 
 fn write(root: &Path, rel: &str, bytes: &[u8]) {
@@ -113,4 +113,37 @@ fn missing_root_is_an_error() {
     let missing = dir.path().join("does-not-exist");
 
     assert!(scan_library(&missing).is_err());
+}
+
+#[test]
+fn scan_files_picks_only_selected_supported_files() {
+    let dir = temp();
+    let root = dir.path();
+    write(root, "a.epub", b"a");
+    write(root, "copy.epub", b"a");
+    write(root, "d.txt", b"d");
+    write(root, "skip.pdf", b"skip");
+    write(root, "skip.jpg", b"img");
+    write(root, "unpicked.pdf", b"unpicked");
+
+    let picks = vec![
+        root.join("d.txt"),
+        root.join("copy.epub"),
+        root.join("a.epub"),
+        root.join("skip.jpg"),
+        root.join("skip.pdf"),
+        root.join("missing.txt"),
+        root.to_path_buf(),
+    ];
+    let books = scan_files(&picks).unwrap();
+
+    let names: Vec<_> = books
+        .iter()
+        .map(|b| b.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["a.epub", "d.txt", "skip.pdf"]);
+    assert_eq!(books[0].format, BookFormat::Epub);
+    assert_eq!(books[1].format, BookFormat::Txt);
+    assert_eq!(books[2].format, BookFormat::Pdf);
+    assert!(scan_files(&[]).unwrap().is_empty());
 }

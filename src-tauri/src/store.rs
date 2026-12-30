@@ -280,6 +280,14 @@ impl LibraryStore {
         Ok(entries)
     }
 
+    /// Remove a book row; its progress cascades. Returns whether the book existed.
+    pub fn remove_book(&mut self, hash: &str) -> Result<bool, StoreError> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM books WHERE hash = ?1", params![hash])?;
+        Ok(removed > 0)
+    }
+
     /// Move a book to a new content hash (after an in-place edit), keeping its progress.
     pub fn rekey_book(
         &mut self,
@@ -610,5 +618,22 @@ mod tests {
         assert!(store.get_progress("old").unwrap().is_none());
         assert_eq!(store.get_progress("new").unwrap().unwrap().percent, 0.5);
         assert!(store.rekey_book("missing", "x", 1).is_err());
+    }
+
+    #[test]
+    fn removes_a_book_and_its_progress() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store
+            .import_books(&[scanned("a", "/a.epub"), scanned("b", "/b.epub")], 10)
+            .unwrap();
+        store.save_progress("a", "{}", 0.4, 20).unwrap();
+
+        assert!(store.remove_book("a").unwrap());
+        assert!(!store.remove_book("missing").unwrap());
+
+        assert!(store.get_book("a").unwrap().is_none());
+        assert!(store.get_progress("a").unwrap().is_none());
+        assert_eq!(store.list_books().unwrap().len(), 1);
+        assert_eq!(store.get_book("b").unwrap().unwrap().path, "/b.epub");
     }
 }
