@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::library::{BookFormat, ScanError, scan_files, scan_library};
-use crate::store::{ImportSummary, LibraryStore, StoreError, StoredBook};
+use crate::store::{Annotation, ImportSummary, LibraryStore, StoreError, StoredBook};
 
 #[derive(Debug)]
 pub enum ImportError {
@@ -163,6 +163,69 @@ pub fn save_book_text(db_path: &Path, hash: &str, content: &str) -> Result<Strin
             .map_err(|error| error.to_string())?;
     }
     Ok(new_hash)
+}
+
+const MAX_ANNOTATION_QUOTE_BYTES: usize = 4_000;
+const MAX_ANNOTATION_NOTE_BYTES: usize = 20_000;
+const MAX_ANNOTATION_LOCATOR_BYTES: usize = 10_000;
+
+pub fn list_annotations(db_path: &Path, hash: &str) -> Result<Vec<Annotation>, String> {
+    if !crate::preview::is_valid_hash(hash) {
+        return Err("invalid book hash".to_string());
+    }
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .list_annotations(hash)
+        .map_err(|error| error.to_string())
+}
+
+pub fn add_annotation(
+    db_path: &Path,
+    hash: &str,
+    locator: &str,
+    quote: &str,
+    note: &str,
+) -> Result<Annotation, String> {
+    if !crate::preview::is_valid_hash(hash) {
+        return Err("invalid book hash".to_string());
+    }
+    if quote.trim().is_empty() {
+        return Err("annotation quote must not be empty".to_string());
+    }
+    if quote.len() > MAX_ANNOTATION_QUOTE_BYTES {
+        return Err("annotation quote is too long".to_string());
+    }
+    if note.len() > MAX_ANNOTATION_NOTE_BYTES {
+        return Err("annotation note is too long".to_string());
+    }
+    if locator.trim().is_empty() || locator.len() > MAX_ANNOTATION_LOCATOR_BYTES {
+        return Err("invalid annotation locator".to_string());
+    }
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .add_annotation(hash, locator, quote, note, now_unix())
+        .map_err(|error| error.to_string())
+}
+
+pub fn update_annotation(
+    db_path: &Path,
+    id: i64,
+    note: &str,
+) -> Result<Option<Annotation>, String> {
+    if note.len() > MAX_ANNOTATION_NOTE_BYTES {
+        return Err("annotation note is too long".to_string());
+    }
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .update_annotation(id, note, now_unix())
+        .map_err(|error| error.to_string())
+}
+
+pub fn delete_annotation(db_path: &Path, id: i64) -> Result<bool, String> {
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .delete_annotation(id)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn now_unix() -> i64 {

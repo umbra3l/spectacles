@@ -16,6 +16,14 @@
   import { prefersReducedMotion } from "svelte/motion";
   import { fade, fly } from "svelte/transition";
   import { buildEpubStyles, makeCfiLocator, parseCfi, stripEpubScripts } from "$lib/epub";
+  import {
+    clipAnnotationQuote,
+    escapeTextHtml,
+    parseAnnotationLocator,
+    resolveTextOffsets,
+    type Annotation,
+    type TextAnnotationLocator,
+  } from "$lib/annotations";
   import { formatAdded, formatBytes, formatFormat, formatName, titleFromPath } from "$lib/format";
   import { canHavePreview, ensurePreview, previews } from "$lib/previews.svelte";
   import {
@@ -67,6 +75,7 @@
     prev(): Promise<void>;
     next(): Promise<void>;
     close(): void;
+    goTo?(target: string): Promise<unknown>;
     book?: { transformTarget?: EventTarget };
     renderer?: {
       setStyles(styles: string): void;
@@ -79,6 +88,14 @@
   }
 
   type ViewMode = "gallery" | "list";
+
+  interface PendingSelection {
+    kind: "text";
+    locator: string;
+    quote: string;
+    x: number;
+    y: number;
+  }
 
   const FORMAT_ORDER: LibraryBook["format"][] = ["epub", "pdf", "markdown", "txt"];
   const SIDEBAR_KEY = "spectacles.sidebar-collapsed";
@@ -104,7 +121,13 @@
 
   let progress = $state<Record<string, number>>({});
   let reading = $state<LibraryBook | null>(null);
+  let annotations = $state<Annotation[]>([]);
+  let notesOpen = $state(false);
+  let annotationError = $state<string | null>(null);
+  let savingAnnotation = $state(false);
+  let pendingSelection = $state<PendingSelection | null>(null);
   let readerText = $state("");
+  const plainTextHtml = $derived(escapeTextHtml(readerText));
   let readerHtml = $state("");
   let readerLoading = $state(false);
   let readerError = $state<string | null>(null);
@@ -269,6 +292,8 @@
     draft = readerText;
     editError = null;
     settingsOpen = false;
+    pendingSelection = null;
+    notesOpen = false;
     editing = true;
     void tick().then(() => editorEl?.focus());
   }
@@ -300,6 +325,7 @@
       }
       reading = { ...reading, hash: newHash, size };
       readerText = content;
+      if (newHash !== oldHash) void loadAnnotations(newHash);
       const rendered = marked.parse(content, { async: false, gfm: true });
       readerHtml = DOMPurify.sanitize(String(rendered));
       editing = false;
@@ -334,6 +360,248 @@
       if (!editorEl) return;
       editorEl.selectionStart = editorEl.selectionEnd = start + 2;
     });
+  }
+
+  let selectionFrame = 0;
+
+  async function loadAnnotations(hash: string) {
+    try {
+      const list = await invoke<Annotation[]>("list_annotations", { hash });
+      if (reading?.hash === hash) annotations = list;
+    } catch (cause) {
+      if (reading?.hash === hash) annotationError = `Could not load annotations: ${String(cause)}`;
+    }
+  }
+
+  function selectionOwner(node: Node): Element | null {
+    return node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+  }
+
+  function textContainerForRange(range: Range): HTMLElement | null {
+    const container = selectionOwner(range.startContainer)?.closest<HTMLElement>(".prose");
+    if (!container || container.closest(".editor-wrap")) return null;
+    if (!container.contains(range.endContainer)) return null;
+    return container;
+  }
+
+  function rangeOffsetsIn(container: HTMLElement, range: Range): { start: number; end: number } | null {
+    const probe = document.createRange();
+    probe.selectNodeContents(container);
+    probe.setEnd(range.startContainer, range.startOffset);
+    const start = probe.toString().length;
+    probe.setEnd(range.endContainer, range.endOffset);
+    const end = probe.toString().length;
+    return end > start ? { start, end } : null;
+  }
+
+  function scheduleSelectionProbe() {
+    cancelAnimationFrame(selectionFrame);
+    selectionFrame = requestAnimationFrame(() => {
+      if (!reading || editing) {
+        pendingSelection = null;
+        return;
+      }
+      if (reading.format !== "markdown" && reading.format !== "txt") {
+        pendingSelection = null;
+        return;
+      }
+      const selection = window.getSelection();
+      if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+        pendingSelection = null;
+        return;
+      }
+      const range = selection.getRangeAt(0);
+      const container = textContainerForRange(range);
+      if (!container) {
+        pendingSelection = null;
+        return;
+      }
+      const rawQuote = selection.toString();
+      const offsets = rangeOffsetsIn(container, range);
+      if (!rawQuote.trim() || !offsets) {
+        pendingSelection = null;
+        return;
+      }
+      const fullText = container.textContent ?? "";
+      const total = fullText.length || 1;
+      const percent = Math.min(1, Math.max(0, offsets.start / total));
+      const box = range.getBoundingClientRect();
+      const x = Math.min(window.innerWidth - 84, Math.max(84, box.left + box.width / 2));
+      let y = box.top - 28;
+      if (y < 30) y = box.bottom + 28;
+      y = Math.min(window.innerHeight - 26, Math.max(26, y));
+      pendingSelection = {
+        kind: "text",
+        quote: clipAnnotationQuote(rawQuote),
+        locator: JSON.stringify({
+          kind: "text",
+          start: offsets.start,
+          end: offsets.end,
+          percent,
+          prefix: fullText.slice(Math.max(0, offsets.start - 32), offsets.start),
+          suffix: fullText.slice(offsets.end, offsets.end + 32),
+        }),
+        x,
+        y,
+      };
+    });
+  }
+
+  async function createAnnotation(openNote: boolean) {
+    const pending = pendingSelection;
+    const book = reading;
+    if (!pending || !book || savingAnnotation) return;
+    savingAnnotation = true;
+    annotationError = null;
+    try {
+      const created = await invoke<Annotation>("add_annotation", {
+        hash: book.hash,
+        locator: pending.locator,
+        quote: pending.quote,
+        note: "",
+      });
+      if (reading?.hash === book.hash) {
+        annotations = [...annotations, created];
+        if (openNote) {
+          notesOpen = true;
+          void tick().then(() => {
+            const input = document.querySelector<HTMLTextAreaElement>(
+              `.notes-panel textarea[data-note-id="${created.id}"]`,
+            );
+            input?.focus();
+          });
+        }
+      }
+      pendingSelection = null;
+      window.getSelection()?.removeAllRanges();
+    } catch (cause) {
+      annotationError = `Could not save highlight: ${String(cause)}`;
+    } finally {
+      savingAnnotation = false;
+    }
+  }
+
+  async function saveAnnotationNote(annotation: Annotation, value: string) {
+    if (value === annotation.note) return;
+    try {
+      const updated = await invoke<Annotation | null>("update_annotation", {
+        id: annotation.id,
+        note: value,
+      });
+      if (updated) {
+        annotations = annotations.map((item) => (item.id === updated.id ? updated : item));
+      }
+    } catch (cause) {
+      annotationError = `Could not save note: ${String(cause)}`;
+    }
+  }
+
+  async function deleteAnnotation(annotation: Annotation) {
+    try {
+      await invoke<boolean>("delete_annotation", { id: annotation.id });
+      annotations = annotations.filter((item) => item.id !== annotation.id);
+    } catch (cause) {
+      annotationError = `Could not delete highlight: ${String(cause)}`;
+    }
+  }
+
+  async function jumpToAnnotation(annotation: Annotation) {
+    const locator = parseAnnotationLocator(annotation.locator);
+    if (!locator || !reading) return;
+    if (locator.kind === "text") {
+      if (
+        readerOptions.mode === "paged" &&
+        (reading.format === "markdown" || reading.format === "txt")
+      ) {
+        const page = Math.min(textPages, Math.max(1, Math.floor(locator.percent * textPages) + 1));
+        textPageTo(page);
+      } else if (readerEl) {
+        const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
+        readerEl.scrollTo({
+          top: max * locator.percent,
+          behavior: prefersReducedMotion.current ? "auto" : "smooth",
+        });
+      }
+      return;
+    }
+    if (locator.kind === "pdf") {
+      if (readerOptions.mode === "scroll") {
+        scrollToPdfPage(locator.page, prefersReducedMotion.current ? "auto" : "smooth");
+      } else {
+        await goToPdfPage(locator.page);
+      }
+      return;
+    }
+    if (locator.kind === "epub" && epubView?.goTo) {
+      await epubView.goTo(locator.cfi);
+    }
+  }
+
+  function clearAnnotationMarks(container: HTMLElement) {
+    for (const mark of container.querySelectorAll("mark.annotation-mark-text")) {
+      const parent = mark.parentNode;
+      if (!parent) continue;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+    }
+    // Do not call normalize() here: the container is Svelte-managed and empty text
+    // anchors created by {@html} / {#if} must survive.
+  }
+
+  function wrapTextRange(container: HTMLElement, start: number, end: number, id: number) {
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    const segments: Array<{ node: Text; from: number; to: number }> = [];
+    let offset = 0;
+    let current = walker.nextNode();
+    while (current) {
+      const text = current as Text;
+      const length = text.data.length;
+      const nodeStart = offset;
+      offset += length;
+      if (offset > start && nodeStart < end) {
+        const from = Math.max(0, start - nodeStart);
+        const to = Math.min(length, end - nodeStart);
+        if (to > from) segments.push({ node: text, from, to });
+      }
+      current = walker.nextNode();
+    }
+    for (const segment of segments) {
+      let target = segment.node;
+      if (segment.from > 0) target = target.splitText(segment.from);
+      if (segment.to - segment.from < target.data.length) {
+        target.splitText(segment.to - segment.from);
+      }
+      const mark = document.createElement("mark");
+      mark.className = "annotation-mark-text";
+      mark.dataset.annotationId = String(id);
+      target.parentNode?.insertBefore(mark, target);
+      mark.append(target);
+    }
+  }
+
+  function applyTextAnnotationMarks() {
+    if (reading?.format !== "markdown" && reading?.format !== "txt") return;
+    if (editing) return;
+    const container = readerEl?.querySelector<HTMLElement>(".prose");
+    if (!container) return;
+    clearAnnotationMarks(container);
+    if (annotations.length === 0) return;
+    const fullText = container.textContent ?? "";
+    const items = annotations
+      .map((annotation) => ({
+        annotation,
+        locator: parseAnnotationLocator(annotation.locator),
+      }))
+      .filter(
+        (entry): entry is { annotation: Annotation; locator: TextAnnotationLocator } =>
+          entry.locator?.kind === "text",
+      )
+      .sort((a, b) => a.locator.start - b.locator.start);
+    for (const { annotation, locator } of items) {
+      const resolved = resolveTextOffsets(fullText, annotation.quote, locator);
+      if (!resolved) continue;
+      wrapTextRange(container, resolved.start, resolved.end, annotation.id);
+    }
   }
 
   function layoutTextPages(targetPage?: number) {
@@ -886,10 +1154,15 @@
     if (!canRead(book.format)) return;
     clearTimeout(saveTimer);
     clearTimeout(epubReloadTimer);
+    cancelAnimationFrame(selectionFrame);
     settingsOpen = false;
     editing = false;
     draft = "";
     editError = null;
+    annotations = [];
+    pendingSelection = null;
+    annotationError = null;
+    notesOpen = false;
     epubBuffer = undefined;
     teardownPdf();
     teardownEpub();
@@ -899,6 +1172,7 @@
     readerText = "";
     readerHtml = "";
     readPercent = 0;
+    void loadAnnotations(book.hash);
     try {
       const saved = await invoke<ProgressEntry | null>("get_progress", { hash: book.hash });
       if (reading?.hash !== book.hash) return;
@@ -949,12 +1223,17 @@
       void persistProgress(reading.hash, readPercent, currentLocator());
     }
     cancelAnimationFrame(scrollFrame);
+    cancelAnimationFrame(selectionFrame);
     clearTimeout(epubReloadTimer);
     settingsOpen = false;
     editing = false;
     draft = "";
     editError = null;
     epubBuffer = undefined;
+    pendingSelection = null;
+    annotationError = null;
+    notesOpen = false;
+    annotations = [];
     teardownPdf();
     teardownEpub();
     reading = null;
@@ -1112,8 +1391,13 @@
       return;
     }
     if (event.key === "Escape") {
-      if (settingsOpen) {
+      if (pendingSelection) {
+        pendingSelection = null;
+        window.getSelection()?.removeAllRanges();
+      } else if (settingsOpen) {
         settingsOpen = false;
+      } else if (notesOpen) {
+        notesOpen = false;
       } else if (reading) {
         closeReader();
       } else {
@@ -1140,26 +1424,35 @@
             return;
           }
         }
-        if (event.key === "ArrowLeft" || event.key === "PageUp") {
+        if (!event.shiftKey && (event.key === "ArrowLeft" || event.key === "PageUp")) {
           event.preventDefault();
           pdfStep(-1);
-        } else if (event.key === "ArrowRight" || event.key === "PageDown" || event.key === " ") {
+        } else if (
+          !event.shiftKey &&
+          (event.key === "ArrowRight" || event.key === "PageDown" || event.key === " ")
+        ) {
           event.preventDefault();
           pdfStep(1);
         }
       } else if (reading.format === "epub") {
-        if (event.key === "ArrowLeft" || event.key === "PageUp") {
+        if (!event.shiftKey && (event.key === "ArrowLeft" || event.key === "PageUp")) {
           event.preventDefault();
           void epubStep(false);
-        } else if (event.key === "ArrowRight" || event.key === "PageDown" || event.key === " ") {
+        } else if (
+          !event.shiftKey &&
+          (event.key === "ArrowRight" || event.key === "PageDown" || event.key === " ")
+        ) {
           event.preventDefault();
           void epubStep(true);
         }
       } else if (readerOptions.mode === "paged") {
-        if (event.key === "ArrowLeft" || event.key === "PageUp") {
+        if (!event.shiftKey && (event.key === "ArrowLeft" || event.key === "PageUp")) {
           event.preventDefault();
           textStep(-1);
-        } else if (event.key === "ArrowRight" || event.key === "PageDown" || event.key === " ") {
+        } else if (
+          !event.shiftKey &&
+          (event.key === "ArrowRight" || event.key === "PageDown" || event.key === " ")
+        ) {
           event.preventDefault();
           textStep(1);
         }
@@ -1192,6 +1485,26 @@
     }
   });
 
+  $effect(() => {
+    const hash = reading?.hash;
+    const format = reading?.format;
+    const mode = readerOptions.mode;
+    const html = readerHtml;
+    const text = readerText;
+    const list = annotations;
+    const isEditing = editing;
+    if (!hash || isEditing) return;
+    if (format !== "markdown" && format !== "txt") return;
+    void mode;
+    void html;
+    void text;
+    void list;
+    void tick().then(() => {
+      if (reading?.hash !== hash || editing) return;
+      applyTextAnnotationMarks();
+    });
+  });
+
   const inProgress = $derived(
     books
       .filter((book) => (progress[book.hash] ?? 0) > 0.005)
@@ -1203,7 +1516,7 @@
   <title>Spectacles</title>
 </svelte:head>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} onmouseup={scheduleSelectionProbe} onkeyup={scheduleSelectionProbe} />
 
 {#if reading}
   <section class="reader" aria-label="Reader">
@@ -1278,6 +1591,18 @@
             +
           </button>
         </div>
+      {/if}
+      {#if !editing}
+        <button
+          class="edit-button"
+          class:primary={notesOpen}
+          type="button"
+          onclick={() => (notesOpen = !notesOpen)}
+          aria-expanded={notesOpen}
+          title="Highlights and notes"
+        >
+          Notes{annotations.length ? ` · ${annotations.length}` : ""}
+        </button>
       {/if}
       {#if !editing}
         <button
@@ -1507,7 +1832,7 @@
                 {#if reading.format === "markdown"}
                   {@html readerHtml}
                 {:else}
-                  <div class="plain-text">{readerText}</div>
+                  <div class="plain-text">{@html plainTextHtml}</div>
                 {/if}
               </div>
             </div>
@@ -1520,7 +1845,7 @@
             <div
               class="prose plain-text"
               style="font-size: {(18 * readerOptions.fontSize) / 100}px"
-            >{readerText}</div>
+            >{@html plainTextHtml}</div>
           {/if}
         </div>
       {/if}
@@ -1529,10 +1854,107 @@
       {:else if readerError}
         <p class="reader-overlay error">{readerError}</p>
       {/if}
+      {#if notesOpen}
+        <aside class="notes-panel" aria-label="Highlights and notes">
+          <header class="notes-head">
+            <div>
+              <p class="notes-title">Highlights &amp; notes</p>
+              <p class="notes-sub">
+                {annotations.length === 0
+                  ? "None yet"
+                  : `${annotations.length} ${annotations.length === 1 ? "entry" : "entries"}`}
+              </p>
+            </div>
+            <button
+              class="step-button"
+              type="button"
+              onclick={() => (notesOpen = false)}
+              aria-label="Close highlights and notes"
+              title="Close"
+            >
+              ×
+            </button>
+          </header>
+          {#if annotationError}
+            <p class="notes-error" role="alert">{annotationError}</p>
+          {/if}
+          {#if annotations.length === 0}
+            <p class="notes-empty">
+              Select text in the book, then choose <strong>Highlight</strong> or <strong>Note</strong>
+              from the toolbar.
+            </p>
+          {:else}
+            <ul class="notes-list">
+              {#each annotations as annotation (annotation.id)}
+                <li class="note-card">
+                  <button
+                    class="note-jump"
+                    type="button"
+                    onclick={() => void jumpToAnnotation(annotation)}
+                    title="Go to highlight"
+                  >
+                    <span class="note-quote">{annotation.quote}</span>
+                  </button>
+                  <textarea
+                    class="note-input"
+                    rows="2"
+                    placeholder="Add a note…"
+                    value={annotation.note}
+                    data-note-id={annotation.id}
+                    aria-label={`Note for selected text`}
+                    onblur={(event) => void saveAnnotationNote(annotation, event.currentTarget.value)}
+                    onkeydown={(event) => {
+                      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+                        event.preventDefault();
+                        event.currentTarget.blur();
+                      }
+                    }}
+                  ></textarea>
+                  <div class="note-foot">
+                    <span class="note-meta">{formatAdded(annotation.createdAt)}</span>
+                    <button
+                      class="note-delete"
+                      type="button"
+                      onclick={() => void deleteAnnotation(annotation)}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </aside>
+      {/if}
     </div>
     <div class="reader-progress" aria-hidden="true">
       <span style="width: {(readPercent * 100).toFixed(1)}%"></span>
     </div>
+    {#if pendingSelection && !editing}
+      <div
+        class="selection-toolbar"
+        role="toolbar"
+        aria-label="Annotation actions"
+        style="left: {pendingSelection.x}px; top: {pendingSelection.y}px"
+      >
+        <button
+          type="button"
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => void createAnnotation(false)}
+          disabled={savingAnnotation}
+        >
+          Highlight
+        </button>
+        <button
+          type="button"
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => void createAnnotation(true)}
+          disabled={savingAnnotation}
+        >
+          Note
+        </button>
+      </div>
+    {/if}
   </section>
 {:else}
 
@@ -3644,6 +4066,234 @@
 
   .reader-overlay.error {
     color: var(--danger);
+  }
+
+  .notes-panel {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    width: min(340px, 88vw);
+    border-left: 1.5px solid var(--ink);
+    background: var(--paper);
+    box-shadow: -24px 0 48px -38px color-mix(in srgb, var(--ink) 70%, transparent);
+    animation: notes-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  @keyframes notes-in {
+    from {
+      opacity: 0;
+      transform: translateX(18px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .notes-head {
+    display: flex;
+    flex: none;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 18px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .notes-title {
+    margin: 0;
+    font-family: var(--f-mono);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }
+
+  .notes-sub {
+    margin: 5px 0 0;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .notes-empty {
+    margin: 0;
+    padding: 18px;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+
+  .notes-empty strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .notes-error {
+    flex: none;
+    margin: 0;
+    padding: 10px 18px;
+    border-bottom: 1px solid var(--line);
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--danger);
+  }
+
+  .notes-list {
+    flex: 1;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    overflow-y: auto;
+    list-style: none;
+  }
+
+  .note-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px 18px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .note-jump {
+    display: block;
+    width: 100%;
+    padding: 2px 0 2px 12px;
+    border: 0;
+    border-left: 3px solid var(--signal);
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "DejaVu Serif", serif;
+    font-size: 13px;
+    line-height: 1.5;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 120ms ease;
+  }
+
+  .note-jump:hover {
+    border-left-color: var(--field);
+  }
+
+  .note-quote {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 6;
+    line-clamp: 6;
+  }
+
+  .note-input {
+    width: 100%;
+    min-height: 56px;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 0;
+    background: var(--surface);
+    color: var(--ink);
+    font-family: var(--f-body);
+    font-size: 13px;
+    line-height: 1.45;
+    resize: vertical;
+  }
+
+  .note-input::placeholder {
+    color: var(--muted);
+  }
+
+  .note-input:focus-visible {
+    border-color: var(--field);
+    outline: 1.5px solid var(--field);
+    outline-offset: -1px;
+    box-shadow: none;
+  }
+
+  .note-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .note-meta {
+    font-family: var(--f-mono);
+    font-size: 9px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .note-delete {
+    padding: 0 0 1px;
+    border: 0;
+    border-bottom: 1px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--f-mono);
+    font-size: 9px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+
+  .note-delete:hover {
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+
+  .selection-toolbar {
+    position: fixed;
+    z-index: 20;
+    display: flex;
+    border: 1.5px solid var(--ink);
+    background: var(--ink);
+    box-shadow: 0 14px 30px -20px color-mix(in srgb, var(--ink) 80%, transparent);
+    transform: translate(-50%, -50%);
+    animation: preview-in 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .selection-toolbar button {
+    display: inline-flex;
+    align-items: center;
+    height: 32px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 0;
+    background: var(--ink);
+    color: var(--paper);
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition:
+      background 120ms ease,
+      color 120ms ease,
+      opacity 120ms ease;
+  }
+
+  .selection-toolbar button + button {
+    border-left: 1px solid color-mix(in srgb, var(--paper) 25%, transparent);
+  }
+
+  .selection-toolbar button:hover:not(:disabled) {
+    background: var(--field);
+    color: var(--on-field);
+  }
+
+  .selection-toolbar button:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .pdf-stage {

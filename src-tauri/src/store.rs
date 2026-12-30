@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::library::{BookFormat, ScannedBook};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -81,6 +81,19 @@ pub struct Progress {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Annotation {
+    pub id: i64,
+    pub hash: String,
+    /// Format-specific anchor JSON (text offsets, PDF page/rects, EPUB CFI).
+    pub locator: String,
+    pub quote: String,
+    pub note: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 pub struct LibraryStore {
     conn: Connection,
 }
@@ -136,6 +149,19 @@ impl LibraryStore {
                          percent REAL NOT NULL,
                          updated_at INTEGER NOT NULL
                      );",
+                )?,
+                2 => tx.execute_batch(
+                    "CREATE TABLE annotations (
+                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         hash TEXT NOT NULL REFERENCES books(hash) ON DELETE CASCADE,
+                         locator TEXT NOT NULL,
+                         quote TEXT NOT NULL,
+                         note TEXT NOT NULL DEFAULT '',
+                         created_at INTEGER NOT NULL,
+                         updated_at INTEGER NOT NULL
+                     );
+                     CREATE INDEX annotations_by_book
+                         ON annotations (hash, created_at ASC, id ASC);",
                 )?,
                 _ => unreachable!("missing migration for schema version {version}"),
             }
@@ -280,12 +306,85 @@ impl LibraryStore {
         Ok(entries)
     }
 
-    /// Remove a book row; its progress cascades. Returns whether the book existed.
+    /// Remove a book row; its progress and annotations cascade. Returns whether the book existed.
     pub fn remove_book(&mut self, hash: &str) -> Result<bool, StoreError> {
         let removed = self
             .conn
             .execute("DELETE FROM books WHERE hash = ?1", params![hash])?;
         Ok(removed > 0)
+    }
+
+    /// Save a highlight; returns the stored row with its assigned id.
+    pub fn add_annotation(
+        &mut self,
+        hash: &str,
+        locator: &str,
+        quote: &str,
+        note: &str,
+        now: i64,
+    ) -> Result<Annotation, StoreError> {
+        self.conn.execute(
+            "INSERT INTO annotations (hash, locator, quote, note, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![hash, locator, quote, note, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(Annotation {
+            id,
+            hash: hash.to_string(),
+            locator: locator.to_string(),
+            quote: quote.to_string(),
+            note: note.to_string(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Annotations for one book, oldest first.
+    pub fn list_annotations(&self, hash: &str) -> Result<Vec<Annotation>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, hash, locator, quote, note, created_at, updated_at
+             FROM annotations WHERE hash = ?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map(params![hash], annotation_from_row)?;
+        let mut annotations = Vec::new();
+        for row in rows {
+            annotations.push(row?);
+        }
+        Ok(annotations)
+    }
+
+    /// Replace an annotation's note; returns the updated row, or `None` if the id is unknown.
+    pub fn update_annotation(
+        &mut self,
+        id: i64,
+        note: &str,
+        now: i64,
+    ) -> Result<Option<Annotation>, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE annotations SET note = ?1, updated_at = ?2 WHERE id = ?3",
+            params![note, now, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT id, hash, locator, quote, note, created_at, updated_at
+             FROM annotations WHERE id = ?1",
+        )?;
+        let mut rows = statement.query_map(params![id], annotation_from_row)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Delete an annotation; returns whether it existed.
+    pub fn delete_annotation(&mut self, id: i64) -> Result<bool, StoreError> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM annotations WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
     }
 
     /// Move a book to a new content hash (after an in-place edit), keeping its progress.
@@ -309,10 +408,26 @@ impl LibraryStore {
             "UPDATE progress SET hash = ?1 WHERE hash = ?2",
             params![new_hash, old_hash],
         )?;
+        tx.execute(
+            "UPDATE annotations SET hash = ?1 WHERE hash = ?2",
+            params![new_hash, old_hash],
+        )?;
         tx.execute("DELETE FROM books WHERE hash = ?1", params![old_hash])?;
         tx.commit()?;
         Ok(())
     }
+}
+
+fn annotation_from_row(row: &rusqlite::Row<'_>) -> Result<Annotation, rusqlite::Error> {
+    Ok(Annotation {
+        id: row.get(0)?,
+        hash: row.get(1)?,
+        locator: row.get(2)?,
+        quote: row.get(3)?,
+        note: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
 }
 
 fn progress_from_row(row: &rusqlite::Row<'_>) -> Result<Progress, rusqlite::Error> {
@@ -601,6 +716,10 @@ mod tests {
         assert_eq!(store.list_books().unwrap()[0].hash, "legacy");
         store.save_progress("legacy", "{}", 0.5, 10).unwrap();
         assert_eq!(store.get_progress("legacy").unwrap().unwrap().percent, 0.5);
+        let annotation = store
+            .add_annotation("legacy", "{}", "quoted text", "", 11)
+            .unwrap();
+        assert_eq!(store.list_annotations("legacy").unwrap(), [annotation]);
     }
 
     #[test]
@@ -608,6 +727,9 @@ mod tests {
         let mut store = LibraryStore::open_in_memory().unwrap();
         store.import_books(&[scanned("old", "/a.md")], 10).unwrap();
         store.save_progress("old", "{}", 0.5, 20).unwrap();
+        store
+            .add_annotation("old", "{}", "moved quote", "note", 21)
+            .unwrap();
 
         store.rekey_book("old", "new", 99).unwrap();
 
@@ -617,6 +739,11 @@ mod tests {
         assert_eq!(book.size, 99);
         assert!(store.get_progress("old").unwrap().is_none());
         assert_eq!(store.get_progress("new").unwrap().unwrap().percent, 0.5);
+        assert!(store.list_annotations("old").unwrap().is_empty());
+        let moved = store.list_annotations("new").unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].quote, "moved quote");
+        assert_eq!(moved[0].hash, "new");
         assert!(store.rekey_book("missing", "x", 1).is_err());
     }
 
@@ -627,13 +754,49 @@ mod tests {
             .import_books(&[scanned("a", "/a.epub"), scanned("b", "/b.epub")], 10)
             .unwrap();
         store.save_progress("a", "{}", 0.4, 20).unwrap();
+        store.add_annotation("a", "{}", "quote", "", 21).unwrap();
 
         assert!(store.remove_book("a").unwrap());
         assert!(!store.remove_book("missing").unwrap());
 
         assert!(store.get_book("a").unwrap().is_none());
         assert!(store.get_progress("a").unwrap().is_none());
+        assert!(store.list_annotations("a").unwrap().is_empty());
         assert_eq!(store.list_books().unwrap().len(), 1);
         assert_eq!(store.get_book("b").unwrap().unwrap().path, "/b.epub");
+    }
+
+    #[test]
+    fn annotations_are_stored_listed_updated_and_deleted() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("a", "/a.epub")], 1).unwrap();
+
+        let first = store
+            .add_annotation("a", r#"{"kind":"epub","cfi":"x"}"#, "quote one", "", 10)
+            .unwrap();
+        let second = store
+            .add_annotation("a", "{}", "quote two", "note", 11)
+            .unwrap();
+        assert!(first.id > 0 && second.id > first.id);
+
+        let listed = store.list_annotations("a").unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].quote, "quote one");
+        assert_eq!(listed[1].note, "note");
+        assert!(store.list_annotations("missing").unwrap().is_empty());
+
+        let updated = store
+            .update_annotation(first.id, "my note", 20)
+            .unwrap()
+            .expect("updated annotation");
+        assert_eq!(updated.note, "my note");
+        assert_eq!(updated.updated_at, 20);
+        assert_eq!(updated.created_at, 10);
+        assert!(store.update_annotation(9999, "x", 1).unwrap().is_none());
+
+        assert!(store.delete_annotation(second.id).unwrap());
+        assert!(!store.delete_annotation(second.id).unwrap());
+        assert_eq!(store.list_annotations("a").unwrap().len(), 1);
+        assert!(store.add_annotation("missing", "{}", "q", "", 1).is_err());
     }
 }
