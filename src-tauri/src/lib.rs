@@ -134,6 +134,43 @@ async fn read_book_bytes(
 }
 
 #[tauri::command]
+async fn list_annotations(
+    state: State<'_, AppState>,
+    hash: String,
+) -> Result<Vec<store::Annotation>, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::list_annotations(&db_path, &hash)).await
+}
+
+#[tauri::command]
+async fn add_annotation(
+    state: State<'_, AppState>,
+    hash: String,
+    locator: String,
+    quote: String,
+    note: String,
+) -> Result<store::Annotation, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::add_annotation(&db_path, &hash, &locator, &quote, &note)).await
+}
+
+#[tauri::command]
+async fn update_annotation(
+    state: State<'_, AppState>,
+    id: i64,
+    note: String,
+) -> Result<Option<store::Annotation>, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::update_annotation(&db_path, id, &note)).await
+}
+
+#[tauri::command]
+async fn delete_annotation(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::delete_annotation(&db_path, id)).await
+}
+
+#[tauri::command]
 async fn ensure_preview(
     state: State<'_, AppState>,
     hash: String,
@@ -199,6 +236,10 @@ pub fn run() {
             save_progress,
             get_progress,
             list_progress,
+            list_annotations,
+            add_annotation,
+            update_annotation,
+            delete_annotation,
             read_text,
             read_book_bytes,
             save_book_text

@@ -106,6 +106,16 @@ button {
   color: #101418;
 }
 
+/* Text-reader annotation highlights (wrapped into rendered text). */
+mark.annotation-mark-text {
+  padding: 0;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--signal) 55%, transparent);
+  color: #101418;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
 /* PDF page box — built imperatively by the paged renderer (single page or spread). */
 .pdf-page {
   position: relative;
