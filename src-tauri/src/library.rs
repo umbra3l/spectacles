@@ -15,6 +15,27 @@ pub enum BookFormat {
     Txt,
 }
 
+impl BookFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BookFormat::Epub => "epub",
+            BookFormat::Pdf => "pdf",
+            BookFormat::Markdown => "markdown",
+            BookFormat::Txt => "txt",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "epub" => Some(BookFormat::Epub),
+            "pdf" => Some(BookFormat::Pdf),
+            "markdown" => Some(BookFormat::Markdown),
+            "txt" => Some(BookFormat::Txt),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScannedBook {
     pub path: PathBuf,
