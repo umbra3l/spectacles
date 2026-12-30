@@ -469,7 +469,6 @@ export class Paginator extends HTMLElement {
             --_max-inline-size: 720px;
             --_max-block-size: 1440px;
             --_max-column-count: 2;
-            --_max-column-count-portrait: 1;
             --_max-column-count-spread: var(--_max-column-count);
             --_half-gap: calc(var(--_gap) / 2);
             --_max-width: calc(var(--_max-inline-size) * var(--_max-column-count-spread));
@@ -486,17 +485,10 @@ export class Paginator extends HTMLElement {
                 minmax(0, var(--_max-height))
                 minmax(var(--_margin), 1fr);
             &.vertical {
-                --_max-column-count-spread: var(--_max-column-count-portrait);
+                // spectacles: the explicit column count applies in every orientation.
+                --_max-column-count-spread: var(--_max-column-count);
                 --_max-width: var(--_max-block-size);
                 --_max-height: calc(var(--_max-inline-size) * var(--_max-column-count-spread));
-            }
-            @container (orientation: portrait) {
-                & {
-                    --_max-column-count-spread: var(--_max-column-count-portrait);
-                }
-                &.vertical {
-                    --_max-column-count-spread: var(--_max-column-count);
-                }
             }
         }
         #background {
@@ -728,7 +720,9 @@ export class Paginator extends HTMLElement {
             return { flow, margin, gap, columnWidth }
         }
 
-        const divisor = Math.min(maxColumnCount, Math.ceil(size / maxInlineSize))
+        // spectacles: upstream falls back to one column whenever the container is
+        // narrower than max-inline-size or portrait; honor the requested count instead.
+        const divisor = Math.max(1, Number.isFinite(maxColumnCount) ? maxColumnCount : 1)
         const columnWidth = (size / divisor) - gap
         this.setAttribute('dir', rtl ? 'rtl' : 'ltr')
 
