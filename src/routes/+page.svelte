@@ -62,6 +62,7 @@
 
   const FORMAT_ORDER: LibraryBook["format"][] = ["epub", "pdf", "markdown", "txt"];
   const SIDEBAR_KEY = "spectacles.sidebar-collapsed";
+  const OVERVIEW_KEY = "spectacles.overview-collapsed";
   const VIEW_KEY = "spectacles.view";
 
   let books = $state<LibraryBook[]>([]);
@@ -75,6 +76,7 @@
   let sortMode = $state<SortMode>("newest");
   let selectedHash = $state<string | null>(null);
   let sidebarCollapsed = $state(false);
+  let overviewCollapsed = $state(false);
   let view = $state<ViewMode>("gallery");
 
   let progress = $state<Record<string, number>>({});
@@ -118,6 +120,11 @@
       sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
     } catch {
       // localStorage unavailable; keep the default expanded state
+    }
+    try {
+      overviewCollapsed = localStorage.getItem(OVERVIEW_KEY) === "1";
+    } catch {
+      // keep the default expanded state
     }
     try {
       const storedView = localStorage.getItem(VIEW_KEY);
@@ -420,6 +427,15 @@
     sidebarCollapsed = !sidebarCollapsed;
     try {
       localStorage.setItem(SIDEBAR_KEY, sidebarCollapsed ? "1" : "0");
+    } catch {
+      // ignore persistence failures
+    }
+  }
+
+  function toggleOverview() {
+    overviewCollapsed = !overviewCollapsed;
+    try {
+      localStorage.setItem(OVERVIEW_KEY, overviewCollapsed ? "1" : "0");
     } catch {
       // ignore persistence failures
     }
@@ -979,12 +995,29 @@
           </div>
         {/if}
 
-        <aside class="overview" aria-label="Overview">
-          {#key selected?.hash ?? "summary"}
-            <div
-              class="overview-body"
-              in:fade={{ duration: prefersReducedMotion.current ? 0 : 140 }}
-            >
+        <aside class="overview" class:collapsed={overviewCollapsed} aria-label="Overview">
+          <div class="overview-expanded" aria-hidden={overviewCollapsed} inert={overviewCollapsed}>
+            <div class="overview-tools">
+              <button
+                class="overview-collapse"
+                type="button"
+                onclick={toggleOverview}
+                aria-label="Collapse overview"
+                aria-expanded={!overviewCollapsed}
+                title="Collapse overview"
+              >
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                  <rect x="1.75" y="2.75" width="12.5" height="10.5"></rect>
+                  <line x1="10.25" y1="2.75" x2="10.25" y2="13.25"></line>
+                  <path d="M6.5 5.75 9 8l-2.5 2.25"></path>
+                </svg>
+              </button>
+            </div>
+            {#key selected?.hash ?? "summary"}
+              <div
+                class="overview-body"
+                in:fade={{ duration: prefersReducedMotion.current ? 0 : 140 }}
+              >
               {#if selected}
                 {@const detailPreview = previews[selected.hash]}
                 <div class="plate" data-format={selected.format}>
@@ -1048,8 +1081,27 @@
                   </div>
                 {/if}
               {/if}
-            </div>
-          {/key}
+              </div>
+            {/key}
+          </div>
+
+          <div class="overview-rail" aria-hidden={!overviewCollapsed} inert={!overviewCollapsed}>
+            <button
+              class="overview-expand"
+              type="button"
+              onclick={toggleOverview}
+              aria-label="Expand overview"
+              aria-expanded={!overviewCollapsed}
+              title="Expand overview"
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <rect x="1.75" y="2.75" width="12.5" height="10.5"></rect>
+                <line x1="10.25" y1="2.75" x2="10.25" y2="13.25"></line>
+                <path d="M9.5 5.75 7 8l2.5 2.25"></path>
+              </svg>
+            </button>
+            <p class="rail-label">Overview</p>
+          </div>
         </aside>
       {/if}
     </div>
@@ -1986,18 +2038,124 @@
   /* ---------- Right sidebar: overview ---------- */
 
   .overview {
+    position: relative;
     flex: none;
     width: 340px;
     overflow: hidden;
     border-left: 1.5px solid var(--ink);
+    transition: width 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .overview.collapsed {
+    width: 48px;
+  }
+
+  .overview-expanded {
+    display: flex;
+    flex-direction: column;
+    width: 340px;
+    height: 100%;
+    min-height: 0;
+    transition:
+      opacity 110ms ease,
+      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .overview.collapsed .overview-expanded {
+    opacity: 0;
+    transform: translateX(14px);
+    pointer-events: none;
+  }
+
+  .overview-tools {
+    display: flex;
+    flex: none;
+    justify-content: flex-end;
+    padding: 10px 14px 0;
+  }
+
+  .overview-collapse,
+  .overview-expand {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    transition:
+      background 130ms ease,
+      color 130ms ease,
+      border-color 130ms ease,
+      transform 80ms ease;
+  }
+
+  .overview-expand {
+    width: 32px;
+    height: 32px;
+  }
+
+  .overview-collapse:hover,
+  .overview-expand:hover {
+    border-color: var(--ink);
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .overview-collapse:active,
+  .overview-expand:active {
+    transform: scale(0.92);
   }
 
   .overview-body {
     display: flex;
+    flex: 1;
     flex-direction: column;
-    height: 100%;
-    padding: 20px 24px 28px;
+    min-height: 0;
+    padding: 4px 24px 28px;
     overflow-y: auto;
+  }
+
+  .overview-rail {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 48px;
+    padding-top: 10px;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateX(-10px);
+    transition:
+      opacity 120ms ease,
+      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .overview.collapsed .overview-rail {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateX(0);
+    transition:
+      opacity 140ms ease 50ms,
+      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .rail-label {
+    margin: 12px 0 0;
+    font-family: var(--f-mono);
+    font-size: 9px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--muted);
+    writing-mode: vertical-rl;
+    user-select: none;
   }
 
   .overview-label {
