@@ -1,12 +1,15 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { open } from "@tauri-apps/plugin-dialog";
-  import { onDestroy, onMount } from "svelte";
+  import DOMPurify from "dompurify";
+  import { marked } from "marked";
+  import { onDestroy, onMount, tick } from "svelte";
   import { flip } from "svelte/animate";
   import { prefersReducedMotion } from "svelte/motion";
   import { fade, fly } from "svelte/transition";
   import { formatAdded, formatBytes, formatFormat, formatName, titleFromPath } from "$lib/format";
   import { canHavePreview, ensurePreview, previews } from "$lib/previews.svelte";
+  import { formatPercent, makeScrollLocator, parseScrollRatio, scrollRatio } from "$lib/reader";
   import {
     filterBooks,
     formatCounts,
@@ -20,6 +23,17 @@
     scanned: number;
     imported: number;
     alreadyPresent: number;
+  }
+
+  interface ProgressEntry {
+    hash: string;
+    locator: string;
+    percent: number;
+    updatedAt: number;
+  }
+
+  function canRead(format: string): boolean {
+    return format === "markdown" || format === "txt";
   }
 
   type ViewMode = "gallery" | "list";
@@ -41,11 +55,29 @@
   let sidebarCollapsed = $state(false);
   let view = $state<ViewMode>("gallery");
 
+  let progress = $state<Record<string, number>>({});
+  let reading = $state<LibraryBook | null>(null);
+  let readerText = $state("");
+  let readerHtml = $state("");
+  let readerLoading = $state(false);
+  let readerError = $state<string | null>(null);
+  let readPercent = $state(0);
+  let readerEl: HTMLDivElement | undefined = $state();
+
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  let scrollFrame = 0;
   let lastSelected = $state<LibraryBook | null>(null);
 
   async function refresh() {
     books = await invoke<LibraryBook[]>("list_books");
+  }
+
+  async function loadProgress() {
+    const entries = await invoke<ProgressEntry[]>("list_progress");
+    const next: Record<string, number> = {};
+    for (const entry of entries) next[entry.hash] = entry.percent;
+    progress = next;
   }
 
   onMount(async () => {
@@ -61,7 +93,7 @@
       // keep the default gallery view
     }
     try {
-      await refresh();
+      await Promise.all([refresh(), loadProgress()]);
     } catch (cause) {
       error = `Could not load the library: ${String(cause)}`;
     } finally {
@@ -69,7 +101,89 @@
     }
   });
 
-  onDestroy(() => clearTimeout(statusTimer));
+  onDestroy(() => {
+    clearTimeout(statusTimer);
+    clearTimeout(saveTimer);
+    cancelAnimationFrame(scrollFrame);
+  });
+
+  async function persistProgress(hash: string, ratio: number) {
+    progress[hash] = ratio;
+    try {
+      await invoke("save_progress", {
+        hash,
+        locator: makeScrollLocator(ratio),
+        percent: ratio,
+      });
+    } catch {
+      // Best effort; the next scroll or close retries.
+    }
+  }
+
+  function scheduleSave(hash: string, ratio: number) {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      void persistProgress(hash, ratio);
+    }, 400);
+  }
+
+  async function openBook(book: LibraryBook) {
+    if (!canRead(book.format)) return;
+    clearTimeout(saveTimer);
+    reading = book;
+    readerLoading = true;
+    readerError = null;
+    readerText = "";
+    readerHtml = "";
+    readPercent = 0;
+    try {
+      const [text, saved] = await Promise.all([
+        invoke<string>("read_text", { hash: book.hash }),
+        invoke<ProgressEntry | null>("get_progress", { hash: book.hash }),
+      ]);
+      if (reading?.hash !== book.hash) return;
+      readerText = text;
+      if (book.format === "markdown") {
+        const rendered = marked.parse(text, { async: false, gfm: true });
+        readerHtml = DOMPurify.sanitize(String(rendered));
+      }
+      const ratio = saved ? parseScrollRatio(saved.locator, saved.percent) : 0;
+      readPercent = ratio;
+      await tick();
+      if (readerEl) {
+        const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
+        readerEl.scrollTop = max * ratio;
+      }
+    } catch (cause) {
+      readerError = `Could not open this book: ${String(cause)}`;
+    } finally {
+      if (reading?.hash === book.hash) readerLoading = false;
+    }
+  }
+
+  function closeReader() {
+    if (reading) {
+      clearTimeout(saveTimer);
+      void persistProgress(reading.hash, readPercent);
+    }
+    cancelAnimationFrame(scrollFrame);
+    reading = null;
+    readerText = "";
+    readerHtml = "";
+    readerError = null;
+    readerLoading = false;
+  }
+
+  function onReaderScroll() {
+    if (!reading) return;
+    cancelAnimationFrame(scrollFrame);
+    scrollFrame = requestAnimationFrame(() => {
+      if (!reading || !readerEl) return;
+      const ratio = scrollRatio(readerEl.scrollTop, readerEl.scrollHeight, readerEl.clientHeight);
+      readPercent = ratio;
+      scheduleSave(reading.hash, ratio);
+    });
+  }
 
   function plural(count: number, word: string) {
     return `${count} ${word}${count === 1 ? "" : "s"}`;
@@ -145,7 +259,11 @@
 
   function onKeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
-      selectedHash = null;
+      if (reading) {
+        closeReader();
+      } else {
+        selectedHash = null;
+      }
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "b") {
       event.preventDefault();
       toggleSidebar();
@@ -184,6 +302,35 @@
 </svelte:head>
 
 <svelte:window onkeydown={onKeydown} />
+
+{#if reading}
+  <section class="reader" aria-label="Reader">
+    <header class="reader-bar">
+      <button class="reader-back" type="button" onclick={closeReader} title="Back to library (Esc)">
+        <span aria-hidden="true">←</span> Library
+      </button>
+      <div class="reader-title">
+        <span class="reader-name">{titleFromPath(reading.path)}</span>
+        <span class="reader-meta">{formatName(reading.format)} · {formatBytes(reading.size)}</span>
+      </div>
+      <span class="reader-percent">{formatPercent(readPercent)}</span>
+    </header>
+    <div class="reader-scroll" bind:this={readerEl} onscroll={onReaderScroll}>
+      {#if readerLoading}
+        <p class="reader-status">Opening…</p>
+      {:else if readerError}
+        <p class="reader-status error">{readerError}</p>
+      {:else if reading.format === "markdown"}
+        <article class="prose">{@html readerHtml}</article>
+      {:else}
+        <div class="prose plain-text">{readerText}</div>
+      {/if}
+    </div>
+    <div class="reader-progress" aria-hidden="true">
+      <span style="width: {(readPercent * 100).toFixed(1)}%"></span>
+    </div>
+  </section>
+{:else}
 
 <div class="shell" class:sidebar-collapsed={sidebarCollapsed}>
   {#snippet brandMark()}
@@ -453,6 +600,7 @@
               <ul class="gallery">
                 {#each visible as book, index (book.hash)}
                   {@const preview = previews[book.hash]}
+                  {@const readProgress = progress[book.hash] ?? 0}
                   <li
                     in:fly={{
                       y: prefersReducedMotion.current ? 0 : 10,
@@ -468,6 +616,7 @@
                       aria-pressed={selectedHash === book.hash}
                       title={book.path}
                       onclick={() => (selectedHash = selectedHash === book.hash ? null : book.hash)}
+                      ondblclick={() => openBook(book)}
                     >
                       <span class="tile-cover" data-format={book.format}>
                         {#if canHavePreview(book.format) && preview === undefined}
@@ -479,6 +628,12 @@
                           <span class="tile-initial" aria-hidden="true">
                             {titleFromPath(book.path).charAt(0).toUpperCase()}
                           </span>
+                        {/if}
+                        {#if readProgress > 0.005}
+                          <span
+                            class="tile-progress"
+                            style="width: {(Math.min(1, readProgress) * 100).toFixed(1)}%"
+                          ></span>
                         {/if}
                       </span>
                       <span class="tile-title">{titleFromPath(book.path)}</span>
@@ -527,6 +682,7 @@
                       aria-pressed={selectedHash === book.hash}
                       title={book.path}
                       onclick={() => (selectedHash = selectedHash === book.hash ? null : book.hash)}
+                      ondblclick={() => openBook(book)}
                     >
                       <span class="num">{String(index + 1).padStart(2, "0")}</span>
                       <span class="row-title">{titleFromPath(book.path)}</span>
@@ -568,6 +724,11 @@
                 {/if}
               </div>
               <h2 class="detail-title">{titleFromPath(shown.path)}</h2>
+              {#if canRead(shown.format)}
+                <button class="read-button" type="button" onclick={() => openBook(shown)}>
+                  Read <span aria-hidden="true">→</span>
+                </button>
+              {/if}
               <dl class="facts">
                 <div><dt>Format</dt><dd>{formatName(shown.format)}</dd></div>
                 <div><dt>Size</dt><dd>{formatBytes(shown.size)}</dd></div>
@@ -596,6 +757,8 @@
     {/if}
   </section>
 </div>
+
+{/if}
 
 <style>
   :global(body) {
@@ -1633,6 +1796,297 @@
 
   .break {
     word-break: break-all;
+  }
+
+  .tile-progress {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    height: 3px;
+    background: var(--field);
+    transition: width 180ms ease;
+  }
+
+  .read-button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    height: 36px;
+    margin: 0 0 18px;
+    padding: 0 12px;
+    border: 1.5px solid var(--ink);
+    border-radius: 0;
+    background: var(--ink);
+    color: var(--paper);
+    font-family: var(--f-mono);
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition:
+      background 130ms ease,
+      border-color 130ms ease,
+      color 130ms ease,
+      transform 80ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .read-button:hover {
+    border-color: var(--field);
+    background: var(--field);
+    color: var(--on-field);
+  }
+
+  .read-button:active {
+    transform: scale(0.98);
+  }
+
+  /* ---------- Reader ---------- */
+
+  .reader {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+    background: var(--paper);
+  }
+
+  .reader-bar {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 16px;
+    padding: 10px clamp(16px, 3vw, 32px);
+    border-bottom: 1.5px solid var(--ink);
+  }
+
+  .reader-back {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    height: 32px;
+    padding: 0 12px;
+    border: 1.5px solid var(--ink);
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--f-mono);
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition:
+      background 130ms ease,
+      border-color 130ms ease,
+      color 130ms ease,
+      transform 80ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .reader-back:hover {
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .reader-back:active {
+    transform: scale(0.96);
+  }
+
+  .reader-title {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .reader-name {
+    overflow: hidden;
+    font-size: 14px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .reader-meta {
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .reader-percent {
+    flex: none;
+    font-family: var(--f-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+  }
+
+  .reader-scroll {
+    flex: 1;
+    min-height: 0;
+    padding: clamp(24px, 5vh, 56px) clamp(20px, 4vw, 48px) 96px;
+    overflow-y: auto;
+  }
+
+  .reader-status {
+    max-width: 680px;
+    margin: 0 auto;
+    font-family: var(--f-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .reader-status.error {
+    color: var(--danger);
+  }
+
+  .prose {
+    max-width: 680px;
+    margin: 0 auto;
+    font-size: 18px;
+    line-height: 1.72;
+    overflow-wrap: break-word;
+  }
+
+  .prose :global(h1) {
+    margin: 0 0 24px;
+    font-family: var(--f-display);
+    font-weight: 800;
+    font-size: clamp(38px, 5vw, 56px);
+    line-height: 0.9;
+    letter-spacing: 0.005em;
+    text-transform: uppercase;
+  }
+
+  .prose :global(h2) {
+    margin: 40px 0 12px;
+    font-size: 24px;
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -0.01em;
+  }
+
+  .prose :global(h3) {
+    margin: 28px 0 8px;
+    font-size: 19px;
+    font-weight: 600;
+  }
+
+  .prose :global(p) {
+    margin: 0 0 1.1em;
+  }
+
+  .prose :global(a) {
+    color: var(--field);
+    text-underline-offset: 3px;
+  }
+
+  .prose :global(strong) {
+    font-weight: 600;
+  }
+
+  .prose :global(code) {
+    padding: 1px 5px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    font-family: var(--f-mono);
+    font-size: 0.82em;
+  }
+
+  .prose :global(pre) {
+    margin: 1.4em 0;
+    padding: 14px 16px;
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    font-family: var(--f-mono);
+    font-size: 12.5px;
+    line-height: 1.6;
+  }
+
+  .prose :global(pre code) {
+    padding: 0;
+    border: 0;
+    background: none;
+    font-size: inherit;
+  }
+
+  .prose :global(blockquote) {
+    margin: 1.4em 0;
+    padding: 2px 0 2px 18px;
+    border-left: 3px solid var(--field);
+    color: var(--muted);
+  }
+
+  .prose :global(ul),
+  .prose :global(ol) {
+    margin: 0 0 1.1em;
+    padding-left: 1.4em;
+  }
+
+  .prose :global(li) {
+    margin: 0.3em 0;
+  }
+
+  .prose :global(hr) {
+    margin: 2.4em 0;
+    border: 0;
+    border-top: 1.5px solid var(--ink);
+  }
+
+  .prose :global(table) {
+    width: 100%;
+    margin: 1.4em 0;
+    border-collapse: collapse;
+    font-size: 15px;
+  }
+
+  .prose :global(th),
+  .prose :global(td) {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .prose :global(th) {
+    border-bottom: 1.5px solid var(--ink);
+    font-family: var(--f-mono);
+    font-size: 10px;
+    font-weight: 400;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .prose :global(img) {
+    max-width: 100%;
+    height: auto;
+  }
+
+  .plain-text {
+    white-space: pre-wrap;
+  }
+
+  .reader-progress {
+    flex: none;
+    height: 2px;
+    background: color-mix(in srgb, var(--ink) 10%, transparent);
+  }
+
+  .reader-progress span {
+    display: block;
+    height: 100%;
+    background: var(--field);
+    transition: width 140ms linear;
   }
 
   /* ---------- Transient message strip ---------- */
