@@ -103,17 +103,35 @@ fn saving_text_rewrites_file_and_rekeys_the_book() {
     let db = dir.path().join("library.db");
     import_directory_at(&db, &library, 1).unwrap();
     let old = list_library(&db).unwrap()[0].clone();
-    LibraryStore::open(&db)
+    {
+        let mut store = LibraryStore::open(&db).unwrap();
+        store.save_progress(&old.hash, "{}", 0.5, 2).unwrap();
+        store
+            .add_annotation(&old.hash, "{}", "quote", "note", 2)
+            .unwrap();
+    }
+    let new_hash = blake3::hash(b"# new\nbody").to_hex().to_string();
+    // A stale tombstone on the new hash must be cleared by the rekey.
+    rusqlite::Connection::open(&db)
         .unwrap()
-        .save_progress(&old.hash, "{}", 0.5, 2)
+        .execute(
+            "INSERT INTO book_tombstones (hash, deleted_at) VALUES (?1, 5)",
+            [new_hash.as_str()],
+        )
         .unwrap();
 
-    let new_hash = save_book_text(&db, &old.hash, "# new\nbody").unwrap();
+    let saved_hash = save_book_text(&db, &old.hash, "# new\nbody").unwrap();
 
+    assert_eq!(saved_hash, new_hash);
     assert_ne!(new_hash, old.hash);
     assert_eq!(
         fs::read_to_string(library.join("notes.md")).unwrap(),
         "# new\nbody"
+    );
+    assert_eq!(
+        fs::read_dir(&library).unwrap().count(),
+        1,
+        "no temp files left behind"
     );
     let books = list_library(&db).unwrap();
     assert_eq!(books.len(), 1);
@@ -122,10 +140,56 @@ fn saving_text_rewrites_file_and_rekeys_the_book() {
     let store = LibraryStore::open(&db).unwrap();
     assert!(store.get_progress(&old.hash).unwrap().is_none());
     assert_eq!(store.get_progress(&new_hash).unwrap().unwrap().percent, 0.5);
+    assert!(store.list_annotations(&old.hash).unwrap().is_empty());
+    let moved = store.list_annotations(&new_hash).unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].quote, "quote");
+    let tombstones = store.pending_book_tombstones().unwrap();
+    assert_eq!(tombstones.len(), 1);
+    assert_eq!(tombstones[0].0, old.hash);
+    assert!(tombstones[0].1 > 0, "rekey records when the old hash died");
+    let dirty_annotations = store.dirty_annotations().unwrap();
+    assert_eq!(dirty_annotations.len(), 1);
+    assert_eq!(dirty_annotations[0].hash, new_hash);
     assert_eq!(
         save_book_text(&db, &new_hash, "# new\nbody").unwrap(),
         new_hash
     );
+    let store = LibraryStore::open(&db).unwrap();
+    assert_eq!(store.pending_book_tombstones().unwrap(), tombstones);
+}
+
+#[test]
+fn failed_rekey_restores_the_original_file_and_keeps_the_book() {
+    let dir = temp();
+    let library = dir.path().join("books");
+    write(&library, "notes.md", b"# original");
+    let db = dir.path().join("library.db");
+    import_directory_at(&db, &library, 1).unwrap();
+    let old = list_library(&db).unwrap()[0].clone();
+    let new_hash = blake3::hash(b"# edited").to_hex().to_string();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_new_book BEFORE INSERT ON books
+             WHEN NEW.hash = '{new_hash}'
+             BEGIN SELECT RAISE(ABORT, 'rekey failed'); END;"
+        ))
+        .unwrap();
+
+    let error = save_book_text(&db, &old.hash, "# edited").unwrap_err();
+
+    assert!(error.contains("restored the original file"), "{error}");
+    assert_eq!(
+        fs::read_to_string(library.join("notes.md")).unwrap(),
+        "# original"
+    );
+    assert_eq!(fs::read_dir(&library).unwrap().count(), 1);
+    let books = list_library(&db).unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].hash, old.hash);
+    let store = LibraryStore::open(&db).unwrap();
+    assert!(store.pending_book_tombstones().unwrap().is_empty());
 }
 
 #[test]

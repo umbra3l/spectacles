@@ -2,6 +2,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use uuid::Uuid;
+
 use crate::library::{BookFormat, ScanError, scan_files, scan_library};
 use crate::store::{Annotation, ImportSummary, LibraryStore, StoreError, StoredBook};
 
@@ -156,13 +158,61 @@ pub fn save_book_text(db_path: &Path, hash: &str, content: &str) -> Result<Strin
     {
         return Err("another book with identical content already exists".to_string());
     }
-    std::fs::write(&book.path, content.as_bytes()).map_err(|error| error.to_string())?;
-    if new_hash != hash {
-        store
-            .rekey_book(hash, &new_hash, content.len() as u64)
-            .map_err(|error| error.to_string())?;
+    // Keep the previous bytes so a failed rekey can restore the file.
+    let metadata = std::fs::metadata(&book.path)
+        .map_err(|error| format!("could not read {}: {error}", book.path))?;
+    if metadata.len() > MAX_TEXT_BYTES {
+        return Err("book is too large for the text editor".to_string());
+    }
+    let old_bytes = std::fs::read(&book.path)
+        .map_err(|error| format!("could not read {}: {error}", book.path))?;
+    replace_file_atomically(Path::new(&book.path), content.as_bytes())
+        .map_err(|error| format!("could not save {}: {error}", book.path))?;
+    if new_hash != hash
+        && let Err(error) = store.rekey_book(hash, &new_hash, content.len() as u64, now_unix())
+    {
+        return Err(
+            match replace_file_atomically(Path::new(&book.path), &old_bytes) {
+                Ok(()) => format!(
+                    "could not update the library after saving {}: {error}; restored the original file",
+                    book.path
+                ),
+                Err(restore_error) => format!(
+                    "could not update the library after saving {}: {error}; restoring the original file failed: {restore_error}",
+                    book.path
+                ),
+            },
+        );
     }
     Ok(new_hash)
+}
+
+/// Replace `path` via a temp file in the same directory so a failed write never
+/// leaves partial content under the original name.
+fn replace_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "book path has no valid file name".to_string())?;
+    let temp_path = parent.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        {
+            let mut file = std::fs::File::create(&temp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&temp_path, path)
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 const MAX_ANNOTATION_QUOTE_BYTES: usize = 4_000;

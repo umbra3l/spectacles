@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use spectacles_lib::import::{import_files, list_library};
+use spectacles_lib::import::{import_files, list_library, save_book_text};
 use spectacles_lib::store::LibraryStore;
 use spectacles_lib::sync;
 use spectacles_sync::{Config, start};
@@ -328,4 +328,67 @@ fn removing_a_book_propagates_as_a_tombstone_and_does_not_reupload() {
     let summary = sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
     assert_eq!(summary.books_uploaded, 0);
     assert!(list_library(&db_laptop).unwrap().is_empty());
+}
+
+#[test]
+fn editing_a_markdown_book_replaces_the_old_hash_on_other_devices() {
+    let server = TestServer::new();
+    let (dir_laptop, db_laptop, old_hash) = device(b"# Notes\noriginal text\n");
+    let (dir_phone, db_phone, phone_hash) = device(b"# Notes\noriginal text\n");
+    assert_eq!(phone_hash, old_hash);
+
+    sync::register(&db_laptop, &server.url, "alice", "secret123").unwrap();
+    {
+        let mut store = LibraryStore::open(&db_laptop).unwrap();
+        store
+            .save_progress(&old_hash, r#"{"kind":"scroll","ratio":0.4}"#, 0.4, 100)
+            .unwrap();
+        store
+            .add_annotation(&old_hash, "{}", "original text", "laptop note", 100)
+            .unwrap();
+    }
+    assert_eq!(
+        sync::sync_now(&db_laptop, &book_store(&dir_laptop))
+            .unwrap()
+            .books_uploaded,
+        1
+    );
+
+    sync::login(&db_phone, &server.url, "alice", "secret123").unwrap();
+    let summary = sync::sync_now(&db_phone, &book_store(&dir_phone)).unwrap();
+    assert_eq!(summary.pulled, 2);
+    assert_eq!(summary.pending, 0);
+    assert_eq!(list_library(&db_phone).unwrap()[0].hash, old_hash);
+
+    // Laptop edits the markdown: same file path, new content hash, old hash tombstoned.
+    let edited = "# Notes\nedited body\n";
+    let new_hash = save_book_text(&db_laptop, &old_hash, edited).unwrap();
+    assert_ne!(new_hash, old_hash);
+    let summary = sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+    assert_eq!(summary.pending, 0);
+
+    let summary = sync::sync_now(&db_phone, &book_store(&dir_phone)).unwrap();
+    assert_eq!(summary.books_removed, 1);
+    assert_eq!(summary.books_downloaded, 1);
+    assert_eq!(summary.pending, 0);
+
+    let books = list_library(&db_phone).unwrap();
+    assert_eq!(books.len(), 1, "old hash removed, new hash present");
+    assert_eq!(books[0].hash, new_hash);
+    assert_eq!(fs::read_to_string(&books[0].path).unwrap(), edited);
+    let store = LibraryStore::open(&db_phone).unwrap();
+    assert!(store.get_book(&old_hash).unwrap().is_none());
+    assert!(store.get_progress(&old_hash).unwrap().is_none());
+    let progress = store
+        .get_progress(&new_hash)
+        .unwrap()
+        .expect("progress moved to the new hash");
+    assert!((progress.percent - 0.4).abs() < 1e-9);
+    assert_eq!(progress.locator, r#"{"kind":"scroll","ratio":0.4}"#);
+    assert!(store.list_annotations(&old_hash).unwrap().is_empty());
+    let annotations = store.list_annotations(&new_hash).unwrap();
+    assert_eq!(annotations.len(), 1);
+    assert_eq!(annotations[0].quote, "original text");
+    assert_eq!(annotations[0].note, "laptop note");
+    assert_eq!(store.pending_sync_count().unwrap(), 0);
 }
