@@ -79,6 +79,9 @@
     pulled: number;
     lastSyncAt: number;
     pending: number;
+    booksUploaded: number;
+    booksDownloaded: number;
+    booksRemoved: number;
   }
 
   interface FoliateView extends HTMLElement {
@@ -230,8 +233,16 @@
     await Promise.all([refresh(), loadProgress()]);
     if (reading?.hash) void loadAnnotations(reading.hash);
     if (syncOpen) {
-      const waiting = summary.pending ? ` · ${summary.pending} waiting` : "";
-      syncMessage = `Synced — ${summary.pushed} sent, ${summary.pulled} received${waiting}.`;
+      const parts: string[] = [];
+      if (summary.pushed) parts.push(`${summary.pushed} sent`);
+      if (summary.pulled) parts.push(`${summary.pulled} received`);
+      const bookPart = (count: number, verb: string) =>
+        `${count} ${count === 1 ? "book" : "books"} ${verb}`;
+      if (summary.booksUploaded) parts.push(bookPart(summary.booksUploaded, "uploaded"));
+      if (summary.booksDownloaded) parts.push(bookPart(summary.booksDownloaded, "downloaded"));
+      if (summary.booksRemoved) parts.push(`${summary.booksRemoved} removed`);
+      if (summary.pending) parts.push(`${summary.pending} waiting`);
+      syncMessage = `Synced${parts.length ? ` — ${parts.join(", ")}` : ""}.`;
     }
   }
 
@@ -3007,10 +3018,10 @@
           <p class="sync-message" role="status">{syncMessage}</p>
         {/if}
         <p class="sync-hint">
-          Both devices need the same server and account. Books stay on this device; progress,
-          highlights and notes sync. Use the LAN address of the machine running
-          <code>spectacles-sync</code> — create an account on the first device, then sign in
-          with that account on your other devices.
+          Both devices need the same server and account. Books, progress, highlights and notes
+          sync through the server to your other devices. Use the LAN address of the machine
+          running <code>spectacles-sync</code> — create an account on the first device, then sign
+          in with that account on your other devices.
         </p>
         <div class="sync-actions">
           <button class="sync-primary" type="submit" disabled={syncBusy}>

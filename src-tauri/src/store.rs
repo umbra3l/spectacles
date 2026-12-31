@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::library::{BookFormat, ScannedBook};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -265,6 +265,12 @@ impl LibraryStore {
                              ON annotations (hash, created_at ASC, id ASC);",
                     )?;
                 }
+                4 => tx.execute_batch(
+                    "CREATE TABLE book_tombstones (
+                         hash TEXT PRIMARY KEY NOT NULL,
+                         deleted_at INTEGER NOT NULL
+                     );",
+                )?,
                 _ => unreachable!("missing migration for schema version {version}"),
             }
             version += 1;
@@ -313,6 +319,13 @@ impl LibraryStore {
             // waiting on the server; re-pull from the start (merges are idempotent).
             self.conn
                 .execute("UPDATE sync_state SET cursor = 0 WHERE id = 1", [])?;
+            // Re-importing a previously removed book resurrects it on the server.
+            for book in books {
+                self.conn.execute(
+                    "DELETE FROM book_tombstones WHERE hash = ?1",
+                    params![&book.hash],
+                )?;
+            }
         }
         Ok(ImportSummary {
             scanned: books.len(),
@@ -417,12 +430,72 @@ impl LibraryStore {
 
     /// Remove a book row; its progress cascades. Annotations are content-addressed
     /// and stay in the database (so re-importing the file restores highlights, and
-    /// sync tombstones are not lost). Returns whether the book existed.
-    pub fn remove_book(&mut self, hash: &str) -> Result<bool, StoreError> {
+    /// sync tombstones are not lost). A local tombstone queues the removal for sync.
+    pub fn remove_book(&mut self, hash: &str, deleted_at: i64) -> Result<bool, StoreError> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM books WHERE hash = ?1", params![hash])?;
+        if removed > 0 {
+            self.conn.execute(
+                "INSERT INTO book_tombstones (hash, deleted_at) VALUES (?1, ?2)
+                 ON CONFLICT(hash) DO UPDATE SET deleted_at = excluded.deleted_at",
+                params![hash, deleted_at],
+            )?;
+        }
+        Ok(removed > 0)
+    }
+
+    /// Remove a book row because another device deleted it (no new local tombstone).
+    pub fn remove_book_from_remote(&mut self, hash: &str) -> Result<bool, StoreError> {
         let removed = self
             .conn
             .execute("DELETE FROM books WHERE hash = ?1", params![hash])?;
         Ok(removed > 0)
+    }
+
+    /// Insert a book downloaded from the sync server. Resets the sync cursor so its
+    /// progress/annotations are pulled on the next round. Returns whether it was new.
+    pub fn add_synced_book(
+        &mut self,
+        hash: &str,
+        path: &str,
+        format: &str,
+        size: u64,
+        added_at: i64,
+    ) -> Result<bool, StoreError> {
+        let parsed = BookFormat::parse(format)
+            .ok_or_else(|| StoreError::UnknownFormat(format.to_string()))?;
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO books (hash, path, format, size, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![hash, path, parsed.as_str(), size as i64, added_at],
+        )?;
+        if inserted > 0 {
+            self.conn
+                .execute("DELETE FROM book_tombstones WHERE hash = ?1", params![hash])?;
+            self.conn
+                .execute("UPDATE sync_state SET cursor = 0 WHERE id = 1", [])?;
+        }
+        Ok(inserted > 0)
+    }
+
+    /// Local book removals waiting to be pushed to the sync server.
+    pub fn pending_book_tombstones(&self) -> Result<Vec<(String, i64)>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT hash, deleted_at FROM book_tombstones ORDER BY deleted_at ASC, hash ASC",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_book_tombstone(&mut self, hash: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM book_tombstones WHERE hash = ?1", params![hash])?;
+        Ok(())
     }
 
     /// Save a highlight under a fresh UUID; returns the stored row.
@@ -596,7 +669,10 @@ impl LibraryStore {
             [],
             |row| row.get(0),
         )?;
-        Ok((progress + annotations) as usize)
+        let tombstones: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM book_tombstones", [], |row| row.get(0))?;
+        Ok((progress + annotations + tombstones) as usize)
     }
 
     pub fn dirty_progress(&self) -> Result<Vec<SyncProgressRow>, StoreError> {
@@ -1246,8 +1322,12 @@ mod tests {
         store.save_progress("a", "{}", 0.4, 20).unwrap();
         store.add_annotation("a", "{}", "quote", "", 21).unwrap();
 
-        assert!(store.remove_book("a").unwrap());
-        assert!(!store.remove_book("missing").unwrap());
+        assert!(store.remove_book("a", 30).unwrap());
+        assert!(!store.remove_book("missing", 30).unwrap());
+        assert_eq!(
+            store.pending_book_tombstones().unwrap(),
+            vec![("a".to_string(), 30)]
+        );
 
         assert!(store.get_book("a").unwrap().is_none());
         assert!(store.get_progress("a").unwrap().is_none());

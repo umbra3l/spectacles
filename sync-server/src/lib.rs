@@ -15,16 +15,22 @@ use argon2::password_hash::SaltString;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Request as AxumRequest, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::body::{Body, Bytes};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, Path as AxumPath, Request as AxumRequest, State,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use http_body_util::BodyExt;
+use percent_encoding::percent_decode_str;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio_util::io::ReaderStream;
 
 pub const DEFAULT_PORT: u16 = 8787;
 const SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
@@ -33,6 +39,8 @@ const MAX_SYNC_ROWS: usize = 5_000;
 const MAX_LOCATOR_BYTES: usize = 10_000;
 const MAX_QUOTE_BYTES: usize = 4_000;
 const MAX_NOTE_BYTES: usize = 20_000;
+const MAX_BOOK_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_BOOK_NAME_BYTES: usize = 240;
 const AUTH_WINDOW: Duration = Duration::from_secs(300);
 const AUTH_LIMIT: usize = 60;
 
@@ -62,6 +70,7 @@ pub struct RunningServer {
 #[derive(Clone)]
 struct AppState {
     db_path: Arc<PathBuf>,
+    books_dir: Arc<PathBuf>,
     auth_attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
 }
 
@@ -127,8 +136,16 @@ struct SyncResponseBody {
 /// Bind and start serving. Returns once the listener is ready.
 pub fn start(config: Config) -> Result<RunningServer, String> {
     init_db(&config.db_path)?;
+    let books_dir = config
+        .db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("books");
+    std::fs::create_dir_all(&books_dir)
+        .map_err(|error| format!("could not create books folder: {error}"))?;
     let state = AppState {
         db_path: Arc::new(config.db_path.clone()),
+        books_dir: Arc::new(books_dir),
         auth_attempts: Arc::new(Mutex::new(HashMap::new())),
     };
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
@@ -188,6 +205,13 @@ fn router(state: AppState) -> Router {
         .route("/api/v1/logout", post(handle_logout))
         .route("/api/v1/me", get(handle_me))
         .route("/api/v1/sync", post(handle_sync))
+        .route("/api/v1/books", get(handle_books_list))
+        .route(
+            "/api/v1/books/{hash}",
+            get(handle_book_download)
+                .put(handle_book_upload)
+                .delete(handle_book_delete),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn(log_request))
         .with_state(state)
@@ -427,6 +451,329 @@ async fn handle_sync(State(state): State<AppState>, headers: HeaderMap, body: By
             format!("database error: {error}"),
         ),
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BookEntry {
+    hash: String,
+    name: String,
+    format: String,
+    size: u64,
+    deleted_at: Option<i64>,
+}
+
+async fn handle_books_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let conn = match open_db(&state.db_path) {
+        Ok(conn) => conn,
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("database error: {error}"),
+            );
+        }
+    };
+    let (user_id, _) = match authenticate(&conn, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    let mut statement = match conn.prepare(
+        "SELECT hash, name, format, size, deleted_at FROM books
+         WHERE user_id = ?1 ORDER BY hash ASC",
+    ) {
+        Ok(statement) => statement,
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("database error: {error}"),
+            );
+        }
+    };
+    let rows = match statement.query_map(params![user_id], |row| {
+        Ok(BookEntry {
+            hash: row.get(0)?,
+            name: row.get(1)?,
+            format: row.get(2)?,
+            size: row.get::<_, i64>(3)? as u64,
+            deleted_at: row.get(4)?,
+        })
+    }) {
+        Ok(rows) => rows,
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("database error: {error}"),
+            );
+        }
+    };
+    let mut books = Vec::new();
+    for row in rows {
+        match row {
+            Ok(book) => books.push(book),
+            Err(error) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("database error: {error}"),
+                );
+            }
+        }
+    }
+    json_response(StatusCode::OK, &serde_json::json!({ "books": books }))
+}
+
+async fn handle_book_upload(
+    State(state): State<AppState>,
+    AxumPath(hash): AxumPath<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !is_valid_hash(&hash) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid book hash");
+    }
+    let conn = match open_db(&state.db_path) {
+        Ok(conn) => conn,
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("database error: {error}"),
+            );
+        }
+    };
+    let (user_id, _) = match authenticate(&conn, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    let format = header_str(&headers, "x-book-format")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(format.as_str(), "epub" | "pdf" | "markdown" | "txt") {
+        return api_error(StatusCode::BAD_REQUEST, "invalid book format");
+    }
+    let name = match percent_decode_str(header_str(&headers, "x-book-name").unwrap_or_default())
+        .decode_utf8()
+    {
+        Ok(name) => name.trim().to_string(),
+        Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid book name"),
+    };
+    if name.is_empty() || name.len() > MAX_BOOK_NAME_BYTES || name.contains(['/', '\\', '\0']) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid book name");
+    }
+    let dir = state.books_dir.join(user_id.to_string());
+    if let Err(error) = tokio::fs::create_dir_all(&dir).await {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not create book folder: {error}"),
+        );
+    }
+    let temp_path = dir.join(format!("{hash}.part-{}", now_unix()));
+    let final_path = dir.join(&hash);
+    let mut file = match tokio::fs::File::create(&temp_path).await {
+        Ok(file) => file,
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not create upload file: {error}"),
+            );
+        }
+    };
+    let mut hasher = blake3::Hasher::new();
+    let mut size: u64 = 0;
+    let mut body = body;
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("upload interrupted: {error}"),
+                );
+            }
+        };
+        if let Ok(data) = frame.into_data() {
+            size += data.len() as u64;
+            if size > MAX_BOOK_BYTES {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return api_error(StatusCode::PAYLOAD_TOO_LARGE, "book is too large");
+            }
+            hasher.update(&data);
+            if let Err(error) = file.write_all(&data).await {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("could not save upload: {error}"),
+                );
+            }
+        }
+    }
+    if let Err(error) = file.flush().await {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not save upload: {error}"),
+        );
+    }
+    drop(file);
+    if hasher.finalize().to_hex().as_str() != hash {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "uploaded content does not match its hash",
+        );
+    }
+    if let Err(error) = tokio::fs::rename(&temp_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not store upload: {error}"),
+        );
+    }
+    if let Err(error) = conn.execute(
+        "INSERT INTO books (user_id, hash, name, format, size, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+         ON CONFLICT(user_id, hash) DO UPDATE SET
+             name = excluded.name,
+             format = excluded.format,
+             size = excluded.size,
+             deleted_at = NULL",
+        params![user_id, hash, name, format, size as i64],
+    ) {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("database error: {error}"),
+        );
+    }
+    json_response(
+        StatusCode::OK,
+        &serde_json::json!({ "ok": true, "hash": hash }),
+    )
+}
+
+async fn handle_book_download(
+    State(state): State<AppState>,
+    AxumPath(hash): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_valid_hash(&hash) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid book hash");
+    }
+    let conn = match open_db(&state.db_path) {
+        Ok(conn) => conn,
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("database error: {error}"),
+            );
+        }
+    };
+    let (user_id, _) = match authenticate(&conn, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    let size: Option<i64> = match conn
+        .query_row(
+            "SELECT size FROM books WHERE user_id = ?1 AND hash = ?2 AND deleted_at IS NULL",
+            params![user_id, hash],
+            |row| row.get(0),
+        )
+        .optional()
+    {
+        Ok(size) => size,
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("database error: {error}"),
+            );
+        }
+    };
+    let Some(size) = size else {
+        return api_error(StatusCode::NOT_FOUND, "book not found");
+    };
+    let path = state.books_dir.join(user_id.to_string()).join(&hash);
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(_) => return api_error(StatusCode::NOT_FOUND, "book file is missing on the server"),
+    };
+    let body = Body::from_stream(ReaderStream::new(file));
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&size.max(0).to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    response
+}
+
+async fn handle_book_delete(
+    State(state): State<AppState>,
+    AxumPath(hash): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_valid_hash(&hash) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid book hash");
+    }
+    let conn = match open_db(&state.db_path) {
+        Ok(conn) => conn,
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("database error: {error}"),
+            );
+        }
+    };
+    let (user_id, _) = match authenticate(&conn, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    let _ = tokio::fs::remove_file(state.books_dir.join(user_id.to_string()).join(&hash)).await;
+    let existing: Option<i64> = match conn
+        .query_row(
+            "SELECT 1 FROM books WHERE user_id = ?1 AND hash = ?2",
+            params![user_id, hash],
+            |row| row.get(0),
+        )
+        .optional()
+    {
+        Ok(existing) => existing,
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("database error: {error}"),
+            );
+        }
+    };
+    let now = now_unix();
+    let result = if existing.is_some() {
+        conn.execute(
+            "UPDATE books SET deleted_at = ?1 WHERE user_id = ?2 AND hash = ?3",
+            params![now, user_id, hash],
+        )
+    } else {
+        conn.execute(
+            "INSERT INTO books (user_id, hash, name, format, size, deleted_at)
+             VALUES (?1, ?2, '', '', 0, ?3)",
+            params![user_id, hash, now],
+        )
+    };
+    if let Err(error) = result {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("database error: {error}"),
+        );
+    }
+    json_response(StatusCode::OK, &serde_json::json!({ "ok": true }))
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn is_valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn apply_sync(
@@ -794,7 +1141,16 @@ fn init_db(path: &Path) -> Result<(), String> {
              PRIMARY KEY (user_id, id)
          );
          CREATE INDEX IF NOT EXISTS sync_progress_seq ON progress (user_id, server_seq);
-         CREATE INDEX IF NOT EXISTS sync_annotations_seq ON annotations (user_id, server_seq);",
+         CREATE INDEX IF NOT EXISTS sync_annotations_seq ON annotations (user_id, server_seq);
+         CREATE TABLE IF NOT EXISTS books (
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             hash TEXT NOT NULL,
+             name TEXT NOT NULL DEFAULT '',
+             format TEXT NOT NULL DEFAULT '',
+             size INTEGER NOT NULL DEFAULT 0,
+             deleted_at INTEGER,
+             PRIMARY KEY (user_id, hash)
+         );",
     )
     .map_err(|error| format!("could not initialise database: {error}"))?;
     Ok(())

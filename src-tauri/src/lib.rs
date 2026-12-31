@@ -221,7 +221,8 @@ async fn sync_logout(state: State<'_, AppState>) -> Result<sync::SyncInfo, Strin
 #[tauri::command]
 async fn sync_now(state: State<'_, AppState>) -> Result<sync::SyncSummary, String> {
     let db_path = state.db_path.clone();
-    run_blocking(move || sync::sync_now(&db_path)).await
+    let books_dir = state.books_dir.clone();
+    run_blocking(move || sync::sync_now(&db_path, &books_dir)).await
 }
 
 #[tauri::command]

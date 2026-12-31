@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use spectacles_lib::import::{import_files, list_library};
 use spectacles_lib::store::LibraryStore;
@@ -40,11 +41,22 @@ fn device(book: &[u8]) -> (TempDir, PathBuf, String) {
     (dir, db, hash)
 }
 
+fn book_store(dir: &TempDir) -> PathBuf {
+    dir.path().join("app-books")
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 #[test]
-fn progress_and_annotations_sync_between_two_devices() {
+fn progress_annotations_and_books_sync_between_two_devices() {
     let server = TestServer::new();
     let (dir_a, db_a, hash) = device(b"# Notes\nhello sync world\n");
-    let (_dir_b, db_b, _hash_b) = device(b"# Notes\nhello sync world\n");
+    let (dir_b, db_b, _hash_b) = device(b"# Notes\nhello sync world\n");
 
     // Device A has local changes before any account exists.
     {
@@ -65,27 +77,35 @@ fn progress_and_annotations_sync_between_two_devices() {
     let info = sync::status(&db_a).unwrap();
     assert!(!info.configured);
     assert_eq!(info.pending, 2);
-    assert!(sync::sync_now(&db_a).unwrap_err().contains("not set up"));
+    assert!(
+        sync::sync_now(&db_a, &book_store(&dir_a))
+            .unwrap_err()
+            .contains("not set up")
+    );
 
     let info = sync::register(&db_a, &server.url, "alice", "secret123").unwrap();
     assert!(info.configured);
     assert_eq!(info.username, "alice");
     assert_eq!(info.pending, 2);
 
-    let summary = sync::sync_now(&db_a).unwrap();
+    let summary = sync::sync_now(&db_a, &book_store(&dir_a)).unwrap();
     assert_eq!(summary.pushed, 2);
     assert_eq!(summary.pulled, 0);
     assert_eq!(summary.pending, 0);
+    assert_eq!(summary.books_uploaded, 1);
+    assert_eq!(summary.books_downloaded, 0);
 
     // Device B signs in to the same account and pulls everything.
     let info = sync::login(&db_b, &server.url, "alice", "secret123").unwrap();
     assert!(info.configured);
     assert_eq!(info.username, "alice");
     assert_eq!(info.pending, 0);
-    let summary = sync::sync_now(&db_b).unwrap();
+    let summary = sync::sync_now(&db_b, &book_store(&dir_b)).unwrap();
     assert_eq!(summary.pushed, 0);
     assert_eq!(summary.pulled, 2);
     assert_eq!(summary.pending, 0);
+    assert_eq!(summary.books_uploaded, 0);
+    assert_eq!(summary.books_downloaded, 0, "device B already has the book");
 
     {
         let store = LibraryStore::open(&db_b).unwrap();
@@ -112,13 +132,13 @@ fn progress_and_annotations_sync_between_two_devices() {
         assert_eq!(updated.note, "from device B");
         drop(store);
 
-        let summary = sync::sync_now(&db_b).unwrap();
+        let summary = sync::sync_now(&db_b, &book_store(&dir_b)).unwrap();
         assert_eq!(summary.pushed, 2);
         assert_eq!(summary.pulled, 0);
         assert_eq!(summary.pending, 0);
 
         // A pulls B's newer writes.
-        let summary = sync::sync_now(&db_a).unwrap();
+        let summary = sync::sync_now(&db_a, &book_store(&dir_a)).unwrap();
         assert_eq!(summary.pushed, 0);
         assert_eq!(summary.pulled, 2);
         let store = LibraryStore::open(&db_a).unwrap();
@@ -134,45 +154,48 @@ fn progress_and_annotations_sync_between_two_devices() {
             .unwrap()
             .delete_annotation(&annotation_id, 300)
             .unwrap();
-        let summary = sync::sync_now(&db_b).unwrap();
+        let summary = sync::sync_now(&db_b, &book_store(&dir_b)).unwrap();
         assert_eq!(summary.pushed, 1);
         assert_eq!(summary.pending, 0);
-        let summary = sync::sync_now(&db_a).unwrap();
+        let summary = sync::sync_now(&db_a, &book_store(&dir_a)).unwrap();
         assert_eq!(summary.pulled, 1);
         let store = LibraryStore::open(&db_a).unwrap();
         assert!(store.list_annotations(&hash).unwrap().is_empty());
         assert_eq!(store.pending_sync_count().unwrap(), 0);
-        drop(store);
     }
 
     // Signing out keeps local data and stops syncing.
     let info = sync::logout(&db_b).unwrap();
     assert!(!info.configured);
-    assert!(sync::sync_now(&db_b).unwrap_err().contains("not set up"));
+    assert!(
+        sync::sync_now(&db_b, &book_store(&dir_b))
+            .unwrap_err()
+            .contains("not set up")
+    );
     let store = LibraryStore::open(&db_b).unwrap();
     assert!(store.get_progress(&hash).unwrap().is_some());
-    drop(dir_a);
 }
 
 #[test]
 fn accounts_are_isolated_on_the_same_server() {
     let server = TestServer::new();
-    let (_dir_a, db_a, hash) = device(b"# Notes\nshared book\n");
-    let (_dir_b, db_b, _) = device(b"# Notes\nshared book\n");
+    let (dir_a, db_a, hash) = device(b"# Notes\nshared book\n");
+    let (dir_b, db_b, _) = device(b"# Notes\nshared book\n");
 
     sync::register(&db_a, &server.url, "alice", "secret123").unwrap();
     LibraryStore::open(&db_a)
         .unwrap()
         .add_annotation(&hash, "{}", "alice quote", "alice note", 10)
         .unwrap();
-    sync::sync_now(&db_a).unwrap();
+    sync::sync_now(&db_a, &book_store(&dir_a)).unwrap();
 
     // Bob registers on the same server and pulls nothing from Alice.
     let info = sync::register(&db_b, &server.url, "bob", "secret123").unwrap();
     assert_eq!(info.username, "bob");
-    let summary = sync::sync_now(&db_b).unwrap();
+    let summary = sync::sync_now(&db_b, &book_store(&dir_b)).unwrap();
     assert_eq!(summary.pushed, 0);
     assert_eq!(summary.pulled, 0);
+    assert_eq!(summary.books_downloaded, 0);
     let store = LibraryStore::open(&db_b).unwrap();
     assert!(store.list_annotations(&hash).unwrap().is_empty());
     assert!(store.get_progress(&hash).unwrap().is_none());
@@ -189,9 +212,9 @@ fn accounts_are_isolated_on_the_same_server() {
 }
 
 #[test]
-fn empty_library_can_sign_in_and_sync_without_foreign_key_errors() {
+fn empty_library_downloads_books_and_pulls_progress_and_annotations() {
     let server = TestServer::new();
-    let (_dir_laptop, db_laptop, hash) = device(b"# Notes\nshared book\n");
+    let (dir_laptop, db_laptop, hash) = device(b"# Notes\nshared book\n");
     sync::register(&db_laptop, &server.url, "alice", "secret123").unwrap();
     {
         let mut store = LibraryStore::open(&db_laptop).unwrap();
@@ -202,32 +225,107 @@ fn empty_library_can_sign_in_and_sync_without_foreign_key_errors() {
             .add_annotation(&hash, "{}", "from laptop", "note", 100)
             .unwrap();
     }
-    sync::sync_now(&db_laptop).unwrap();
+    let summary = sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+    assert_eq!(summary.books_uploaded, 1);
 
-    // A fresh phone with no books signs in and syncs: progress is skipped (book not
-    // imported yet), annotations merge, and nothing errors.
+    // A fresh phone with no library signs in and syncs: the book is downloaded
+    // automatically, then progress and annotations are pulled for it.
     let phone_dir = tempfile::tempdir().unwrap();
     let db_phone = phone_dir.path().join("library.db");
+    let phone_books = book_store(&phone_dir);
     sync::login(&db_phone, &server.url, "alice", "secret123").unwrap();
-    let summary = sync::sync_now(&db_phone).unwrap();
+    let summary = sync::sync_now(&db_phone, &phone_books).unwrap();
     assert_eq!(summary.pushed, 0);
-    assert_eq!(summary.pulled, 2, "server sent progress + annotation");
-    {
-        let store = LibraryStore::open(&db_phone).unwrap();
-        assert!(store.list_progress().unwrap().is_empty());
-        assert_eq!(store.list_annotations(&hash).unwrap().len(), 1);
-    }
+    assert_eq!(summary.pulled, 2);
+    assert_eq!(summary.books_downloaded, 1);
+    assert_eq!(summary.pending, 0);
 
-    // Importing the same book later resets the cursor; the next sync pulls progress.
-    let block_dir = tempfile::tempdir().unwrap();
-    let path = write_book(block_dir.path(), b"# Notes\nshared book\n");
-    import_files(&db_phone, &[path]).unwrap();
-    let summary = sync::sync_now(&db_phone).unwrap();
+    let phone_books_list = list_library(&db_phone).unwrap();
+    assert_eq!(phone_books_list.len(), 1);
+    assert_eq!(phone_books_list[0].hash, hash);
+    let downloaded_path = PathBuf::from(&phone_books_list[0].path);
+    assert!(downloaded_path.is_file(), "downloaded book file exists");
     assert_eq!(
-        summary.pulled, 2,
-        "cursor reset re-pulls progress + annotation"
+        downloaded_path.file_name().unwrap().to_string_lossy(),
+        "notes.md"
+    );
+    assert_eq!(
+        fs::read(&downloaded_path).unwrap(),
+        b"# Notes\nshared book\n"
     );
     let store = LibraryStore::open(&db_phone).unwrap();
     assert!((store.get_progress(&hash).unwrap().unwrap().percent - 0.6).abs() < 1e-9);
     assert_eq!(store.list_annotations(&hash).unwrap().len(), 1);
+}
+
+#[test]
+fn progress_for_a_book_the_device_does_not_have_is_skipped_without_fk_error() {
+    let server = TestServer::new();
+    let (dir_laptop, db_laptop, hash) = device(b"# Notes\nonly on laptop\n");
+    // The laptop's stored file disappears (so the book is never uploaded), but its
+    // progress and annotation still reach the server.
+    let book_path = PathBuf::from(&list_library(&db_laptop).unwrap()[0].path);
+    fs::remove_file(&book_path).unwrap();
+    sync::register(&db_laptop, &server.url, "alice", "secret123").unwrap();
+    {
+        let mut store = LibraryStore::open(&db_laptop).unwrap();
+        store
+            .save_progress(&hash, r#"{"kind":"scroll","ratio":0.9}"#, 0.9, 100)
+            .unwrap();
+        store
+            .add_annotation(&hash, "{}", "orphan annotation", "note", 100)
+            .unwrap();
+    }
+    let summary = sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+    assert_eq!(summary.books_uploaded, 0);
+
+    let phone_dir = tempfile::tempdir().unwrap();
+    let db_phone = phone_dir.path().join("library.db");
+    sync::login(&db_phone, &server.url, "alice", "secret123").unwrap();
+    let summary = sync::sync_now(&db_phone, &book_store(&phone_dir)).unwrap();
+    assert_eq!(summary.pulled, 2);
+    assert_eq!(summary.books_downloaded, 0);
+    let store = LibraryStore::open(&db_phone).unwrap();
+    assert!(store.list_progress().unwrap().is_empty());
+    assert_eq!(store.list_annotations(&hash).unwrap().len(), 1);
+}
+
+#[test]
+fn removing_a_book_propagates_as_a_tombstone_and_does_not_reupload() {
+    let server = TestServer::new();
+    let (dir_laptop, db_laptop, hash) = device(b"# Notes\nshared book\n");
+    let (dir_phone, db_phone, _) = device(b"# Notes\nshared book\n");
+    sync::register(&db_laptop, &server.url, "alice", "secret123").unwrap();
+    LibraryStore::open(&db_laptop)
+        .unwrap()
+        .add_annotation(&hash, "{}", "kept note", "note", 10)
+        .unwrap();
+    sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+
+    sync::login(&db_phone, &server.url, "alice", "secret123").unwrap();
+    sync::sync_now(&db_phone, &book_store(&dir_phone)).unwrap();
+
+    // Phone removes the book; the deletion syncs to the server and laptop.
+    let removed_at = now_unix() + 10;
+    assert!(
+        LibraryStore::open(&db_phone)
+            .unwrap()
+            .remove_book(&hash, removed_at)
+            .unwrap()
+    );
+    let summary = sync::sync_now(&db_phone, &book_store(&dir_phone)).unwrap();
+    assert_eq!(summary.books_removed, 0, "phone removed it locally already");
+    assert_eq!(summary.pending, 0, "tombstone was pushed");
+
+    let summary = sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+    assert_eq!(summary.books_removed, 1);
+    assert!(list_library(&db_laptop).unwrap().is_empty());
+    let store = LibraryStore::open(&db_laptop).unwrap();
+    assert!(store.get_progress(&hash).unwrap().is_none());
+    assert_eq!(store.list_annotations(&hash).unwrap().len(), 1);
+
+    // A second sync on the laptop does not resurrect the book.
+    let summary = sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+    assert_eq!(summary.books_uploaded, 0);
+    assert!(list_library(&db_laptop).unwrap().is_empty());
 }

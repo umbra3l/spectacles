@@ -4060,13 +4060,17 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
+ "blake3",
  "hex",
+ "http-body-util",
+ "percent-encoding",
  "rand",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
