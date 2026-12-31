@@ -1,3 +1,4 @@
+use std::net::{IpAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -47,10 +48,14 @@ fn main() -> ExitCode {
         running.addr
     );
     if running.addr.ip().is_unspecified() {
-        println!(
-            "LAN clients: use http://<this-machine-lan-ip>:{}",
-            running.addr.port()
-        );
+        if let Some(ip) = primary_lan_ip() {
+            println!("LAN clients: http://{ip}:{}", running.addr.port());
+        } else {
+            println!(
+                "LAN clients: use http://<this-machine-lan-ip>:{}",
+                running.addr.port()
+            );
+        }
     } else {
         println!("LAN clients: restart with --lan (or --host 0.0.0.0) to accept other devices");
     }
@@ -58,6 +63,14 @@ fn main() -> ExitCode {
     loop {
         std::thread::park();
     }
+}
+
+/// Best-effort primary outbound IPv4 (no packets are sent; the UDP connect only picks a route).
+fn primary_lan_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("1.1.1.1:80").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
 }
 
 fn usage(message: &str) -> ExitCode {
