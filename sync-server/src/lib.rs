@@ -16,8 +16,9 @@ use argon2::password_hash::rand_core::OsRng;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request as AxumRequest, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -188,7 +189,17 @@ fn router(state: AppState) -> Router {
         .route("/api/v1/me", get(handle_me))
         .route("/api/v1/sync", post(handle_sync))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(log_request))
         .with_state(state)
+}
+
+/// One stderr line per request (method, path, status) — never bodies, tokens or passwords.
+async fn log_request(request: AxumRequest, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let response = next.run(request).await;
+    eprintln!("[sync] {method} {path} -> {}", response.status().as_u16());
+    response
 }
 
 async fn health() -> Response {
