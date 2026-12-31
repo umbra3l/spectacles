@@ -209,7 +209,7 @@ pub fn add_annotation(
 
 pub fn update_annotation(
     db_path: &Path,
-    id: i64,
+    id: &str,
     note: &str,
 ) -> Result<Option<Annotation>, String> {
     if note.len() > MAX_ANNOTATION_NOTE_BYTES {
@@ -221,10 +221,10 @@ pub fn update_annotation(
         .map_err(|error| error.to_string())
 }
 
-pub fn delete_annotation(db_path: &Path, id: i64) -> Result<bool, String> {
+pub fn delete_annotation(db_path: &Path, id: &str) -> Result<bool, String> {
     LibraryStore::open(db_path)
         .map_err(|error| error.to_string())?
-        .delete_annotation(id)
+        .delete_annotation(id, now_unix())
         .map_err(|error| error.to_string())
 }
 

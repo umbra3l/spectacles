@@ -66,6 +66,21 @@
     updatedAt: number;
   }
 
+  interface SyncInfo {
+    configured: boolean;
+    serverUrl: string;
+    username: string;
+    lastSyncAt: number | null;
+    pending: number;
+  }
+
+  interface SyncSummary {
+    pushed: number;
+    pulled: number;
+    lastSyncAt: number;
+    pending: number;
+  }
+
   interface FoliateView extends HTMLElement {
     open(source: File): Promise<void>;
     init(options?: {
@@ -175,6 +190,18 @@
   let textPages = $state(1);
   let textPage = $state(1);
 
+  let syncOpen = $state(false);
+  let syncInfo = $state<SyncInfo | null>(null);
+  let syncUrl = $state("");
+  let syncUsername = $state("");
+  let syncPassword = $state("");
+  let syncBusy = $state(false);
+  let syncError = $state<string | null>(null);
+  let syncMessage = $state<string | null>(null);
+  let syncInFlight = false;
+  let syncDebounce: ReturnType<typeof setTimeout> | undefined;
+  let syncInterval: ReturnType<typeof setInterval> | undefined;
+
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let scrollFrame = 0;
@@ -190,8 +217,112 @@
     progress = next;
   }
 
+  async function refreshSyncInfo() {
+    try {
+      syncInfo = await invoke<SyncInfo>("sync_status");
+    } catch {
+      // Keep the previous status; sync is optional.
+    }
+  }
+
+  async function afterSync(summary: SyncSummary) {
+    await refreshSyncInfo();
+    await Promise.all([refresh(), loadProgress()]);
+    if (reading?.hash) void loadAnnotations(reading.hash);
+    if (syncOpen) {
+      const waiting = summary.pending ? ` · ${summary.pending} waiting` : "";
+      syncMessage = `Synced — ${summary.pushed} sent, ${summary.pulled} received${waiting}.`;
+    }
+  }
+
+  async function runSync(manual: boolean): Promise<SyncSummary | null> {
+    if (syncInFlight) return null;
+    syncInFlight = true;
+    if (manual) {
+      syncBusy = true;
+      syncError = null;
+      syncMessage = null;
+    }
+    try {
+      const summary = await invoke<SyncSummary>("sync_now");
+      await afterSync(summary);
+      return summary;
+    } catch (cause) {
+      if (manual) syncError = String(cause);
+      return null;
+    } finally {
+      syncInFlight = false;
+      if (manual) syncBusy = false;
+    }
+  }
+
+  function scheduleSync(delay = 1200) {
+    if (!syncInfo?.configured) return;
+    clearTimeout(syncDebounce);
+    syncDebounce = setTimeout(() => {
+      if (syncInfo?.configured && !syncInFlight) void runSync(false);
+    }, delay);
+  }
+
+  function onWindowFocus() {
+    if (syncInfo?.configured && !syncInFlight && !syncOpen) void runSync(false);
+  }
+
+  async function openSync() {
+    syncOpen = true;
+    syncError = null;
+    syncMessage = null;
+    syncPassword = "";
+    await refreshSyncInfo();
+    if (!syncInfo?.configured && !syncUrl) syncUrl = "http://127.0.0.1:8787";
+  }
+
+  function closeSync() {
+    syncOpen = false;
+    syncPassword = "";
+  }
+
+  async function submitSync(mode: "login" | "register") {
+    if (syncBusy) return;
+    syncBusy = true;
+    syncInFlight = true;
+    syncError = null;
+    syncMessage = null;
+    try {
+      syncInfo = await invoke<SyncInfo>(mode === "login" ? "sync_login" : "sync_register", {
+        serverUrl: syncUrl.trim(),
+        username: syncUsername.trim(),
+        password: syncPassword,
+      });
+      syncPassword = "";
+      const summary = await invoke<SyncSummary>("sync_now");
+      await afterSync(summary);
+    } catch (cause) {
+      syncError = String(cause);
+    } finally {
+      syncInFlight = false;
+      syncBusy = false;
+    }
+  }
+
+  async function signOutSync() {
+    if (syncBusy) return;
+    syncBusy = true;
+    syncError = null;
+    syncMessage = null;
+    try {
+      syncInfo = await invoke<SyncInfo>("sync_logout");
+      syncMessage = "Signed out — local books, progress and notes are unchanged.";
+    } catch (cause) {
+      syncError = String(cause);
+    } finally {
+      syncBusy = false;
+    }
+  }
+
   onMount(async () => {
     window.addEventListener("resize", onWindowResize);
+    window.addEventListener("focus", onWindowFocus);
     try {
       sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
     } catch {
@@ -220,14 +351,23 @@
     } finally {
       loading = false;
     }
+    void refreshSyncInfo().then(() => {
+      if (syncInfo?.configured) void runSync(false);
+    });
+    syncInterval = setInterval(() => {
+      if (syncInfo?.configured && !syncInFlight && !syncOpen) void runSync(false);
+    }, 30_000);
   });
 
   onDestroy(() => {
     window.removeEventListener("resize", onWindowResize);
+    window.removeEventListener("focus", onWindowFocus);
     clearTimeout(statusTimer);
     clearTimeout(saveTimer);
     clearTimeout(resizeTimer);
     clearTimeout(epubReloadTimer);
+    clearTimeout(syncDebounce);
+    clearInterval(syncInterval);
     cancelAnimationFrame(scrollFrame);
     teardownPdf();
     teardownEpub();
@@ -331,7 +471,10 @@
       }
       reading = { ...reading, hash: newHash, size };
       readerText = content;
-      if (newHash !== oldHash) void loadAnnotations(newHash);
+      if (newHash !== oldHash) {
+        void loadAnnotations(newHash);
+        scheduleSync(1000);
+      }
       const rendered = marked.parse(content, { async: false, gfm: true });
       readerHtml = DOMPurify.sanitize(String(rendered));
       editing = false;
@@ -688,6 +831,7 @@
       }
       pendingSelection = null;
       clearSelectionEverywhere();
+      scheduleSync(800);
     } catch (cause) {
       annotationError = `Could not save highlight: ${String(cause)}`;
     } finally {
@@ -704,6 +848,7 @@
       });
       if (updated) {
         annotations = annotations.map((item) => (item.id === updated.id ? updated : item));
+        scheduleSync(800);
       }
     } catch (cause) {
       annotationError = `Could not save note: ${String(cause)}`;
@@ -714,6 +859,7 @@
     try {
       await invoke<boolean>("delete_annotation", { id: annotation.id });
       annotations = annotations.filter((item) => item.id !== annotation.id);
+      scheduleSync(800);
     } catch (cause) {
       annotationError = `Could not delete highlight: ${String(cause)}`;
     }
@@ -762,7 +908,7 @@
     // anchors created by {@html} / {#if} must survive.
   }
 
-  function wrapTextRange(container: HTMLElement, start: number, end: number, id: number) {
+  function wrapTextRange(container: HTMLElement, start: number, end: number, id: string) {
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
     const segments: Array<{ node: Text; from: number; to: number }> = [];
     let offset = 0;
@@ -869,6 +1015,7 @@
     progress[hash] = percent;
     try {
       await invoke("save_progress", { hash, locator, percent });
+      scheduleSync(2000);
     } catch {
       // Best effort; the next scroll or close retries.
     }
@@ -1643,6 +1790,8 @@
         notesOpen = false;
       } else if (reading) {
         closeReader();
+      } else if (syncOpen) {
+        closeSync();
       } else {
         selectedHash = null;
       }
@@ -2431,6 +2580,17 @@
           </select>
         </label>
 
+        <button
+          class="sync-button"
+          class:on={syncInfo?.configured}
+          type="button"
+          onclick={() => void openSync()}
+          title="Sync progress, highlights and notes"
+        >
+          <span class="sync-dot" aria-hidden="true"></span>
+          Sync{syncInfo?.pending ? ` · ${syncInfo.pending}` : ""}
+        </button>
+
         {#if !loading && books.length > 0}
           <button class="action" type="button" onclick={importFiles} disabled={importing}>
             {importing ? "Importing…" : "Import files"}<span class="arrow" aria-hidden="true">→</span>
@@ -2750,6 +2910,124 @@
     {/if}
   </section>
 </div>
+
+{#if syncOpen}
+  <button class="sync-scrim" type="button" aria-label="Close sync" onclick={closeSync}></button>
+  <div class="sync-dialog" role="dialog" aria-modal="true" aria-label="Sync">
+    <header class="sync-head">
+      <div>
+        <p class="sync-label">Sync</p>
+        <p class="sync-sub">LAN or your own server · local-first</p>
+      </div>
+      <button class="step-button" type="button" onclick={closeSync} aria-label="Close sync" title="Close">
+        ×
+      </button>
+    </header>
+    {#if syncInfo?.configured}
+      <dl class="sync-facts">
+        <div><dt>Server</dt><dd class="mono break">{syncInfo.serverUrl}</dd></div>
+        <div><dt>Account</dt><dd>{syncInfo.username}</dd></div>
+        <div>
+          <dt>Last sync</dt>
+          <dd>{syncInfo.lastSyncAt ? formatAdded(syncInfo.lastSyncAt) : "Never"}</dd>
+        </div>
+        <div>
+          <dt>Waiting</dt>
+          <dd>{syncInfo.pending} {syncInfo.pending === 1 ? "change" : "changes"}</dd>
+        </div>
+      </dl>
+      {#if syncError}
+        <p class="sync-error" role="alert">{syncError}</p>
+      {/if}
+      {#if syncMessage}
+        <p class="sync-message" role="status">{syncMessage}</p>
+      {/if}
+      <div class="sync-actions">
+        <button
+          class="sync-primary"
+          type="button"
+          onclick={() => void runSync(true)}
+          disabled={syncBusy}
+        >
+          {syncBusy ? "Syncing…" : "Sync now"}
+        </button>
+        <button
+          class="sync-secondary"
+          type="button"
+          onclick={() => void signOutSync()}
+          disabled={syncBusy}
+        >
+          Sign out
+        </button>
+      </div>
+    {:else}
+      <form
+        class="sync-form"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void submitSync("login");
+        }}
+      >
+        <label class="sync-field">
+          <span>Server URL</span>
+          <input
+            type="url"
+            inputmode="url"
+            placeholder="http://192.168.1.10:8787"
+            bind:value={syncUrl}
+            disabled={syncBusy}
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </label>
+        <label class="sync-field">
+          <span>Username</span>
+          <input
+            type="text"
+            bind:value={syncUsername}
+            disabled={syncBusy}
+            autocomplete="username"
+            spellcheck="false"
+          />
+        </label>
+        <label class="sync-field">
+          <span>Password</span>
+          <input
+            type="password"
+            bind:value={syncPassword}
+            disabled={syncBusy}
+            autocomplete="current-password"
+          />
+        </label>
+        {#if syncError}
+          <p class="sync-error" role="alert">{syncError}</p>
+        {/if}
+        {#if syncMessage}
+          <p class="sync-message" role="status">{syncMessage}</p>
+        {/if}
+        <p class="sync-hint">
+          Both devices need the same server and account. Books stay on this device; progress,
+          highlights and notes sync. Use the LAN address of the machine running
+          <code>spectacles-sync</code> — create an account on the first device, then sign in
+          with that account on your other devices.
+        </p>
+        <div class="sync-actions">
+          <button class="sync-primary" type="submit" disabled={syncBusy}>
+            {syncBusy ? "Signing in…" : "Sign in"}
+          </button>
+          <button
+            class="sync-secondary"
+            type="button"
+            onclick={() => void submitSync("register")}
+            disabled={syncBusy}
+          >
+            Create account
+          </button>
+        </div>
+      </form>
+    {/if}
+  </div>
+{/if}
 
 {/if}
 
@@ -3227,6 +3505,269 @@
     font-family: var(--f-body);
     font-size: 15px;
     line-height: 1;
+  }
+
+  .sync-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 32px;
+    padding: 0 11px;
+    border: 1px solid var(--line);
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      border-color 130ms ease,
+      background 130ms ease,
+      color 130ms ease;
+  }
+
+  .sync-button:hover,
+  .sync-button.on {
+    border-color: var(--ink);
+  }
+
+  .sync-dot {
+    width: 7px;
+    height: 7px;
+    border: 1px solid var(--muted);
+  }
+
+  .sync-button.on .sync-dot {
+    border-color: var(--field);
+    background: var(--field);
+  }
+
+  .sync-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    padding: 0;
+    border: 0;
+    background: color-mix(in srgb, var(--ink) 34%, transparent);
+    cursor: default;
+    animation: sync-scrim-in 140ms ease;
+  }
+
+  @keyframes sync-scrim-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  .sync-dialog {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    z-index: 31;
+    width: min(440px, 92vw);
+    max-height: 86dvh;
+    overflow-y: auto;
+    padding: 20px 22px 22px;
+    border: 1.5px solid var(--ink);
+    background: var(--paper);
+    box-shadow: 0 32px 64px -36px color-mix(in srgb, var(--ink) 70%, transparent);
+    transform: translate(-50%, -50%);
+    animation: preview-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .sync-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+
+  .sync-label {
+    margin: 0;
+    font-family: var(--f-mono);
+    font-size: 11px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+  }
+
+  .sync-sub {
+    margin: 5px 0 0;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .sync-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .sync-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .sync-field input {
+    height: 36px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 0;
+    background: var(--surface);
+    color: var(--ink);
+    font-family: var(--f-body);
+    font-size: 14px;
+    letter-spacing: 0;
+    text-transform: none;
+  }
+
+  .sync-field input:focus-visible {
+    border-color: var(--field);
+    outline: 1.5px solid var(--field);
+    outline-offset: -1px;
+    box-shadow: none;
+  }
+
+  .sync-facts {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 0 0 16px;
+  }
+
+  .sync-facts div {
+    display: grid;
+    grid-template-columns: 84px minmax(0, 1fr);
+    gap: 10px;
+    align-items: baseline;
+  }
+
+  .sync-facts dt {
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .sync-facts dd {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+
+  .sync-facts dd.mono {
+    font-family: var(--f-mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .sync-hint {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+
+  .sync-hint code {
+    font-family: var(--f-mono);
+    font-size: 11px;
+    color: var(--ink);
+  }
+
+  .sync-error,
+  .sync-message {
+    margin: 0 0 12px;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    line-height: 1.5;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .sync-error {
+    color: var(--danger);
+  }
+
+  .sync-message {
+    color: var(--muted);
+  }
+
+  .sync-form .sync-error,
+  .sync-form .sync-message {
+    margin: 0;
+  }
+
+  .sync-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 16px;
+  }
+
+  .sync-form .sync-actions {
+    margin-top: 4px;
+  }
+
+  .sync-actions button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 34px;
+    padding: 0 14px;
+    border: 1.5px solid var(--ink);
+    border-radius: 0;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition:
+      background 130ms ease,
+      color 130ms ease,
+      border-color 130ms ease,
+      opacity 130ms ease;
+  }
+
+  .sync-primary {
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .sync-primary:hover:not(:disabled) {
+    border-color: var(--field);
+    background: var(--field);
+    color: var(--on-field);
+  }
+
+  .sync-secondary {
+    background: transparent;
+    color: var(--ink);
+  }
+
+  .sync-secondary:hover:not(:disabled) {
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .sync-actions button:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .workspace {
