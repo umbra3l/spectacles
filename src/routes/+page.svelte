@@ -5545,14 +5545,111 @@
 
     .topbar {
       flex-wrap: wrap;
+      gap: 10px;
+      padding: 10px 14px;
+    }
+
+    .topbar-left {
+      width: 100%;
+    }
+
+    .view-title {
+      font-size: 26px;
+    }
+
+    .controls {
+      flex: 1 1 100%;
+      justify-content: flex-start;
+      gap: 8px;
+    }
+
+    .view-button {
+      width: 38px;
+      height: 36px;
+    }
+
+    .search {
+      flex: 1 1 120px;
+      min-width: 0;
+    }
+
+    .search input {
+      width: 100%;
+      height: 36px;
+    }
+
+    .sort select {
+      height: 36px;
+    }
+
+    .sync-button,
+    .action {
+      height: 36px;
     }
 
     .empty {
       grid-template-columns: 1fr;
+      align-content: start;
+      gap: 18px;
+      padding: 18px 16px 36px;
+    }
+
+    .empty h2 {
+      margin-bottom: 12px;
+      font-size: 44px;
+      line-height: 0.9;
+    }
+
+    .lede {
+      font-size: 15px;
     }
 
     .field-card {
       min-height: 0;
+      gap: 18px;
+      padding: 18px;
+    }
+
+    .field-formats {
+      font-size: 44px;
+    }
+
+    /* Reader controls need to wrap on a phone: title row, then controls. */
+    .reader-bar {
+      flex-wrap: wrap;
+      gap: 6px 8px;
+      padding: 8px 10px;
+    }
+
+    .reader-title {
+      flex: 1 1 120px;
+    }
+
+    .reader-meta {
+      display: none;
+    }
+
+    .reader-back,
+    .edit-button {
+      height: 34px;
+      padding: 0 10px;
+    }
+
+    .step-button {
+      width: 34px;
+      height: 34px;
+    }
+
+    .zoom-value {
+      min-width: 58px;
+    }
+
+    .reader-percent {
+      display: none;
+    }
+
+    .notes-panel {
+      width: min(340px, 100vw);
     }
 
     .messagebar {
