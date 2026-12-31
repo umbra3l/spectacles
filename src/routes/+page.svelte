@@ -2625,7 +2625,8 @@
             </div>
             <div class="field-foot">
               <p class="field-note">
-                Content-hashed with BLAKE3, indexed in SQLite. No account. No network.
+                Content-hashed with BLAKE3, indexed in SQLite. Local-first — no account needed,
+                sync is optional.
               </p>
               <button class="action" type="button" onclick={importFiles} disabled={importing}>
                 {importing ? "Importing…" : "Import files"}
@@ -3052,7 +3053,8 @@
     overflow: hidden;
     background: var(--surface);
     box-shadow: inset -1.5px 0 0 var(--ink);
-    transition: width 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    /* The width snaps: animating it reflowed the whole workspace (gallery grid,
+       previews) every frame. Inner panels still fade/slide on the compositor. */
   }
 
   .sidebar.collapsed {
@@ -4213,7 +4215,7 @@
     width: 340px;
     overflow: hidden;
     border-left: 1.5px solid var(--ink);
-    transition: width 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    /* Width snaps (see .sidebar); content transitions stay compositor-only. */
   }
 
   .overview.collapsed {
