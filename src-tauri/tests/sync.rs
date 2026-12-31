@@ -187,3 +187,47 @@ fn accounts_are_isolated_on_the_same_server() {
     let bad = sync::register(&db_b, &server.url, "x", "secret123").unwrap_err();
     assert!(bad.contains("3 to 32"), "{bad}");
 }
+
+#[test]
+fn empty_library_can_sign_in_and_sync_without_foreign_key_errors() {
+    let server = TestServer::new();
+    let (_dir_laptop, db_laptop, hash) = device(b"# Notes\nshared book\n");
+    sync::register(&db_laptop, &server.url, "alice", "secret123").unwrap();
+    {
+        let mut store = LibraryStore::open(&db_laptop).unwrap();
+        store
+            .save_progress(&hash, r#"{"kind":"scroll","ratio":0.6}"#, 0.6, 100)
+            .unwrap();
+        store
+            .add_annotation(&hash, "{}", "from laptop", "note", 100)
+            .unwrap();
+    }
+    sync::sync_now(&db_laptop).unwrap();
+
+    // A fresh phone with no books signs in and syncs: progress is skipped (book not
+    // imported yet), annotations merge, and nothing errors.
+    let phone_dir = tempfile::tempdir().unwrap();
+    let db_phone = phone_dir.path().join("library.db");
+    sync::login(&db_phone, &server.url, "alice", "secret123").unwrap();
+    let summary = sync::sync_now(&db_phone).unwrap();
+    assert_eq!(summary.pushed, 0);
+    assert_eq!(summary.pulled, 2, "server sent progress + annotation");
+    {
+        let store = LibraryStore::open(&db_phone).unwrap();
+        assert!(store.list_progress().unwrap().is_empty());
+        assert_eq!(store.list_annotations(&hash).unwrap().len(), 1);
+    }
+
+    // Importing the same book later resets the cursor; the next sync pulls progress.
+    let block_dir = tempfile::tempdir().unwrap();
+    let path = write_book(block_dir.path(), b"# Notes\nshared book\n");
+    import_files(&db_phone, &[path]).unwrap();
+    let summary = sync::sync_now(&db_phone).unwrap();
+    assert_eq!(
+        summary.pulled, 2,
+        "cursor reset re-pulls progress + annotation"
+    );
+    let store = LibraryStore::open(&db_phone).unwrap();
+    assert!((store.get_progress(&hash).unwrap().unwrap().percent - 0.6).abs() < 1e-9);
+    assert_eq!(store.list_annotations(&hash).unwrap().len(), 1);
+}
