@@ -15,7 +15,7 @@
   import { flip } from "svelte/animate";
   import { prefersReducedMotion } from "svelte/motion";
   import { fade, fly } from "svelte/transition";
-  import { buildEpubStyles, makeCfiLocator, parseCfi, stripEpubScripts } from "$lib/epub";
+  import { buildEpubStyles, makeCfiLocator, parseCfi, sanitizeEpubHtml } from "$lib/epub";
   import {
     clipAnnotationQuote,
     escapeTextHtml,
@@ -52,7 +52,7 @@
     type LibraryBook,
     type SortMode,
   } from "$lib/library";
-  import { isTouchLayout } from "$lib/platform";
+  import { isInteractiveTarget, isTouchLayout } from "$lib/platform";
 
   interface ImportSummary {
     scanned: number;
@@ -1480,7 +1480,7 @@
       const detail = (event as CustomEvent).detail as { type?: unknown; data?: unknown };
       if (detail && typeof detail.type === "string" && /html/i.test(detail.type)) {
         detail.data = Promise.resolve(detail.data).then((data: unknown) =>
-          typeof data === "string" ? stripEpubScripts(data) : data,
+          typeof data === "string" ? sanitizeEpubHtml(data) : data,
         );
       }
     });
@@ -1840,6 +1840,7 @@
       }
       return;
     }
+    if (isInteractiveTarget(event.target)) return;
     if (reading) {
       if (reading.format === "pdf") {
         if (event.ctrlKey || event.metaKey) {
