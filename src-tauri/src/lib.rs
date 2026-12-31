@@ -6,6 +6,7 @@ use tauri::{Manager, State};
 
 pub mod import;
 pub mod library;
+mod mobile_import;
 pub mod preview;
 pub mod store;
 pub mod sync;
@@ -15,6 +16,7 @@ use store::{ImportSummary, StoredBook};
 struct AppState {
     db_path: Arc<std::path::PathBuf>,
     preview_dir: Arc<std::path::PathBuf>,
+    books_dir: Arc<std::path::PathBuf>,
 }
 
 #[tauri::command]
@@ -28,13 +30,24 @@ async fn import_directory(
 
 #[tauri::command]
 async fn import_files(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     paths: Vec<String>,
 ) -> Result<ImportSummary, String> {
     let db_path = state.db_path.clone();
-    run_blocking(move || {
-        let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
-        crate::import::import_files(&db_path, &paths)
+    let books_dir = state.books_dir.clone();
+    run_blocking(move || -> Result<ImportSummary, String> {
+        let mut resolved = Vec::with_capacity(paths.len());
+        for raw in paths {
+            // Android's document picker returns content:// URIs (and file:// elsewhere);
+            // copy those into app storage so the library owns a stable local path.
+            if raw.starts_with("content://") || raw.starts_with("file://") {
+                resolved.push(mobile_import::copy_picked_file(&app, &raw, &books_dir)?);
+            } else {
+                resolved.push(std::path::PathBuf::from(raw));
+            }
+        }
+        crate::import::import_files(&db_path, &resolved).map_err(|error| error.to_string())
     })
     .await
 }
@@ -255,16 +268,20 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(mobile_import::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
             let db_path = data_dir.join("library.db");
             let preview_dir = data_dir.join("previews");
+            let books_dir = data_dir.join("books");
             fs::create_dir_all(&preview_dir)?;
+            fs::create_dir_all(&books_dir)?;
             store::LibraryStore::open(&db_path)?;
             app.manage(AppState {
                 db_path: Arc::new(db_path),
                 preview_dir: Arc::new(preview_dir),
+                books_dir: Arc::new(books_dir),
             });
             Ok(())
         })
