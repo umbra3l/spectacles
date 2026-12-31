@@ -52,6 +52,7 @@
     type LibraryBook,
     type SortMode,
   } from "$lib/library";
+  import { isTouchLayout } from "$lib/platform";
 
   interface ImportSummary {
     scanned: number;
@@ -137,6 +138,7 @@
   let formatFilter = $state<FormatFilter>("all");
   let sortMode = $state<SortMode>("newest");
   let selectedHash = $state<string | null>(null);
+  let sheetBook = $state<LibraryBook | null>(null);
   let sidebarCollapsed = $state(false);
   let overviewCollapsed = $state(false);
   let view = $state<ViewMode>("gallery");
@@ -1557,6 +1559,7 @@
     clearTimeout(epubReloadTimer);
     cancelAnimationFrame(selectionFrame);
     settingsOpen = false;
+    sheetBook = null;
     editing = false;
     draft = "";
     editError = null;
@@ -1711,6 +1714,32 @@
     confirmRemove = null;
   }
 
+  // Touch / phone-width: one tap opens the book-plate sheet. Desktop keeps select.
+  function onBookTap(book: LibraryBook) {
+    if (isTouchLayout()) {
+      confirmRemove = null;
+      sheetBook = book;
+      void tick().then(() => {
+        const read = document.querySelector<HTMLButtonElement>(".book-sheet .read-button");
+        (read ?? document.querySelector<HTMLButtonElement>(".book-sheet .step-button"))?.focus();
+      });
+    } else {
+      selectBook(book.hash);
+    }
+  }
+
+  // Double-click reads on desktop only; on touch the sheet's Read button is the path.
+  function onBookOpen(book: LibraryBook) {
+    if (!isTouchLayout()) void openBook(book);
+  }
+
+  function readFromSheet() {
+    const book = sheetBook;
+    sheetBook = null;
+    confirmRemove = null;
+    if (book) void openBook(book);
+  }
+
   async function importFiles() {
     if (importing) return;
     error = null;
@@ -1766,6 +1795,7 @@
         progress = next;
       }
       if (selectedHash === book.hash) selectedHash = null;
+      if (sheetBook?.hash === book.hash) sheetBook = null;
       confirmRemove = null;
       flashStatus(`Removed “${titleFromPath(book.path)}” from the library — the file is still on disk.`);
     } catch (cause) {
@@ -1801,6 +1831,8 @@
         notesOpen = false;
       } else if (reading) {
         closeReader();
+      } else if (sheetBook) {
+        sheetBook = null;
       } else if (syncOpen) {
         closeSync();
       } else {
@@ -1878,11 +1910,17 @@
       ? `${plural(books.length, "book")} · ${formatBytes(totalSize)}`
       : `${visible.length} of ${plural(books.length, "book")}`,
   );
+  const inProgress = $derived(
+    books
+      .filter((book) => (progress[book.hash] ?? 0) > 0.005)
+      .sort((a, b) => (progress[b.hash] ?? 0) - (progress[a.hash] ?? 0)),
+  );
 
   $effect(() => {
     if (loading) return;
     if (view === "gallery") {
       for (const book of visible) ensurePreview(book.hash, book.format);
+      for (const book of inProgress.slice(0, 3)) ensurePreview(book.hash, book.format);
     } else if (selected) {
       ensurePreview(selected.hash, selected.format);
     }
@@ -1922,12 +1960,6 @@
       applyTextAnnotationMarks();
     });
   });
-
-  const inProgress = $derived(
-    books
-      .filter((book) => (progress[book.hash] ?? 0) > 0.005)
-      .sort((a, b) => (progress[b.hash] ?? 0) - (progress[a.hash] ?? 0)),
-  );
 </script>
 
 <svelte:head>
@@ -1941,8 +1973,14 @@
   onkeyup={scheduleSelectionProbe}
 />
 
+<div class="stage">
 {#if reading}
-  <section class="reader" aria-label="Reader">
+  <section
+    class="reader"
+    aria-label="Reader"
+    in:fade={{ duration: prefersReducedMotion.current ? 0 : 180 }}
+    out:fade={{ duration: prefersReducedMotion.current ? 0 : 120 }}
+  >
     <header class="reader-bar">
       <button class="reader-back" type="button" onclick={closeReader} title="Back to library (Esc)">
         <span aria-hidden="true">←</span> Library
@@ -2278,6 +2316,12 @@
         <p class="reader-overlay error">{readerError}</p>
       {/if}
       {#if notesOpen}
+        <button
+          class="notes-scrim"
+          type="button"
+          aria-label="Close highlights and notes"
+          onclick={() => (notesOpen = false)}
+        ></button>
         <aside class="notes-panel" aria-label="Highlights and notes">
           <header class="notes-head">
             <div>
@@ -2381,7 +2425,12 @@
   </section>
 {:else}
 
-<div class="shell" class:sidebar-collapsed={sidebarCollapsed}>
+<div
+  class="shell"
+  class:sidebar-collapsed={sidebarCollapsed}
+  in:fade={{ duration: prefersReducedMotion.current ? 0 : 180 }}
+  out:fade={{ duration: prefersReducedMotion.current ? 0 : 120 }}
+>
   {#snippet brandMark()}
     <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
       <circle cx="6.5" cy="13" r="4"></circle>
@@ -2545,6 +2594,30 @@
       </div>
 
       <div class="controls">
+        {#if books.length > 0}
+          <div class="filter-chips" role="group" aria-label="Format filters">
+            <button
+              class="chip"
+              class:active={formatFilter === "all"}
+              type="button"
+              aria-pressed={formatFilter === "all"}
+              onclick={() => (formatFilter = "all")}
+            >
+              All<span class="chip-count">{books.length}</span>
+            </button>
+            {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
+              <button
+                class="chip"
+                class:active={formatFilter === format}
+                type="button"
+                aria-pressed={formatFilter === format}
+                onclick={() => (formatFilter = format)}
+              >
+                {formatFormat(format)}<span class="chip-count">{counts[format]}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
         <div class="view-switch" role="group" aria-label="Library view">
           <button
             class="view-button"
@@ -2616,7 +2689,20 @@
       {/if}
 
       {#if loading}
-        <p class="loading">Opening the catalogue…</p>
+        <div class="gallery-pane" aria-busy="true">
+          <p class="sr-only">Opening the catalogue…</p>
+          <ul class="gallery" aria-hidden="true">
+            {#each Array(9) as _, index (index)}
+              <li>
+                <span class="tile tile-skeleton">
+                  <span class="tile-cover"><span class="skeleton"></span></span>
+                  <span class="skeleton-line"></span>
+                  <span class="skeleton-line short"></span>
+                </span>
+              </li>
+            {/each}
+          </ul>
+        </div>
       {:else if books.length === 0}
         <div
           class="empty"
@@ -2652,6 +2738,39 @@
             class="gallery-pane"
             in:fade={{ duration: prefersReducedMotion.current ? 0 : 130 }}
           >
+            {#if inProgress.length > 0}
+              <section class="continue-shelf" aria-label="Continue reading">
+                <p class="continue-label">Continue reading</p>
+                <div class="continue-row">
+                  {#each inProgress.slice(0, 3) as book (book.hash)}
+                    {@const shelfPreview = previews[book.hash]}
+                    {@const shelfPercent = progress[book.hash] ?? 0}
+                    <button class="continue-card" type="button" onclick={() => void openBook(book)}>
+                      <span class="continue-cover" data-format={book.format}>
+                        {#if canHavePreview(book.format) && shelfPreview === undefined}
+                          <span class="skeleton" aria-hidden="true"></span>
+                        {:else if shelfPreview}
+                          <img src={shelfPreview} alt="" loading="lazy" decoding="async" />
+                        {:else}
+                          <span class="tile-initial" aria-hidden="true">
+                            {titleFromPath(book.path).charAt(0).toUpperCase()}
+                          </span>
+                        {/if}
+                      </span>
+                      <span class="continue-info">
+                        <span class="continue-title">{titleFromPath(book.path)}</span>
+                        <span class="continue-progress" aria-hidden="true">
+                          <span style="width: {(Math.min(1, shelfPercent) * 100).toFixed(1)}%"></span>
+                        </span>
+                        <span class="continue-meta">
+                          {formatPercent(shelfPercent)} · Resume <span aria-hidden="true">→</span>
+                        </span>
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+              </section>
+            {/if}
             {#if visible.length === 0}
               <div class="no-matches">
                 <p>No books match{query.trim() ? ` “${query.trim()}”` : ""}.</p>
@@ -2676,8 +2795,8 @@
                       type="button"
                       aria-pressed={selectedHash === book.hash}
                       title={book.path}
-                      onclick={() => selectBook(book.hash)}
-                      ondblclick={() => openBook(book)}
+                      onclick={() => onBookTap(book)}
+                      ondblclick={() => onBookOpen(book)}
                     >
                       <span class="tile-cover" data-format={book.format}>
                         {#if canHavePreview(book.format) && preview === undefined}
@@ -2742,8 +2861,8 @@
                       type="button"
                       aria-pressed={selectedHash === book.hash}
                       title={book.path}
-                      onclick={() => selectBook(book.hash)}
-                      ondblclick={() => openBook(book)}
+                      onclick={() => onBookTap(book)}
+                      ondblclick={() => onBookOpen(book)}
                     >
                       <span class="num">{String(index + 1).padStart(2, "0")}</span>
                       <span class="row-title">{titleFromPath(book.path)}</span>
@@ -2920,6 +3039,18 @@
         <span class="message-text">{error ?? status}</span>
       </footer>
     {/if}
+
+    <button
+      class="import-stamp"
+      type="button"
+      onclick={importFiles}
+      disabled={importing}
+      aria-label="Import files"
+      title="Import files"
+    >
+      <span class="stamp-plus" aria-hidden="true">＋</span>
+      <span class="stamp-label">{importing ? "…" : "Add"}</span>
+    </button>
   </section>
 </div>
 
@@ -3041,7 +3172,85 @@
   </div>
 {/if}
 
+{#if sheetBook}
+  {@const book = sheetBook}
+  {@const sheetPreview = previews[book.hash]}
+  <button
+    class="book-scrim"
+    type="button"
+    aria-label="Close book details"
+    onclick={() => (sheetBook = null)}
+  ></button>
+  <div class="book-sheet" role="dialog" aria-modal="true" aria-label="Book details">
+    <header class="book-sheet-head">
+      <div class="plate" data-format={book.format}>
+        {#if canHavePreview(book.format) && sheetPreview === undefined}
+          <span class="skeleton" aria-hidden="true"></span>
+        {:else if sheetPreview}
+          <img src={sheetPreview} alt="" decoding="async" />
+        {:else}
+          <span class="plate-format">{formatFormat(book.format)}</span>
+          <span class="plate-initial" aria-hidden="true">
+            {titleFromPath(book.path).charAt(0).toUpperCase()}
+          </span>
+        {/if}
+      </div>
+      <div class="book-sheet-id">
+        <h2 class="detail-title">{titleFromPath(book.path)}</h2>
+        <p class="book-sheet-meta">{formatName(book.format)} · {formatBytes(book.size)}</p>
+      </div>
+      <button
+        class="step-button"
+        type="button"
+        onclick={() => (sheetBook = null)}
+        aria-label="Close book details"
+        title="Close"
+      >
+        ×
+      </button>
+    </header>
+    {#if canRead(book.format)}
+      <button class="read-button" type="button" onclick={readFromSheet}>
+        Read <span aria-hidden="true">→</span>
+      </button>
+    {/if}
+    <dl class="facts">
+      <div><dt>Added</dt><dd>{formatAdded(book.addedAt)}</dd></div>
+      <div><dt>Hash</dt><dd class="mono break">{book.hash.slice(0, 16)}…</dd></div>
+      <div><dt>Path</dt><dd class="mono break">{book.path}</dd></div>
+    </dl>
+    {#if confirmRemove === book.hash}
+      <div class="remove-confirm">
+        <p>Remove from the library? The file stays on disk.</p>
+        <div class="remove-actions">
+          <button
+            class="danger"
+            type="button"
+            onclick={() => void removeSelected(book)}
+            disabled={removing === book.hash}
+          >
+            {removing === book.hash ? "Removing…" : "Remove"}
+          </button>
+          <button
+            class="keep"
+            type="button"
+            onclick={() => (confirmRemove = null)}
+            disabled={removing === book.hash}
+          >
+            Keep
+          </button>
+        </div>
+      </div>
+    {:else}
+      <button class="remove-button" type="button" onclick={() => (confirmRemove = book.hash)}>
+        Remove from library
+      </button>
+    {/if}
+  </div>
 {/if}
+
+{/if}
+</div>
 
 <style>
   :global(body) {
@@ -3264,7 +3473,7 @@
 
   .tagline {
     font-family: var(--f-mono);
-    font-size: 9px;
+    font-size: 10px;
     letter-spacing: 0.14em;
     text-transform: uppercase;
     color: var(--muted);
@@ -3819,15 +4028,6 @@
     }
   }
 
-  .loading {
-    margin: 24px clamp(16px, 2.4vw, 28px);
-    font-family: var(--f-mono);
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-
   /* ---------- Empty state ---------- */
 
   .empty {
@@ -3961,7 +4161,7 @@
   }
 
   .row:hover {
-    background: color-mix(in srgb, var(--ink) 5%, transparent);
+    background: color-mix(in srgb, var(--ink) 8%, transparent);
   }
 
   .row.selected {
@@ -4124,6 +4324,10 @@
     box-shadow: 0 0 0 1.5px var(--field);
   }
 
+  .tile:hover .tile-title {
+    color: var(--field);
+  }
+
   .tile.selected .tile-title {
     color: var(--field);
   }
@@ -4176,7 +4380,7 @@
     position: relative;
     padding: 10px 11px;
     font-family: var(--f-mono);
-    font-size: 9px;
+    font-size: 10px;
     letter-spacing: 0.1em;
     text-transform: uppercase;
   }
@@ -4333,7 +4537,7 @@
   .rail-label {
     margin: 12px 0 0;
     font-family: var(--f-mono);
-    font-size: 9px;
+    font-size: 10px;
     letter-spacing: 0.16em;
     text-transform: uppercase;
     color: var(--muted);
@@ -4859,13 +5063,6 @@
     padding: 10px clamp(16px, 3vw, 36px) 8px;
   }
 
-  .reader-scroll {
-    flex: 1;
-    min-height: 0;
-    padding: clamp(24px, 5vh, 56px) clamp(20px, 4vw, 48px) 96px;
-    overflow-y: auto;
-  }
-
   .reader-overlay {
     position: absolute;
     top: 38%;
@@ -5043,7 +5240,7 @@
 
   .note-meta {
     font-family: var(--f-mono);
-    font-size: 9px;
+    font-size: 10px;
     letter-spacing: 0.1em;
     text-transform: uppercase;
     color: var(--muted);
@@ -5057,7 +5254,7 @@
     background: transparent;
     color: var(--muted);
     font-family: var(--f-mono);
-    font-size: 9px;
+    font-size: 10px;
     letter-spacing: 0.1em;
     text-transform: uppercase;
     cursor: pointer;
@@ -5457,14 +5654,13 @@
 
   .messagebar {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
-    padding: 8px clamp(16px, 2.4vw, 28px);
+    padding: 10px clamp(16px, 2.4vw, 28px);
     border-top: 1.5px solid var(--ink);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+    font-family: var(--f-body);
+    font-size: 12px;
+    line-height: 1.45;
   }
 
   .messagebar.error {
@@ -5473,15 +5669,15 @@
   }
 
   .message-text {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .dot {
     flex: none;
     width: 8px;
     height: 8px;
+    margin-top: 5px;
     background: var(--field);
   }
 
@@ -5679,6 +5875,574 @@
     .tile-cover img,
     .plate img {
       animation: none;
+    }
+  }
+
+  /* ---------- Pass A: stage crossfade ---------- */
+
+  .stage {
+    display: grid;
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  .stage > .reader,
+  .stage > .shell {
+    grid-area: 1 / 1;
+    min-height: 0;
+  }
+
+  /* ---------- Pass A: mobile filter chips ---------- */
+
+  .filter-chips {
+    display: none;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    height: 36px;
+    padding: 0 12px;
+    border: 1px solid var(--ink);
+    border-radius: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--f-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background 120ms ease,
+      color 120ms ease;
+  }
+
+  .chip.active {
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .chip-count {
+    opacity: 0.6;
+  }
+
+  /* ---------- Pass A: continue-reading shelf ---------- */
+
+  .continue-shelf {
+    margin: 0 0 22px;
+  }
+
+  .continue-label {
+    margin: 0 0 10px;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .continue-row {
+    display: flex;
+    gap: 12px;
+    overflow-x: auto;
+    padding-bottom: 6px;
+    scrollbar-width: thin;
+  }
+
+  .continue-card {
+    display: flex;
+    align-items: stretch;
+    gap: 12px;
+    flex: 0 0 auto;
+    width: min(320px, 80vw);
+    padding: 10px;
+    border: 1.5px solid var(--ink);
+    border-radius: 0;
+    background: var(--surface);
+    text-align: left;
+    cursor: pointer;
+    transition:
+      border-color 130ms ease,
+      box-shadow 130ms ease,
+      transform 90ms ease;
+  }
+
+  .continue-card:hover {
+    border-color: var(--field);
+    box-shadow: 0 16px 30px -26px color-mix(in srgb, var(--ink) 65%, transparent);
+  }
+
+  .continue-card:active {
+    transform: scale(0.99);
+  }
+
+  .continue-cover {
+    position: relative;
+    flex: none;
+    width: 60px;
+    aspect-ratio: 2 / 3;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    background: var(--surface);
+  }
+
+  .continue-cover[data-format="epub"] {
+    border-color: transparent;
+    background: var(--field);
+    color: var(--on-field);
+  }
+
+  .continue-cover[data-format="pdf"] {
+    border-color: transparent;
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .continue-cover img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  .continue-cover .tile-initial {
+    font-size: 40px;
+    top: -2px;
+    right: 2px;
+  }
+
+  .continue-info {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    justify-content: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .continue-title {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    font-family: var(--f-display);
+    font-weight: 700;
+    font-size: 21px;
+    line-height: 0.95;
+    letter-spacing: 0.01em;
+    text-transform: uppercase;
+    overflow-wrap: anywhere;
+  }
+
+  .continue-progress {
+    height: 3px;
+    background: color-mix(in srgb, var(--ink) 12%, transparent);
+  }
+
+  .continue-progress span {
+    display: block;
+    height: 100%;
+    background: var(--field);
+  }
+
+  .continue-meta {
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  /* ---------- Pass A: book-plate sheet ---------- */
+
+  .book-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    padding: 0;
+    border: 0;
+    background: color-mix(in srgb, var(--ink) 34%, transparent);
+    cursor: default;
+    animation: sync-scrim-in 140ms ease;
+  }
+
+  .book-sheet {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    z-index: 41;
+    width: min(440px, 92vw);
+    max-height: 86dvh;
+    overflow-y: auto;
+    padding: 20px 22px 22px;
+    border: 1.5px solid var(--ink);
+    border-radius: 0;
+    background: var(--paper);
+    box-shadow: 0 32px 64px -36px color-mix(in srgb, var(--ink) 70%, transparent);
+    transform: translate(-50%, -50%);
+    animation: preview-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .book-sheet-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+
+  .book-sheet .plate {
+    flex: none;
+    width: 96px;
+    margin: 0;
+    padding: 8px;
+  }
+
+  .book-sheet .plate-initial {
+    font-size: 56px;
+    top: -4px;
+    right: 4px;
+  }
+
+  .book-sheet-id {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .book-sheet .detail-title {
+    margin: 0 0 6px;
+    font-size: 18px;
+  }
+
+  .book-sheet-meta {
+    margin: 0;
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .book-sheet .read-button {
+    margin: 0 0 16px;
+  }
+
+  .book-sheet .remove-button,
+  .book-sheet .remove-confirm {
+    margin-top: 16px;
+  }
+
+  /* ---------- Pass A: mobile import stamp ---------- */
+
+  .import-stamp {
+    display: none;
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 10;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    width: 56px;
+    height: 56px;
+    padding: 0;
+    border: 1.5px solid var(--ink);
+    border-radius: 0;
+    background: var(--field);
+    color: var(--on-field);
+    cursor: pointer;
+    box-shadow: 0 14px 30px -20px color-mix(in srgb, var(--ink) 80%, transparent);
+    transition:
+      transform 90ms ease,
+      background 130ms ease;
+  }
+
+  .import-stamp:active:not(:disabled) {
+    transform: scale(0.94);
+  }
+
+  .import-stamp:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .stamp-plus {
+    font-size: 22px;
+    line-height: 1;
+  }
+
+  .stamp-label {
+    font-family: var(--f-mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+  }
+
+  /* ---------- Pass A: notes scrim + loading skeleton lines ---------- */
+
+  .notes-scrim {
+    display: none;
+  }
+
+  .skeleton-line {
+    display: block;
+    width: 100%;
+    height: 12px;
+    background: linear-gradient(
+      100deg,
+      color-mix(in srgb, var(--ink) 5%, transparent) 30%,
+      color-mix(in srgb, var(--ink) 11%, transparent) 45%,
+      color-mix(in srgb, var(--ink) 5%, transparent) 60%
+    );
+    background-size: 220% 100%;
+    animation: shimmer 1.05s linear infinite;
+  }
+
+  .skeleton-line.short {
+    width: 60%;
+  }
+
+  .tile-skeleton {
+    cursor: default;
+  }
+
+  /* ---------- Pass A: tabular figures ---------- */
+
+  .nav-count,
+  .view-count,
+  .page-count,
+  .reader-percent,
+  .zoom-value,
+  .overview-count,
+  .overview-progress-value,
+  .overview-format-count,
+  .tile-meta,
+  .chip-count,
+  .continue-meta,
+  .facts dd,
+  .sync-facts dd {
+    font-variant-numeric: tabular-nums;
+  }
+
+  @keyframes sheet-up {
+    from {
+      opacity: 0;
+      transform: translateY(24px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  /* ---------- Pass A: phone layout ---------- */
+
+  @media (max-width: 760px) {
+    .gallery {
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px 12px;
+    }
+
+    .tile-meta {
+      display: none;
+    }
+
+    .tile-title {
+      font-size: 12px;
+    }
+
+    .gallery-pane {
+      padding: 14px 14px 96px;
+    }
+
+    .list-pane {
+      padding: 0 14px 96px;
+    }
+
+    .row {
+      min-height: 56px;
+      padding: 14px 0;
+    }
+
+    .controls {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      justify-content: flex-start;
+      gap: 8px;
+      padding-bottom: 4px;
+      scrollbar-width: thin;
+    }
+
+    .controls > * {
+      flex: 0 0 auto;
+    }
+
+    .filter-chips {
+      display: inline-flex;
+      gap: 6px;
+      order: 0;
+    }
+
+    .search {
+      order: 1;
+      flex: 0 0 150px;
+    }
+
+    .view-switch {
+      order: 2;
+    }
+
+    .sort {
+      order: 3;
+    }
+
+    .sync-button {
+      order: 4;
+    }
+
+    .controls .action {
+      display: none;
+    }
+
+    .import-stamp {
+      display: flex;
+    }
+
+    .sync-dialog,
+    .settings-panel,
+    .notes-panel,
+    .book-sheet {
+      position: fixed;
+      top: auto;
+      right: 0;
+      bottom: 0;
+      left: 0;
+      width: 100%;
+      max-height: 82dvh;
+      overflow-y: auto;
+      transform: none;
+      border: 0;
+      border-top: 1.5px solid var(--ink);
+      border-radius: 0;
+      animation: sheet-up 220ms cubic-bezier(0.32, 0.72, 0, 1);
+    }
+
+    .sync-dialog::before,
+    .settings-panel::before,
+    .notes-panel::before,
+    .book-sheet::before {
+      content: "";
+      display: block;
+      width: 36px;
+      height: 4px;
+      margin: 0 auto 14px;
+      background: var(--ink);
+    }
+
+    .settings-scrim {
+      background: color-mix(in srgb, var(--ink) 34%, transparent);
+    }
+
+    .notes-scrim {
+      display: block;
+      position: fixed;
+      inset: 0;
+      z-index: 3;
+      padding: 0;
+      border: 0;
+      background: color-mix(in srgb, var(--ink) 34%, transparent);
+      cursor: default;
+      animation: sync-scrim-in 140ms ease;
+    }
+
+    .continue-card {
+      width: min(300px, 82vw);
+    }
+
+    .tile-format,
+    .note-meta,
+    .note-delete,
+    .tagline,
+    .rail-label {
+      font-size: 11px;
+    }
+  }
+
+  /* ---------- Pass A: touch targets ---------- */
+
+  @media (pointer: coarse) {
+    .step-button {
+      width: 44px;
+      height: 44px;
+    }
+
+    .view-button {
+      width: 44px;
+      height: 44px;
+    }
+
+    .option-group button {
+      height: 44px;
+    }
+
+    .nav-item {
+      min-height: 44px;
+      padding: 12px 8px;
+    }
+
+    .rail-item {
+      width: 44px;
+      height: 44px;
+    }
+
+    .brand-toggle,
+    .overview-collapse,
+    .overview-expand {
+      width: 44px;
+      height: 44px;
+    }
+
+    .action,
+    .read-button,
+    .reader-back,
+    .edit-button,
+    .sync-button {
+      height: 44px;
+    }
+
+    .sync-actions button,
+    .remove-actions button {
+      height: 44px;
+    }
+
+    .selection-toolbar button {
+      height: 44px;
+    }
+
+    .search input,
+    .sort select {
+      height: 44px;
+    }
+
+    .chip {
+      height: 44px;
+    }
+
+    .overview-progress {
+      min-height: 44px;
+    }
+
+    .note-delete,
+    .remove-button,
+    .text-action {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
     }
   }
 </style>
