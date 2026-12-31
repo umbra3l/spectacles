@@ -3,7 +3,7 @@ name: Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, fix/android-signing]
 
 concurrency:
   group: android-apk
@@ -55,16 +55,6 @@ jobs:
             "platforms;android-37.0" \
             "build-tools;37.0.0" \
             "ndk;27.2.12479018"
-
-      - name: Configure test signing key
-        run: |
-          # Committed test-only keystore so rebuilds keep the same signature and install over each other.
-          cat > src-tauri/gen/android/key.properties <<EOF
-          storePassword=spectacles
-          keyAlias=spectacles
-          keyPassword=spectacles
-          storeFile=$GITHUB_WORKSPACE/src-tauri/gen/android/spectacles-test.keystore
-          EOF
 
       - name: Build release APK (arm64, test-signed)
         run: |

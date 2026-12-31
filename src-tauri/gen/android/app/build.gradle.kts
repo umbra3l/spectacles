@@ -25,6 +25,16 @@ android {
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
+    signingConfigs {
+        // Public test key committed in the repo so rolling debug/test builds keep a
+        // stable signature and install over each other. Not for store releases.
+        create("testRelease") {
+            storeFile = rootProject.file("spectacles-test.keystore")
+            storePassword = "spectacles"
+            keyAlias = "spectacles"
+            keyPassword = "spectacles"
+        }
+    }
     buildTypes {
         getByName("debug") {
             manifestPlaceholders["usesCleartextTraffic"] = "true"
@@ -39,6 +49,7 @@ android {
             }
         }
         getByName("release") {
+            signingConfig = signingConfigs.getByName("testRelease")
             optimization {
                enable = true
             }
