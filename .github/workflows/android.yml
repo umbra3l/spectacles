@@ -1,0 +1,83 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, feat/android-build]
+
+concurrency:
+  group: android-apk
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.29.0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: android-aarch64
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Accept Android licenses and install SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0" \
+            "ndk;27.2.12479018"
+
+      - name: Build debug APK (arm64)
+        run: |
+          export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          pnpm tauri android build --debug --target aarch64 --apk --ci
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: spectacles-android-debug-arm64
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+      - name: Publish rolling debug APK release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | head -n 1)
+          test -n "$APK"
+          cp "$APK" spectacles-android-debug.apk
+          gh release view android-debug >/dev/null 2>&1 || \
+            gh release create android-debug --prerelease \
+              --title "Android debug APK" \
+              --notes "Rolling debug build of Spectacles for Android (arm64). Debug-signed — sideload for testing."
+          gh release upload android-debug spectacles-android-debug.apk --clobber
