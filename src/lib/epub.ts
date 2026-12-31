@@ -1,9 +1,64 @@
-export function stripEpubScripts(html: string): string {
-  return html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
-    .replace(/<script\b[^>]*\/>/gi, "")
-    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/(href|src)(\s*=\s*)(["'])\s*javascript:[^"']*\3/gi, "$1$2$3#$3");
+import DOMPurify, { type Config } from "dompurify";
+
+/** CSP injected into every sanitized EPUB document as a second line of defence. */
+export const EPUB_CSP =
+  "script-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'";
+
+/**
+ * Restrictive DOMPurify profile for untrusted EPUB markup: keep book content and
+ * styles, drop anything that can run code, embed active content or submit data.
+ */
+export const EPUB_SANITIZE_CONFIG: Config = {
+  WHOLE_DOCUMENT: true,
+  FORBID_TAGS: [
+    "script",
+    "iframe",
+    "object",
+    "embed",
+    "form",
+    "input",
+    "button",
+    "textarea",
+    "select",
+    "base",
+    "link",
+    "meta",
+  ],
+  FORBID_ATTR: ["srcdoc", "action", "formaction", "formtarget", "ping"],
+};
+
+/** Insert the CSP meta tag at the start of <head>, creating one when missing. */
+export function injectEpubCsp(html: string): string {
+  // Self-closing keeps the tag well-formed if the document is served as XHTML.
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${EPUB_CSP}" />`;
+  const head = /<head\b([^>]*?)(\/?)>/i.exec(html);
+  if (head) {
+    const open = `<head${head[1].replace(/\s+$/, "")}>`;
+    const inserted = head[2] === "/" ? `${open}${meta}</head>` : `${open}${meta}`;
+    return `${html.slice(0, head.index)}${inserted}${html.slice(head.index + head[0].length)}`;
+  }
+  const root = /<html\b[^>]*>/i.exec(html);
+  if (root) {
+    const at = root.index + root[0].length;
+    return `${html.slice(0, at)}<head>${meta}</head>${html.slice(at)}`;
+  }
+  return `<head>${meta}</head>${html}`;
+}
+
+/**
+ * Sanitize an EPUB chapter document before foliate-js serves it to its iframe.
+ * Must run in a DOM (browser/WebView); in node DOMPurify has no sanitizer, so fail closed.
+ */
+export function sanitizeEpubHtml(html: string): string {
+  if (!DOMPurify.isSupported || typeof DOMPurify.sanitize !== "function") {
+    throw new Error("sanitizeEpubHtml requires a DOM");
+  }
+  const clean = DOMPurify.sanitize(html, { ...EPUB_SANITIZE_CONFIG, RETURN_DOM: true });
+  if (!clean) return injectEpubCsp("");
+  // Foliate serves chapters with the book's MIME type (often application/xhtml+xml), so
+  // re-serialize as well-formed XHTML instead of DOMPurify's HTML-only serialization.
+  const xhtml = new XMLSerializer().serializeToString(clean);
+  return injectEpubCsp(xhtml);
 }
 
 export function makeCfiLocator(cfi: string, fraction: number): string {
