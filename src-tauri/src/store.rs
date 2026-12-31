@@ -432,16 +432,16 @@ impl LibraryStore {
     /// and stay in the database (so re-importing the file restores highlights, and
     /// sync tombstones are not lost). A local tombstone queues the removal for sync.
     pub fn remove_book(&mut self, hash: &str, deleted_at: i64) -> Result<bool, StoreError> {
-        let removed = self
-            .conn
-            .execute("DELETE FROM books WHERE hash = ?1", params![hash])?;
+        let tx = self.conn.transaction()?;
+        let removed = tx.execute("DELETE FROM books WHERE hash = ?1", params![hash])?;
         if removed > 0 {
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO book_tombstones (hash, deleted_at) VALUES (?1, ?2)
                  ON CONFLICT(hash) DO UPDATE SET deleted_at = excluded.deleted_at",
                 params![hash, deleted_at],
             )?;
         }
+        tx.commit()?;
         Ok(removed > 0)
     }
 
@@ -575,12 +575,14 @@ impl LibraryStore {
         Ok(deleted > 0)
     }
 
-    /// Move a book to a new content hash (after an in-place edit), keeping its progress.
+    /// Move a book to a new content hash (after an in-place edit), keeping its progress
+    /// and annotations, and tombstone the old hash so other devices drop it.
     pub fn rekey_book(
         &mut self,
         old_hash: &str,
         new_hash: &str,
         size: u64,
+        deleted_at: i64,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let (path, format, added_at): (String, String, i64) = tx.query_row(
@@ -599,6 +601,15 @@ impl LibraryStore {
         tx.execute(
             "UPDATE annotations SET hash = ?1, dirty = 1 WHERE hash = ?2",
             params![new_hash, old_hash],
+        )?;
+        tx.execute(
+            "INSERT INTO book_tombstones (hash, deleted_at) VALUES (?1, ?2)
+             ON CONFLICT(hash) DO UPDATE SET deleted_at = excluded.deleted_at",
+            params![old_hash, deleted_at],
+        )?;
+        tx.execute(
+            "DELETE FROM book_tombstones WHERE hash = ?1",
+            params![new_hash],
         )?;
         tx.execute("DELETE FROM books WHERE hash = ?1", params![old_hash])?;
         tx.commit()?;
@@ -719,9 +730,10 @@ impl LibraryStore {
         Ok(out)
     }
 
-    /// Merge a completed sync round: clear dirty flags on pushed rows (only when they
-    /// were not modified again while in flight), apply newer remote rows (LWW by
-    /// updated_at), and advance the cursor.
+    /// Merge a completed sync round: clear dirty flags on pushed rows (only when the
+    /// local row still matches the pushed snapshot), apply remote rows (LWW by
+    /// updated_at; an equal-timestamp conflict keeps a differing dirty local row),
+    /// and advance the cursor.
     pub fn apply_sync(
         &mut self,
         pushed_progress: &[SyncProgressRow],
@@ -734,23 +746,35 @@ impl LibraryStore {
         let tx = self.conn.transaction()?;
         for row in pushed_progress {
             tx.execute(
-                "UPDATE progress SET dirty = 0 WHERE hash = ?1 AND updated_at = ?2",
-                params![row.hash, row.updated_at],
+                "UPDATE progress SET dirty = 0
+                 WHERE hash = ?1 AND locator = ?2 AND percent = ?3 AND updated_at = ?4",
+                params![row.hash, row.locator, row.percent, row.updated_at],
             )?;
         }
         for row in pushed_annotations {
             tx.execute(
-                "UPDATE annotations SET dirty = 0 WHERE id = ?1 AND updated_at = ?2",
-                params![row.id, row.updated_at],
+                "UPDATE annotations SET dirty = 0
+                 WHERE id = ?1 AND hash = ?2 AND locator = ?3 AND quote = ?4 AND note = ?5
+                   AND created_at = ?6 AND updated_at = ?7 AND deleted_at IS ?8",
+                params![
+                    row.id,
+                    row.hash,
+                    row.locator,
+                    row.quote,
+                    row.note,
+                    row.created_at,
+                    row.updated_at,
+                    row.deleted_at
+                ],
             )?;
         }
         for row in remote_progress {
             let percent = row.percent.clamp(0.0, 1.0);
-            let local: Option<i64> = tx
+            let local: Option<(String, f64, i64, bool)> = tx
                 .query_row(
-                    "SELECT updated_at FROM progress WHERE hash = ?1",
+                    "SELECT locator, percent, updated_at, dirty FROM progress WHERE hash = ?1",
                     params![row.hash],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
                 )
                 .optional()?;
             match local {
@@ -774,25 +798,57 @@ impl LibraryStore {
                         )?;
                     }
                 }
-                Some(local_updated) if row.updated_at >= local_updated => {
-                    tx.execute(
-                        "UPDATE progress SET locator = ?2, percent = ?3, updated_at = ?4, dirty = 0
-                         WHERE hash = ?1",
-                        params![row.hash, row.locator, percent, row.updated_at],
-                    )?;
+                Some((locator, local_percent, local_updated, dirty)) => {
+                    let same_payload = locator == row.locator && local_percent == percent;
+                    let apply = row.updated_at > local_updated
+                        || (row.updated_at == local_updated && (!dirty || same_payload));
+                    if apply {
+                        tx.execute(
+                            "UPDATE progress SET locator = ?2, percent = ?3, updated_at = ?4, dirty = 0
+                             WHERE hash = ?1",
+                            params![row.hash, row.locator, percent, row.updated_at],
+                        )?;
+                    }
                 }
-                Some(_) => {}
             }
         }
         for row in remote_annotations {
-            let local: Option<i64> = tx
+            let local: Option<(SyncAnnotationRow, bool)> = tx
                 .query_row(
-                    "SELECT updated_at FROM annotations WHERE id = ?1",
+                    "SELECT id, hash, locator, quote, note, created_at, updated_at, deleted_at, dirty
+                     FROM annotations WHERE id = ?1",
                     params![row.id],
-                    |r| r.get(0),
+                    |r| {
+                        Ok((
+                            SyncAnnotationRow {
+                                id: r.get(0)?,
+                                hash: r.get(1)?,
+                                locator: r.get(2)?,
+                                quote: r.get(3)?,
+                                note: r.get(4)?,
+                                created_at: r.get(5)?,
+                                updated_at: r.get(6)?,
+                                deleted_at: r.get(7)?,
+                            },
+                            r.get::<_, i64>(8)? != 0,
+                        ))
+                    },
                 )
                 .optional()?;
-            if local.is_none_or(|updated_at| row.updated_at >= updated_at) {
+            let apply = match local {
+                None => true,
+                Some((local, dirty)) => {
+                    let same_payload = local.hash == row.hash
+                        && local.locator == row.locator
+                        && local.quote == row.quote
+                        && local.note == row.note
+                        && local.created_at == row.created_at
+                        && local.deleted_at == row.deleted_at;
+                    row.updated_at > local.updated_at
+                        || (row.updated_at == local.updated_at && (!dirty || same_payload))
+                }
+            };
+            if apply {
                 tx.execute(
                     "INSERT INTO annotations
                          (id, hash, locator, quote, note, created_at, updated_at, deleted_at, dirty)
@@ -1289,6 +1345,122 @@ mod tests {
     }
 
     #[test]
+    fn apply_sync_keeps_same_second_progress_edit_dirty() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("a", "/a.epub")], 1).unwrap();
+        store.save_progress("a", "old", 0.4, 10).unwrap();
+        let pushed = store.dirty_progress().unwrap();
+
+        // The reader saves again within the same second while sync is in flight.
+        store.save_progress("a", "new", 0.8, 10).unwrap();
+        let echo = pushed.clone();
+        store.apply_sync(&pushed, &[], &echo, &[], 5, 100).unwrap();
+
+        let progress = store.get_progress("a").unwrap().unwrap();
+        assert_eq!(progress.locator, "new");
+        assert_eq!(progress.percent, 0.8);
+        assert_eq!(store.pending_sync_count().unwrap(), 1);
+        assert_eq!(store.dirty_progress().unwrap()[0].locator, "new");
+    }
+
+    #[test]
+    fn apply_sync_keeps_same_second_annotation_edit_dirty() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("a", "/a.epub")], 1).unwrap();
+        let annotation = store
+            .add_annotation("a", "{}", "quote", "old note", 10)
+            .unwrap();
+        let pushed = store.dirty_annotations().unwrap();
+
+        store
+            .update_annotation(&annotation.id, "new note", 10)
+            .unwrap();
+        let echo = pushed.clone();
+        store.apply_sync(&[], &pushed, &[], &echo, 5, 100).unwrap();
+
+        let annotations = store.list_annotations("a").unwrap();
+        assert_eq!(annotations[0].note, "new note");
+        assert_eq!(store.pending_sync_count().unwrap(), 1);
+        assert_eq!(store.dirty_annotations().unwrap()[0].note, "new note");
+    }
+
+    #[test]
+    fn apply_sync_equal_timestamp_remote_keeps_dirty_local_but_updates_clean_local() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("a", "/a.epub")], 1).unwrap();
+        store.save_progress("a", "local", 0.4, 10).unwrap();
+        let annotation = store
+            .add_annotation("a", "{}", "quote", "local note", 10)
+            .unwrap();
+        let remote_progress = SyncProgressRow {
+            hash: "a".into(),
+            locator: "remote".into(),
+            percent: 0.6,
+            updated_at: 10,
+        };
+        let remote_annotation = SyncAnnotationRow {
+            id: annotation.id.clone(),
+            hash: "a".into(),
+            locator: "{}".into(),
+            quote: "quote".into(),
+            note: "remote note".into(),
+            created_at: 10,
+            updated_at: 10,
+            deleted_at: None,
+        };
+        store
+            .apply_sync(
+                &[],
+                &[],
+                std::slice::from_ref(&remote_progress),
+                std::slice::from_ref(&remote_annotation),
+                5,
+                100,
+            )
+            .unwrap();
+        assert_eq!(store.get_progress("a").unwrap().unwrap().locator, "local");
+        assert_eq!(store.list_annotations("a").unwrap()[0].note, "local note");
+        assert_eq!(store.pending_sync_count().unwrap(), 2);
+
+        // Once pushed clean, an equal-timestamp differing remote payload wins.
+        let pushed_progress = store.dirty_progress().unwrap();
+        let pushed_annotations = store.dirty_annotations().unwrap();
+        store
+            .apply_sync(&pushed_progress, &pushed_annotations, &[], &[], 6, 101)
+            .unwrap();
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+        store
+            .apply_sync(&[], &[], &[remote_progress], &[remote_annotation], 7, 102)
+            .unwrap();
+        let progress = store.get_progress("a").unwrap().unwrap();
+        assert_eq!(progress.locator, "remote");
+        assert_eq!(progress.percent, 0.6);
+        assert_eq!(store.list_annotations("a").unwrap()[0].note, "remote note");
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn apply_sync_clears_dirty_for_unchanged_pushed_rows() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("a", "/a.epub")], 1).unwrap();
+        store.save_progress("a", "local", 0.4, 10).unwrap();
+        let annotation = store
+            .add_annotation("a", "{}", "quote", "note", 10)
+            .unwrap();
+        assert!(store.delete_annotation(&annotation.id, 11).unwrap());
+        let pushed_progress = store.dirty_progress().unwrap();
+        let pushed_annotations = store.dirty_annotations().unwrap();
+
+        store
+            .apply_sync(&pushed_progress, &pushed_annotations, &[], &[], 1, 100)
+            .unwrap();
+
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+        assert!(store.dirty_progress().unwrap().is_empty());
+        assert!(store.dirty_annotations().unwrap().is_empty());
+    }
+
+    #[test]
     fn rekeys_a_book_and_keeps_progress() {
         let mut store = LibraryStore::open_in_memory().unwrap();
         store.import_books(&[scanned("old", "/a.md")], 10).unwrap();
@@ -1296,8 +1468,21 @@ mod tests {
         store
             .add_annotation("old", "{}", "moved quote", "note", 21)
             .unwrap();
+        let pushed_progress = store.dirty_progress().unwrap();
+        let pushed_annotations = store.dirty_annotations().unwrap();
+        store
+            .apply_sync(&pushed_progress, &pushed_annotations, &[], &[], 1, 30)
+            .unwrap();
+        // A stale tombstone on the new hash must be cleared by the rekey.
+        store
+            .conn
+            .execute(
+                "INSERT INTO book_tombstones (hash, deleted_at) VALUES ('new', 5)",
+                [],
+            )
+            .unwrap();
 
-        store.rekey_book("old", "new", 99).unwrap();
+        store.rekey_book("old", "new", 99, 40).unwrap();
 
         assert!(store.get_book("old").unwrap().is_none());
         let book = store.get_book("new").unwrap().expect("rekeyed book");
@@ -1310,7 +1495,35 @@ mod tests {
         assert_eq!(moved.len(), 1);
         assert_eq!(moved[0].quote, "moved quote");
         assert_eq!(moved[0].hash, "new");
-        assert!(store.rekey_book("missing", "x", 1).is_err());
+        assert_eq!(
+            store.pending_book_tombstones().unwrap(),
+            vec![("old".to_string(), 40)]
+        );
+        let dirty_progress = store.dirty_progress().unwrap();
+        assert_eq!(dirty_progress.len(), 1);
+        assert_eq!(dirty_progress[0].hash, "new");
+        let dirty_annotations = store.dirty_annotations().unwrap();
+        assert_eq!(dirty_annotations.len(), 1);
+        assert_eq!(dirty_annotations[0].hash, "new");
+        assert!(store.rekey_book("missing", "x", 1, 40).is_err());
+    }
+
+    #[test]
+    fn remove_book_rolls_back_when_tombstone_write_fails() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("a", "/a.epub")], 10).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_tombstone BEFORE INSERT ON book_tombstones
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+
+        assert!(store.remove_book("a", 30).is_err());
+
+        assert!(store.get_book("a").unwrap().is_some());
+        assert!(store.pending_book_tombstones().unwrap().is_empty());
     }
 
     #[test]
