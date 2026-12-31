@@ -585,14 +585,16 @@ impl LibraryStore {
         deleted_at: i64,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        let (path, format, added_at): (String, String, i64) = tx.query_row(
-            "SELECT path, format, added_at FROM books WHERE hash = ?1",
+        let (path, format): (String, String) = tx.query_row(
+            "SELECT path, format FROM books WHERE hash = ?1",
             params![old_hash],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        // The edited book counts as newly added at re-key time so a stale tombstone
+        // for the new hash on the sync server does not remove it again.
         tx.execute(
             "INSERT INTO books (hash, path, format, size, added_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![new_hash, path, format, size as i64, added_at],
+            params![new_hash, path, format, size as i64, deleted_at],
         )?;
         tx.execute(
             "UPDATE progress SET hash = ?1, dirty = 1 WHERE hash = ?2",
@@ -1488,6 +1490,10 @@ mod tests {
         let book = store.get_book("new").unwrap().expect("rekeyed book");
         assert_eq!(book.path, "/a.md");
         assert_eq!(book.size, 99);
+        assert_eq!(
+            book.added_at, 40,
+            "re-keyed book counts as added at re-key time, not the original added_at"
+        );
         assert!(store.get_progress("old").unwrap().is_none());
         assert_eq!(store.get_progress("new").unwrap().unwrap().percent, 0.5);
         assert!(store.list_annotations("old").unwrap().is_empty());

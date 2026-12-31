@@ -150,11 +150,15 @@ pub fn save_book_text(db_path: &Path, hash: &str, content: &str) -> Result<Strin
         return Err("only Markdown and text books can be edited".to_string());
     }
     let new_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-    if new_hash != hash
-        && store
-            .get_book(&new_hash)
-            .map_err(|error| error.to_string())?
-            .is_some()
+    if new_hash == hash {
+        replace_file_atomically(Path::new(&book.path), content.as_bytes())
+            .map_err(|error| format!("could not save {}: {error}", book.path))?;
+        return Ok(new_hash);
+    }
+    if store
+        .get_book(&new_hash)
+        .map_err(|error| error.to_string())?
+        .is_some()
     {
         return Err("another book with identical content already exists".to_string());
     }
@@ -168,9 +172,7 @@ pub fn save_book_text(db_path: &Path, hash: &str, content: &str) -> Result<Strin
         .map_err(|error| format!("could not read {}: {error}", book.path))?;
     replace_file_atomically(Path::new(&book.path), content.as_bytes())
         .map_err(|error| format!("could not save {}: {error}", book.path))?;
-    if new_hash != hash
-        && let Err(error) = store.rekey_book(hash, &new_hash, content.len() as u64, now_unix())
-    {
+    if let Err(error) = store.rekey_book(hash, &new_hash, content.len() as u64, now_unix()) {
         return Err(
             match replace_file_atomically(Path::new(&book.path), &old_bytes) {
                 Ok(()) => format!(
@@ -204,6 +206,9 @@ fn replace_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
         {
             let mut file = std::fs::File::create(&temp_path)?;
             file.write_all(bytes)?;
+            if let Ok(metadata) = std::fs::metadata(path) {
+                let _ = file.set_permissions(metadata.permissions());
+            }
             file.sync_all()?;
         }
         std::fs::rename(&temp_path, path)
