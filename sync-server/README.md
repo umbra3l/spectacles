@@ -31,11 +31,24 @@ an account (first device) or sign in with the same account (second device).
 - `POST /api/v1/sync` (Bearer) `{cursor, progress[], annotations[]}` →
   `{cursor, progress[], annotations[]}` — pushes newer rows and returns rows
   changed since `cursor`.
+- `GET /api/v1/books` (Bearer) → `{books: [{hash, name, format, size, deletedAt}]}`.
+- `PUT /api/v1/books/{hash}` (Bearer, raw body, `X-Book-Name` percent-encoded,
+  `X-Book-Format`) — streams the file to disk, verifies its BLAKE3 hash and
+  upserts metadata (also clears a tombstone, resurrecting the book).
+- `GET /api/v1/books/{hash}` (Bearer) — streams the file; 404 if not owned/deleted.
+- `DELETE /api/v1/books/{hash}` (Bearer) — tombstones the book and removes the
+  stored file; other devices remove it from their library on next sync.
+
+Book files are stored under `books/<user-id>/<hash>` next to the database
+(512 MB per-book limit). The app uploads local books the server lacks and
+automatically downloads live server books missing locally, so importing on one
+device populates the others.
 
 Passwords are hashed with Argon2id; sessions are random 256-bit bearer tokens
 stored hashed (SHA-256) with a 30-day expiry. Conflicts are last-write-wins by
-`updatedAt`; deleted annotations are kept as tombstones (`deletedAt`) so
-deletions propagate. Book files are not synced — only progress and annotations.
+`updatedAt`; deleted annotations and removed books are kept as tombstones
+(`deletedAt`) so deletions propagate. A device with no books still syncs safely:
+progress for books it does not have yet is skipped until the book arrives.
 
 ## Tests
 

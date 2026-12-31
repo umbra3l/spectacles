@@ -78,7 +78,7 @@ pub fn remove_book(db_path: &Path, hash: &str) -> Result<bool, String> {
     }
     LibraryStore::open(db_path)
         .map_err(|error| error.to_string())?
-        .remove_book(hash)
+        .remove_book(hash, now_unix())
         .map_err(|error| error.to_string())
 }
 

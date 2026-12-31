@@ -1,12 +1,17 @@
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::store::{LibraryStore, SyncAnnotationRow, SyncProgressRow};
 
-const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
+const BOOK_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +30,9 @@ pub struct SyncSummary {
     pub pulled: usize,
     pub last_sync_at: i64,
     pub pending: usize,
+    pub books_uploaded: usize,
+    pub books_downloaded: usize,
+    pub books_removed: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,6 +69,31 @@ struct SyncResponse {
     progress: Vec<SyncProgressRow>,
     #[serde(default)]
     annotations: Vec<SyncAnnotationRow>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteBook {
+    hash: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    format: String,
+    #[serde(default)]
+    deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BooksResponse {
+    #[serde(default)]
+    books: Vec<RemoteBook>,
+}
+
+#[derive(Debug, Default)]
+struct BookSyncOutcome {
+    uploaded: usize,
+    downloaded: usize,
+    removed: usize,
 }
 
 /// Trim, validate and normalise a sync server base URL (no trailing slash).
@@ -148,7 +181,7 @@ pub fn logout(db_path: &Path) -> Result<SyncInfo, String> {
     info(&mut store)
 }
 
-pub fn sync_now(db_path: &Path) -> Result<SyncSummary, String> {
+pub fn sync_now(db_path: &Path, books_dir: &Path) -> Result<SyncSummary, String> {
     let mut store = LibraryStore::open(db_path).map_err(|error| error.to_string())?;
     let state = store
         .sync_state()
@@ -157,6 +190,15 @@ pub fn sync_now(db_path: &Path) -> Result<SyncSummary, String> {
     if state.server_url.is_empty() || state.token.is_empty() {
         return Err("Sync is not set up yet".to_string());
     }
+    let base = normalize_server_url(&state.server_url)?;
+    let books = sync_books(&mut store, &base, &state.token, books_dir)?;
+
+    // Re-read the state: syncing books may have reset the cursor (new local books) or
+    // cleared pushed tombstones.
+    let state = store
+        .sync_state()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
     let push_progress = store.dirty_progress().map_err(|error| error.to_string())?;
     let push_annotations = store
         .dirty_annotations()
@@ -167,11 +209,8 @@ pub fn sync_now(db_path: &Path) -> Result<SyncSummary, String> {
         progress: push_progress.clone(),
         annotations: push_annotations.clone(),
     };
-    let response: SyncResponse = post_json(
-        &format!("{}/api/v1/sync", state.server_url.trim_end_matches('/')),
-        Some(&state.token),
-        &request,
-    )?;
+    let response: SyncResponse =
+        post_json(&format!("{base}/api/v1/sync"), Some(&state.token), &request)?;
     // The server echoes rows we just pushed when the cursor moves past them; count
     // only rows that were not part of our own push as received.
     let pushed_progress_keys: HashSet<(&str, i64)> = push_progress
@@ -211,7 +250,251 @@ pub fn sync_now(db_path: &Path) -> Result<SyncSummary, String> {
         pulled,
         last_sync_at: now,
         pending,
+        books_uploaded: books.uploaded,
+        books_downloaded: books.downloaded,
+        books_removed: books.removed,
     })
+}
+
+fn sync_books(
+    store: &mut LibraryStore,
+    base: &str,
+    token: &str,
+    books_dir: &Path,
+) -> Result<BookSyncOutcome, String> {
+    let mut outcome = BookSyncOutcome::default();
+
+    // 1. Push local removals as server tombstones.
+    for (hash, _) in store
+        .pending_book_tombstones()
+        .map_err(|error| error.to_string())?
+    {
+        delete_remote_book(base, token, &hash)?;
+        store
+            .clear_book_tombstone(&hash)
+            .map_err(|error| error.to_string())?;
+    }
+
+    // 2. Fetch the account's book list (live + tombstones).
+    let remote: BooksResponse = get_json(&format!("{base}/api/v1/books"), token)?;
+    let remote_by_hash: HashMap<String, RemoteBook> = remote
+        .books
+        .into_iter()
+        .map(|book| (book.hash.clone(), book))
+        .collect();
+
+    // 3. Apply remote tombstones to books added before the deletion.
+    for book in store.list_books().map_err(|error| error.to_string())? {
+        if let Some(entry) = remote_by_hash.get(&book.hash)
+            && let Some(deleted_at) = entry.deleted_at
+            && book.added_at <= deleted_at
+            && store
+                .remove_book_from_remote(&book.hash)
+                .map_err(|error| error.to_string())?
+        {
+            outcome.removed += 1;
+        }
+    }
+
+    // 4. Upload local books the server does not have (or that were re-imported after
+    //    a remote tombstone).
+    for book in store.list_books().map_err(|error| error.to_string())? {
+        let should_upload = match remote_by_hash.get(&book.hash) {
+            None => true,
+            Some(entry) => entry
+                .deleted_at
+                .is_some_and(|deleted_at| book.added_at > deleted_at),
+        };
+        if !should_upload {
+            continue;
+        }
+        let path = Path::new(&book.path);
+        if !path.is_file() {
+            // File moved or deleted outside the app; don't block the rest of sync.
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("book");
+        upload_book(base, token, &book.hash, name, book.format.as_str(), path)?;
+        outcome.uploaded += 1;
+    }
+
+    // 5. Download live remote books that are not in this device's library yet.
+    let local_hashes: HashSet<String> = store
+        .list_books()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|book| book.hash)
+        .collect();
+    for entry in remote_by_hash.values() {
+        if entry.deleted_at.is_some() || local_hashes.contains(&entry.hash) {
+            continue;
+        }
+        if !matches!(entry.format.as_str(), "epub" | "pdf" | "markdown" | "txt") {
+            continue;
+        }
+        let downloaded = download_book(base, token, entry, books_dir)?;
+        let path = downloaded.path.to_string_lossy().into_owned();
+        if store
+            .add_synced_book(
+                &entry.hash,
+                &path,
+                &entry.format,
+                downloaded.size,
+                now_unix(),
+            )
+            .map_err(|error| error.to_string())?
+        {
+            outcome.downloaded += 1;
+        }
+    }
+
+    Ok(outcome)
+}
+
+fn upload_book(
+    base: &str,
+    token: &str,
+    hash: &str,
+    name: &str,
+    format: &str,
+    path: &Path,
+) -> Result<(), String> {
+    let file = File::open(path).map_err(|error| format!("could not read {name}: {error}"))?;
+    let encoded_name =
+        percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let url = format!("{base}/api/v1/books/{hash}");
+    let request = ureq::put(&url)
+        .timeout(BOOK_TIMEOUT)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("X-Book-Name", &encoded_name)
+        .set("X-Book-Format", format)
+        .set("Content-Type", "application/octet-stream");
+    match request.send(file) {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(code, response)) => Err(read_api_error(code, response)),
+        Err(ureq::Error::Transport(error)) => Err(format!("Could not upload {name}: {error}")),
+    }
+}
+
+struct DownloadedBook {
+    path: PathBuf,
+    size: u64,
+}
+
+fn download_book(
+    base: &str,
+    token: &str,
+    entry: &RemoteBook,
+    books_dir: &Path,
+) -> Result<DownloadedBook, String> {
+    let display = safe_book_file_name(&entry.name, &entry.hash, &entry.format);
+    let response = match ureq::get(&format!("{base}/api/v1/books/{}", entry.hash))
+        .timeout(BOOK_TIMEOUT)
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+    {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, response)) => return Err(read_api_error(code, response)),
+        Err(ureq::Error::Transport(error)) => {
+            return Err(format!("Could not download {display}: {error}"));
+        }
+    };
+    let folder = books_dir.join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&folder)
+        .map_err(|error| format!("could not create books folder: {error}"))?;
+    let final_path = folder.join(&display);
+    let temp_path = folder.join(format!(".{display}.part"));
+    match stream_download(response, &temp_path, &final_path, &entry.hash, &display) {
+        Ok(size) => Ok(DownloadedBook {
+            path: final_path,
+            size,
+        }),
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            let _ = fs::remove_dir(&folder);
+            Err(error)
+        }
+    }
+}
+
+fn stream_download(
+    response: ureq::Response,
+    temp_path: &Path,
+    final_path: &Path,
+    hash: &str,
+    display: &str,
+) -> Result<u64, String> {
+    let mut file =
+        File::create(temp_path).map_err(|error| format!("could not save {display}: {error}"))?;
+    let mut reader = response.into_reader();
+    let mut hasher = blake3::Hasher::new();
+    let mut size: u64 = 0;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("download of {display} interrupted: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        file.write_all(&buffer[..read])
+            .map_err(|error| format!("could not save {display}: {error}"))?;
+        size += read as u64;
+    }
+    file.flush()
+        .map_err(|error| format!("could not save {display}: {error}"))?;
+    drop(file);
+    if hasher.finalize().to_hex().as_str() != hash {
+        return Err(format!(
+            "Downloaded {display} failed its checksum; try syncing again"
+        ));
+    }
+    fs::rename(temp_path, final_path)
+        .map_err(|error| format!("could not store {display}: {error}"))?;
+    Ok(size)
+}
+
+fn safe_book_file_name(name: &str, hash: &str, format: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    if !trimmed.is_empty() && trimmed.len() <= 200 {
+        trimmed.to_string()
+    } else {
+        let extension = match format {
+            "epub" => "epub",
+            "pdf" => "pdf",
+            "markdown" => "md",
+            _ => "txt",
+        };
+        format!("{}.{extension}", &hash[..12.min(hash.len())])
+    }
+}
+
+fn delete_remote_book(base: &str, token: &str, hash: &str) -> Result<(), String> {
+    match ureq::delete(&format!("{base}/api/v1/books/{hash}"))
+        .timeout(SYNC_TIMEOUT)
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+    {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(404, _)) => Ok(()),
+        Err(ureq::Error::Status(code, response)) => Err(read_api_error(code, response)),
+        Err(ureq::Error::Transport(error)) => Err(format!("Could not reach sync server: {error}")),
+    }
 }
 
 fn info(store: &mut LibraryStore) -> Result<SyncInfo, String> {
@@ -231,7 +514,31 @@ fn info(store: &mut LibraryStore) -> Result<SyncInfo, String> {
     })
 }
 
-fn post_json<B: Serialize, T: serde::de::DeserializeOwned>(
+fn read_api_error(code: u16, response: ureq::Response) -> String {
+    response
+        .into_json::<ApiError>()
+        .ok()
+        .map(|error| error.error)
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| format!("Sync server returned HTTP {code}"))
+}
+
+fn get_json<T: DeserializeOwned>(url: &str, token: &str) -> Result<T, String> {
+    let response = ureq::get(url)
+        .timeout(SYNC_TIMEOUT)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/json")
+        .call();
+    match response {
+        Ok(response) => response
+            .into_json::<T>()
+            .map_err(|error| format!("Invalid response from sync server: {error}")),
+        Err(ureq::Error::Status(code, response)) => Err(read_api_error(code, response)),
+        Err(ureq::Error::Transport(error)) => Err(format!("Could not reach sync server: {error}")),
+    }
+}
+
+fn post_json<B: Serialize, T: DeserializeOwned>(
     url: &str,
     token: Option<&str>,
     body: &B,
@@ -247,15 +554,7 @@ fn post_json<B: Serialize, T: serde::de::DeserializeOwned>(
         Ok(response) => response
             .into_json::<T>()
             .map_err(|error| format!("Invalid response from sync server: {error}")),
-        Err(ureq::Error::Status(code, response)) => {
-            let message = response
-                .into_json::<ApiError>()
-                .ok()
-                .map(|error| error.error)
-                .filter(|message| !message.is_empty())
-                .unwrap_or_else(|| format!("Sync server returned HTTP {code}"));
-            Err(message)
-        }
+        Err(ureq::Error::Status(code, response)) => Err(read_api_error(code, response)),
         Err(ureq::Error::Transport(error)) => Err(format!("Could not reach sync server: {error}")),
     }
 }
@@ -269,7 +568,7 @@ fn now_unix() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_server_url;
+    use super::{normalize_server_url, safe_book_file_name};
 
     #[test]
     fn normalises_and_validates_server_urls() {
@@ -285,5 +584,25 @@ mod tests {
         assert!(normalize_server_url("192.168.1.5:8787").is_err());
         assert!(normalize_server_url("ftp://host").is_err());
         assert!(normalize_server_url("http://bad host").is_err());
+    }
+
+    #[test]
+    fn sanitises_downloaded_book_names() {
+        assert_eq!(
+            safe_book_file_name("My Book.epub", "abc", "epub"),
+            "My Book.epub"
+        );
+        assert_eq!(
+            safe_book_file_name("../../etc/passwd", "abcdef0123456789", "txt"),
+            "passwd"
+        );
+        assert_eq!(
+            safe_book_file_name("", "abcdef0123456789", "pdf"),
+            "abcdef012345.pdf"
+        );
+        assert_eq!(
+            safe_book_file_name("..", "abcdef0123456789", "markdown"),
+            "abcdef012345.md"
+        );
     }
 }

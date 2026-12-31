@@ -1,3 +1,5 @@
+use std::io::Read;
+
 use serde_json::{Value, json};
 use spectacles_sync::{Config, start};
 use tempfile::TempDir;
@@ -32,6 +34,7 @@ fn call(method: &str, url: &str, token: Option<&str>, body: Option<Value>) -> (u
     let mut request = match method {
         "GET" => ureq::get(url),
         "POST" => ureq::post(url),
+        "DELETE" => ureq::delete(url),
         other => panic!("unsupported method {other}"),
     };
     if let Some(token) = token {
@@ -386,4 +389,128 @@ fn sync_requests_are_validated() {
         Err(ureq::Error::Status(status, _)) => assert_eq!(status, 400),
         other => panic!("expected 400, got {other:?}"),
     }
+}
+
+fn put_book(
+    server: &TestServer,
+    token: &str,
+    hash: &str,
+    name: &str,
+    format: &str,
+    bytes: &[u8],
+) -> (u16, Value) {
+    let encoded_name: String = name
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_') {
+                (byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect();
+    let request = ureq::put(&server.url(&format!("/api/v1/books/{hash}")))
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("X-Book-Name", &encoded_name)
+        .set("X-Book-Format", format);
+    match request.send_bytes(bytes) {
+        Ok(response) => (
+            response.status(),
+            response.into_json::<Value>().unwrap_or(Value::Null),
+        ),
+        Err(ureq::Error::Status(status, response)) => {
+            (status, response.into_json::<Value>().unwrap_or(Value::Null))
+        }
+        Err(error) => panic!("transport error: {error}"),
+    }
+}
+
+#[test]
+fn books_upload_download_list_are_isolated_and_tombstoned() {
+    let server = TestServer::new();
+    let alice = register(&server, "alice", "secret123");
+    let bob = register(&server, "bob", "secret123");
+    let bytes = b"epub-ish bytes for sync";
+    let hash = blake3::hash(bytes).to_hex().to_string();
+
+    let (_, body) = call("GET", &server.url("/api/v1/books"), Some(&alice), None);
+    assert_eq!(body["books"].as_array().unwrap().len(), 0);
+
+    // A wrong hash is rejected and leaves nothing in the listing.
+    let (status, _) = put_book(
+        &server,
+        &alice,
+        &"0".repeat(64),
+        "Wrong.epub",
+        "epub",
+        bytes,
+    );
+    assert_eq!(status, 400);
+    let (_, body) = call("GET", &server.url("/api/v1/books"), Some(&alice), None);
+    assert_eq!(body["books"].as_array().unwrap().len(), 0);
+
+    let (status, body) = put_book(&server, &alice, &hash, "My Book.epub", "epub", bytes);
+    assert_eq!(status, 200, "{body}");
+
+    let (_, body) = call("GET", &server.url("/api/v1/books"), Some(&alice), None);
+    assert_eq!(
+        body["books"],
+        json!([{
+            "hash": hash,
+            "name": "My Book.epub",
+            "format": "epub",
+            "size": bytes.len(),
+            "deletedAt": null
+        }])
+    );
+
+    let response = ureq::get(&server.url(&format!("/api/v1/books/{hash}")))
+        .set("Authorization", &format!("Bearer {alice}"))
+        .call()
+        .unwrap();
+    let mut downloaded = Vec::new();
+    response.into_reader().read_to_end(&mut downloaded).unwrap();
+    assert_eq!(downloaded, bytes);
+
+    // Bob neither sees nor downloads Alice's book, and may store his own copy.
+    let (_, body) = call("GET", &server.url("/api/v1/books"), Some(&bob), None);
+    assert_eq!(body["books"].as_array().unwrap().len(), 0);
+    let response = ureq::get(&server.url(&format!("/api/v1/books/{hash}")))
+        .set("Authorization", &format!("Bearer {bob}"))
+        .call();
+    assert!(matches!(response, Err(ureq::Error::Status(404, _))));
+    let (status, _) = put_book(&server, &bob, &hash, "Bob.epub", "epub", bytes);
+    assert_eq!(status, 200);
+
+    // Deleting creates a tombstone for Alice and removes her file only.
+    let (status, _) = call(
+        "DELETE",
+        &server.url(&format!("/api/v1/books/{hash}")),
+        Some(&alice),
+        None,
+    );
+    assert_eq!(status, 200);
+    let (_, body) = call("GET", &server.url("/api/v1/books"), Some(&alice), None);
+    assert!(body["books"][0]["deletedAt"].is_i64());
+    let response = ureq::get(&server.url(&format!("/api/v1/books/{hash}")))
+        .set("Authorization", &format!("Bearer {alice}"))
+        .call();
+    assert!(matches!(response, Err(ureq::Error::Status(404, _))));
+    // Bob's copy is untouched.
+    let response = ureq::get(&server.url(&format!("/api/v1/books/{hash}")))
+        .set("Authorization", &format!("Bearer {bob}"))
+        .call();
+    assert!(response.is_ok());
+
+    // Re-uploading resurrects Alice's book.
+    let (status, _) = put_book(&server, &alice, &hash, "My Book.epub", "epub", bytes);
+    assert_eq!(status, 200);
+    let (_, body) = call("GET", &server.url("/api/v1/books"), Some(&alice), None);
+    assert!(body["books"][0]["deletedAt"].is_null());
+
+    // Invalid format/name are rejected.
+    let (status, _) = put_book(&server, &alice, &hash, "Book.epub", "mobi", bytes);
+    assert_eq!(status, 400);
+    let (status, _) = put_book(&server, &alice, &hash, "", "epub", bytes);
+    assert_eq!(status, 400);
 }
