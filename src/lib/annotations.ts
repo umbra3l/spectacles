@@ -1,5 +1,6 @@
 export interface Annotation {
-  id: number;
+  /** UUID assigned on creation; stable across devices for sync. */
+  id: string;
   hash: string;
   locator: string;
   quote: string;

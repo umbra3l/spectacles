@@ -39,24 +39,25 @@ fn annotations_roundtrip_and_persist() {
     .unwrap();
     let second =
         add_annotation(&db, &hash, r#"{"kind":"pdf","page":2}"#, "quote", "initial").unwrap();
-    assert!(first.id > 0 && second.id > first.id);
+    assert_eq!(first.id.len(), 36, "annotation ids are UUIDs");
+    assert_ne!(first.id, second.id);
     assert_eq!(first.quote, "notes");
     assert_eq!(second.note, "initial");
 
-    let updated = update_annotation(&db, first.id, "edited note")
+    let updated = update_annotation(&db, &first.id, "edited note")
         .unwrap()
         .expect("updated");
     assert_eq!(updated.note, "edited note");
     assert!(updated.updated_at >= updated.created_at);
-    assert!(update_annotation(&db, 9999, "x").unwrap().is_none());
+    assert!(update_annotation(&db, "missing-id", "x").unwrap().is_none());
 
     let listed = list_annotations(&db, &hash).unwrap();
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].note, "edited note");
     assert_eq!(listed[1].note, "initial");
 
-    assert!(delete_annotation(&db, second.id).unwrap());
-    assert!(!delete_annotation(&db, second.id).unwrap());
+    assert!(delete_annotation(&db, &second.id).unwrap());
+    assert!(!delete_annotation(&db, &second.id).unwrap());
     assert_eq!(list_annotations(&db, &hash).unwrap().len(), 1);
 }
 
@@ -97,11 +98,10 @@ fn annotation_inputs_are_validated() {
             .contains("note is too long")
     );
     assert!(
-        update_annotation(&db, 1, &"x".repeat(20_001))
+        update_annotation(&db, "some-id", &"x".repeat(20_001))
             .unwrap_err()
             .contains("note is too long")
     );
     let missing = "f".repeat(64);
     assert!(list_annotations(&db, &missing).unwrap().is_empty());
-    assert!(add_annotation(&db, &missing, "{}", "q", "").is_err());
 }

@@ -8,6 +8,7 @@ pub mod import;
 pub mod library;
 pub mod preview;
 pub mod store;
+pub mod sync;
 
 use store::{ImportSummary, StoredBook};
 
@@ -157,17 +158,57 @@ async fn add_annotation(
 #[tauri::command]
 async fn update_annotation(
     state: State<'_, AppState>,
-    id: i64,
+    id: String,
     note: String,
 ) -> Result<Option<store::Annotation>, String> {
     let db_path = state.db_path.clone();
-    run_blocking(move || import::update_annotation(&db_path, id, &note)).await
+    run_blocking(move || import::update_annotation(&db_path, &id, &note)).await
 }
 
 #[tauri::command]
-async fn delete_annotation(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+async fn delete_annotation(state: State<'_, AppState>, id: String) -> Result<bool, String> {
     let db_path = state.db_path.clone();
-    run_blocking(move || import::delete_annotation(&db_path, id)).await
+    run_blocking(move || import::delete_annotation(&db_path, &id)).await
+}
+
+#[tauri::command]
+async fn sync_status(state: State<'_, AppState>) -> Result<sync::SyncInfo, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || sync::status(&db_path)).await
+}
+
+#[tauri::command]
+async fn sync_register(
+    state: State<'_, AppState>,
+    server_url: String,
+    username: String,
+    password: String,
+) -> Result<sync::SyncInfo, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || sync::register(&db_path, &server_url, &username, &password)).await
+}
+
+#[tauri::command]
+async fn sync_login(
+    state: State<'_, AppState>,
+    server_url: String,
+    username: String,
+    password: String,
+) -> Result<sync::SyncInfo, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || sync::login(&db_path, &server_url, &username, &password)).await
+}
+
+#[tauri::command]
+async fn sync_logout(state: State<'_, AppState>) -> Result<sync::SyncInfo, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || sync::logout(&db_path)).await
+}
+
+#[tauri::command]
+async fn sync_now(state: State<'_, AppState>) -> Result<sync::SyncSummary, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || sync::sync_now(&db_path)).await
 }
 
 #[tauri::command]
@@ -240,6 +281,11 @@ pub fn run() {
             add_annotation,
             update_annotation,
             delete_annotation,
+            sync_status,
+            sync_register,
+            sync_login,
+            sync_logout,
+            sync_now,
             read_text,
             read_book_bytes,
             save_book_text

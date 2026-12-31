@@ -2,12 +2,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::library::{BookFormat, ScannedBook};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -84,7 +85,8 @@ pub struct Progress {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Annotation {
-    pub id: i64,
+    /// Globally unique UUID so highlights can sync between devices.
+    pub id: String,
     pub hash: String,
     /// Format-specific anchor JSON (text offsets, PDF page/rects, EPUB CFI).
     pub locator: String,
@@ -92,6 +94,38 @@ pub struct Annotation {
     pub note: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProgressRow {
+    pub hash: String,
+    pub locator: String,
+    pub percent: f64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAnnotationRow {
+    pub id: String,
+    pub hash: String,
+    pub locator: String,
+    pub quote: String,
+    pub note: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncState {
+    pub server_url: String,
+    pub username: String,
+    pub token: String,
+    pub cursor: i64,
+    pub last_sync_at: Option<i64>,
 }
 
 pub struct LibraryStore {
@@ -163,6 +197,74 @@ impl LibraryStore {
                      CREATE INDEX annotations_by_book
                          ON annotations (hash, created_at ASC, id ASC);",
                 )?,
+                3 => {
+                    // Sync schema: UUID annotation ids, tombstones, dirty flags, sync state.
+                    tx.execute_batch(
+                        "ALTER TABLE progress ADD COLUMN dirty INTEGER NOT NULL DEFAULT 1;
+                         CREATE TABLE sync_state (
+                             id INTEGER PRIMARY KEY CHECK (id = 1),
+                             server_url TEXT NOT NULL DEFAULT '',
+                             username TEXT NOT NULL DEFAULT '',
+                             token TEXT NOT NULL DEFAULT '',
+                             cursor INTEGER NOT NULL DEFAULT 0,
+                             last_sync_at INTEGER
+                         );
+                         INSERT OR IGNORE INTO sync_state (id) VALUES (1);
+                         CREATE TABLE annotations_v4 (
+                             id TEXT PRIMARY KEY NOT NULL,
+                             hash TEXT NOT NULL,
+                             locator TEXT NOT NULL,
+                             quote TEXT NOT NULL,
+                             note TEXT NOT NULL DEFAULT '',
+                             created_at INTEGER NOT NULL,
+                             updated_at INTEGER NOT NULL,
+                             deleted_at INTEGER,
+                             dirty INTEGER NOT NULL DEFAULT 1
+                         );",
+                    )?;
+                    let existing: Vec<(String, String, String, String, i64, i64)> = {
+                        let mut statement = tx.prepare(
+                            "SELECT hash, locator, quote, note, created_at, updated_at FROM annotations",
+                        )?;
+                        let rows = statement.query_map([], |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                            ))
+                        })?;
+                        let mut out = Vec::new();
+                        for row in rows {
+                            out.push(row?);
+                        }
+                        out
+                    };
+                    for (hash, locator, quote, note, created_at, updated_at) in existing {
+                        tx.execute(
+                            "INSERT INTO annotations_v4
+                                 (id, hash, locator, quote, note, created_at, updated_at, dirty)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+                            params![
+                                Uuid::new_v4().to_string(),
+                                hash,
+                                locator,
+                                quote,
+                                note,
+                                created_at,
+                                updated_at
+                            ],
+                        )?;
+                    }
+                    tx.execute_batch(
+                        "DROP TABLE annotations;
+                         ALTER TABLE annotations_v4 RENAME TO annotations;
+                         CREATE INDEX annotations_by_book
+                             ON annotations (hash, created_at ASC, id ASC);",
+                    )?;
+                }
                 _ => unreachable!("missing migration for schema version {version}"),
             }
             version += 1;
@@ -206,6 +308,12 @@ impl LibraryStore {
             }
         }
         tx.commit()?;
+        if imported > 0 {
+            // A book added after the cursor moved on may have synced progress/annotations
+            // waiting on the server; re-pull from the start (merges are idempotent).
+            self.conn
+                .execute("UPDATE sync_state SET cursor = 0 WHERE id = 1", [])?;
+        }
         Ok(ImportSummary {
             scanned: books.len(),
             imported,
@@ -271,12 +379,13 @@ impl LibraryStore {
         }
         let percent = percent.clamp(0.0, 1.0);
         self.conn.execute(
-            "INSERT INTO progress (hash, locator, percent, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO progress (hash, locator, percent, updated_at, dirty)
+             VALUES (?1, ?2, ?3, ?4, 1)
              ON CONFLICT(hash) DO UPDATE SET
                  locator = excluded.locator,
                  percent = excluded.percent,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at,
+                 dirty = 1",
             params![hash, locator, percent, updated_at],
         )?;
         Ok(())
@@ -306,7 +415,9 @@ impl LibraryStore {
         Ok(entries)
     }
 
-    /// Remove a book row; its progress and annotations cascade. Returns whether the book existed.
+    /// Remove a book row; its progress cascades. Annotations are content-addressed
+    /// and stay in the database (so re-importing the file restores highlights, and
+    /// sync tombstones are not lost). Returns whether the book existed.
     pub fn remove_book(&mut self, hash: &str) -> Result<bool, StoreError> {
         let removed = self
             .conn
@@ -314,7 +425,7 @@ impl LibraryStore {
         Ok(removed > 0)
     }
 
-    /// Save a highlight; returns the stored row with its assigned id.
+    /// Save a highlight under a fresh UUID; returns the stored row.
     pub fn add_annotation(
         &mut self,
         hash: &str,
@@ -323,12 +434,12 @@ impl LibraryStore {
         note: &str,
         now: i64,
     ) -> Result<Annotation, StoreError> {
+        let id = Uuid::new_v4().to_string();
         self.conn.execute(
-            "INSERT INTO annotations (hash, locator, quote, note, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![hash, locator, quote, note, now],
+            "INSERT INTO annotations (id, hash, locator, quote, note, created_at, updated_at, dirty)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 1)",
+            params![id, hash, locator, quote, note, now],
         )?;
-        let id = self.conn.last_insert_rowid();
         Ok(Annotation {
             id,
             hash: hash.to_string(),
@@ -340,11 +451,12 @@ impl LibraryStore {
         })
     }
 
-    /// Annotations for one book, oldest first.
+    /// Live annotations for one book, oldest first. Deleted tombstones are excluded.
     pub fn list_annotations(&self, hash: &str) -> Result<Vec<Annotation>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT id, hash, locator, quote, note, created_at, updated_at
-             FROM annotations WHERE hash = ?1 ORDER BY created_at ASC, id ASC",
+             FROM annotations WHERE hash = ?1 AND deleted_at IS NULL
+             ORDER BY created_at ASC, rowid ASC",
         )?;
         let rows = statement.query_map(params![hash], annotation_from_row)?;
         let mut annotations = Vec::new();
@@ -354,15 +466,16 @@ impl LibraryStore {
         Ok(annotations)
     }
 
-    /// Replace an annotation's note; returns the updated row, or `None` if the id is unknown.
+    /// Replace an annotation's note; returns the updated row, or `None` if the id is unknown/deleted.
     pub fn update_annotation(
         &mut self,
-        id: i64,
+        id: &str,
         note: &str,
         now: i64,
     ) -> Result<Option<Annotation>, StoreError> {
         let changed = self.conn.execute(
-            "UPDATE annotations SET note = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE annotations SET note = ?1, updated_at = ?2, dirty = 1
+             WHERE id = ?3 AND deleted_at IS NULL",
             params![note, now, id],
         )?;
         if changed == 0 {
@@ -379,11 +492,13 @@ impl LibraryStore {
         }
     }
 
-    /// Delete an annotation; returns whether it existed.
-    pub fn delete_annotation(&mut self, id: i64) -> Result<bool, StoreError> {
-        let deleted = self
-            .conn
-            .execute("DELETE FROM annotations WHERE id = ?1", params![id])?;
+    /// Tombstone an annotation (it stays for sync); returns whether it was live.
+    pub fn delete_annotation(&mut self, id: &str, now: i64) -> Result<bool, StoreError> {
+        let deleted = self.conn.execute(
+            "UPDATE annotations SET deleted_at = ?2, updated_at = ?2, dirty = 1
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, now],
+        )?;
         Ok(deleted > 0)
     }
 
@@ -405,14 +520,222 @@ impl LibraryStore {
             params![new_hash, path, format, size as i64, added_at],
         )?;
         tx.execute(
-            "UPDATE progress SET hash = ?1 WHERE hash = ?2",
+            "UPDATE progress SET hash = ?1, dirty = 1 WHERE hash = ?2",
             params![new_hash, old_hash],
         )?;
         tx.execute(
-            "UPDATE annotations SET hash = ?1 WHERE hash = ?2",
+            "UPDATE annotations SET hash = ?1, dirty = 1 WHERE hash = ?2",
             params![new_hash, old_hash],
         )?;
         tx.execute("DELETE FROM books WHERE hash = ?1", params![old_hash])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read stored sync account/state (there is always one row after migration).
+    pub fn sync_state(&self) -> Result<Option<SyncState>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT server_url, username, token, cursor, last_sync_at
+                 FROM sync_state WHERE id = 1",
+                [],
+                |row| {
+                    Ok(SyncState {
+                        server_url: row.get(0)?,
+                        username: row.get(1)?,
+                        token: row.get(2)?,
+                        cursor: row.get(3)?,
+                        last_sync_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn save_sync_account(
+        &mut self,
+        server_url: &str,
+        username: &str,
+        token: &str,
+        cursor: i64,
+        last_sync_at: Option<i64>,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO sync_state (id, server_url, username, token, cursor, last_sync_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                 server_url = excluded.server_url,
+                 username = excluded.username,
+                 token = excluded.token,
+                 cursor = excluded.cursor,
+                 last_sync_at = excluded.last_sync_at",
+            params![server_url, username, token, cursor, last_sync_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_sync_account(&mut self) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE sync_state SET server_url = '', username = '', token = '', cursor = 0,
+                 last_sync_at = NULL WHERE id = 1",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Local rows waiting to be pushed to the sync server.
+    pub fn pending_sync_count(&self) -> Result<usize, StoreError> {
+        let progress: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM progress WHERE dirty = 1", [], |row| {
+                    row.get(0)
+                })?;
+        let annotations: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM annotations WHERE dirty = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((progress + annotations) as usize)
+    }
+
+    pub fn dirty_progress(&self) -> Result<Vec<SyncProgressRow>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT hash, locator, percent, updated_at FROM progress WHERE dirty = 1
+             ORDER BY updated_at ASC, hash ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(SyncProgressRow {
+                hash: row.get(0)?,
+                locator: row.get(1)?,
+                percent: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn dirty_annotations(&self) -> Result<Vec<SyncAnnotationRow>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, hash, locator, quote, note, created_at, updated_at, deleted_at
+             FROM annotations WHERE dirty = 1 ORDER BY updated_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(SyncAnnotationRow {
+                id: row.get(0)?,
+                hash: row.get(1)?,
+                locator: row.get(2)?,
+                quote: row.get(3)?,
+                note: row.get(4)?,
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+                deleted_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Merge a completed sync round: clear dirty flags on pushed rows (only when they
+    /// were not modified again while in flight), apply newer remote rows (LWW by
+    /// updated_at), and advance the cursor.
+    pub fn apply_sync(
+        &mut self,
+        pushed_progress: &[SyncProgressRow],
+        pushed_annotations: &[SyncAnnotationRow],
+        remote_progress: &[SyncProgressRow],
+        remote_annotations: &[SyncAnnotationRow],
+        cursor: i64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        for row in pushed_progress {
+            tx.execute(
+                "UPDATE progress SET dirty = 0 WHERE hash = ?1 AND updated_at = ?2",
+                params![row.hash, row.updated_at],
+            )?;
+        }
+        for row in pushed_annotations {
+            tx.execute(
+                "UPDATE annotations SET dirty = 0 WHERE id = ?1 AND updated_at = ?2",
+                params![row.id, row.updated_at],
+            )?;
+        }
+        for row in remote_progress {
+            let percent = row.percent.clamp(0.0, 1.0);
+            let local: Option<i64> = tx
+                .query_row(
+                    "SELECT updated_at FROM progress WHERE hash = ?1",
+                    params![row.hash],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match local {
+                None => {
+                    // Progress is tied to books on this device; ignore rows for books
+                    // that are not imported here yet (import resets the cursor to re-pull).
+                    tx.execute(
+                        "INSERT OR IGNORE INTO progress (hash, locator, percent, updated_at, dirty)
+                         VALUES (?1, ?2, ?3, ?4, 0)",
+                        params![row.hash, row.locator, percent, row.updated_at],
+                    )?;
+                }
+                Some(local_updated) if row.updated_at >= local_updated => {
+                    tx.execute(
+                        "UPDATE progress SET locator = ?2, percent = ?3, updated_at = ?4, dirty = 0
+                         WHERE hash = ?1",
+                        params![row.hash, row.locator, percent, row.updated_at],
+                    )?;
+                }
+                Some(_) => {}
+            }
+        }
+        for row in remote_annotations {
+            let local: Option<i64> = tx
+                .query_row(
+                    "SELECT updated_at FROM annotations WHERE id = ?1",
+                    params![row.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if local.is_none_or(|updated_at| row.updated_at >= updated_at) {
+                tx.execute(
+                    "INSERT INTO annotations
+                         (id, hash, locator, quote, note, created_at, updated_at, deleted_at, dirty)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
+                     ON CONFLICT(id) DO UPDATE SET
+                         hash = excluded.hash,
+                         locator = excluded.locator,
+                         quote = excluded.quote,
+                         note = excluded.note,
+                         created_at = excluded.created_at,
+                         updated_at = excluded.updated_at,
+                         deleted_at = excluded.deleted_at,
+                         dirty = 0",
+                    params![
+                        row.id,
+                        row.hash,
+                        row.locator,
+                        row.quote,
+                        row.note,
+                        row.created_at,
+                        row.updated_at,
+                        row.deleted_at
+                    ],
+                )?;
+            }
+        }
+        tx.execute(
+            "UPDATE sync_state SET cursor = ?1, last_sync_at = ?2 WHERE id = 1",
+            params![cursor, now],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -720,6 +1043,162 @@ mod tests {
             .add_annotation("legacy", "{}", "quoted text", "", 11)
             .unwrap();
         assert_eq!(store.list_annotations("legacy").unwrap(), [annotation]);
+        assert_eq!(store.sync_state().unwrap().unwrap(), SyncState::default());
+    }
+
+    #[test]
+    fn migrates_v3_annotations_and_progress_to_the_sync_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v3.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                     hash TEXT PRIMARY KEY NOT NULL,
+                     path TEXT NOT NULL,
+                     format TEXT NOT NULL,
+                     size INTEGER NOT NULL,
+                     added_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE progress (
+                     hash TEXT PRIMARY KEY NOT NULL REFERENCES books(hash) ON DELETE CASCADE,
+                     locator TEXT NOT NULL,
+                     percent REAL NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE annotations (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     hash TEXT NOT NULL REFERENCES books(hash) ON DELETE CASCADE,
+                     locator TEXT NOT NULL,
+                     quote TEXT NOT NULL,
+                     note TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO books (hash, path, format, size, added_at)
+                     VALUES ('book-a', '/book-a.epub', 'epub', 10, 1);
+                 INSERT INTO progress (hash, locator, percent, updated_at)
+                     VALUES ('book-a', '{}', 0.25, 5);
+                 INSERT INTO annotations (hash, locator, quote, note, created_at, updated_at)
+                     VALUES ('book-a', '{}', 'legacy quote', 'legacy note', 6, 7);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+
+        let store = LibraryStore::open(&path).unwrap();
+
+        let annotations = store.list_annotations("book-a").unwrap();
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].id.len(), 36);
+        assert!(annotations[0].id.chars().filter(|c| *c == '-').count() == 4);
+        assert_eq!(annotations[0].quote, "legacy quote");
+        assert_eq!(annotations[0].note, "legacy note");
+        assert_eq!(annotations[0].created_at, 6);
+        assert_eq!(store.get_progress("book-a").unwrap().unwrap().percent, 0.25);
+        assert_eq!(store.pending_sync_count().unwrap(), 2);
+        assert_eq!(store.dirty_annotations().unwrap()[0].deleted_at, None);
+        assert_eq!(store.dirty_progress().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn apply_sync_clears_dirty_and_merges_remote_rows_last_write_wins() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("a", "/a.epub")], 1).unwrap();
+        store.save_progress("a", "local", 0.4, 10).unwrap();
+        assert_eq!(store.pending_sync_count().unwrap(), 1);
+
+        let pushed = store.dirty_progress().unwrap();
+        store.apply_sync(&pushed, &[], &[], &[], 5, 100).unwrap();
+        let state = store.sync_state().unwrap().unwrap();
+        assert_eq!(state.cursor, 5);
+        assert_eq!(state.last_sync_at, Some(100));
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+
+        // Remote row newer than local wins and is stored clean.
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[SyncProgressRow {
+                    hash: "a".into(),
+                    locator: "remote".into(),
+                    percent: 0.6,
+                    updated_at: 15,
+                }],
+                &[],
+                6,
+                101,
+            )
+            .unwrap();
+        let progress = store.get_progress("a").unwrap().unwrap();
+        assert_eq!(progress.locator, "remote");
+        assert_eq!(progress.percent, 0.6);
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+
+        // An older remote row does not overwrite the newer local row.
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[SyncProgressRow {
+                    hash: "a".into(),
+                    locator: "stale".into(),
+                    percent: 0.1,
+                    updated_at: 12,
+                }],
+                &[],
+                7,
+                102,
+            )
+            .unwrap();
+        assert_eq!(store.get_progress("a").unwrap().unwrap().locator, "remote");
+
+        // Remote annotation rows upsert, update, and tombstone cleanly.
+        let local = store.add_annotation("a", "{}", "quote", "", 20).unwrap();
+        assert_eq!(store.pending_sync_count().unwrap(), 1);
+        let remote = SyncAnnotationRow {
+            id: local.id.clone(),
+            hash: "a".into(),
+            locator: "{}".into(),
+            quote: "quote".into(),
+            note: "from elsewhere".into(),
+            created_at: 20,
+            updated_at: 30,
+            deleted_at: None,
+        };
+        store.apply_sync(&[], &[], &[], &[remote], 8, 103).unwrap();
+        assert_eq!(
+            store.list_annotations("a").unwrap()[0].note,
+            "from elsewhere"
+        );
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+
+        let tombstone = SyncAnnotationRow {
+            id: local.id.clone(),
+            hash: "a".into(),
+            locator: "{}".into(),
+            quote: "quote".into(),
+            note: "from elsewhere".into(),
+            created_at: 20,
+            updated_at: 40,
+            deleted_at: Some(40),
+        };
+        store
+            .apply_sync(&[], &[], &[], &[tombstone], 9, 104)
+            .unwrap();
+        assert!(store.list_annotations("a").unwrap().is_empty());
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+
+        // Local delete becomes a dirty tombstone waiting to be pushed.
+        let second = store.add_annotation("a", "{}", "q2", "", 50).unwrap();
+        assert!(store.delete_annotation(&second.id, 55).unwrap());
+        assert!(!store.delete_annotation(&second.id, 56).unwrap());
+        assert!(store.list_annotations("a").unwrap().is_empty());
+        assert_eq!(store.pending_sync_count().unwrap(), 1);
+        let dirty = store.dirty_annotations().unwrap();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].deleted_at, Some(55));
     }
 
     #[test]
@@ -761,7 +1240,8 @@ mod tests {
 
         assert!(store.get_book("a").unwrap().is_none());
         assert!(store.get_progress("a").unwrap().is_none());
-        assert!(store.list_annotations("a").unwrap().is_empty());
+        // Annotations are content-addressed and survive removing the book row.
+        assert_eq!(store.list_annotations("a").unwrap().len(), 1);
         assert_eq!(store.list_books().unwrap().len(), 1);
         assert_eq!(store.get_book("b").unwrap().unwrap().path, "/b.epub");
     }
@@ -777,7 +1257,8 @@ mod tests {
         let second = store
             .add_annotation("a", "{}", "quote two", "note", 11)
             .unwrap();
-        assert!(first.id > 0 && second.id > first.id);
+        assert_ne!(first.id, second.id);
+        assert_eq!(first.id.len(), 36);
 
         let listed = store.list_annotations("a").unwrap();
         assert_eq!(listed.len(), 2);
@@ -786,17 +1267,23 @@ mod tests {
         assert!(store.list_annotations("missing").unwrap().is_empty());
 
         let updated = store
-            .update_annotation(first.id, "my note", 20)
+            .update_annotation(&first.id, "my note", 20)
             .unwrap()
             .expect("updated annotation");
         assert_eq!(updated.note, "my note");
         assert_eq!(updated.updated_at, 20);
         assert_eq!(updated.created_at, 10);
-        assert!(store.update_annotation(9999, "x", 1).unwrap().is_none());
+        assert!(
+            store
+                .update_annotation("missing", "x", 1)
+                .unwrap()
+                .is_none()
+        );
 
-        assert!(store.delete_annotation(second.id).unwrap());
-        assert!(!store.delete_annotation(second.id).unwrap());
+        assert!(store.delete_annotation(&second.id, 30).unwrap());
+        assert!(!store.delete_annotation(&second.id, 31).unwrap());
         assert_eq!(store.list_annotations("a").unwrap().len(), 1);
-        assert!(store.add_annotation("missing", "{}", "q", "", 1).is_err());
+        // Annotations are content-addressed: a row for a book not in this library is allowed (sync pull).
+        assert!(store.add_annotation("missing", "{}", "q", "", 1).is_ok());
     }
 }
