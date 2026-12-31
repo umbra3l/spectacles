@@ -679,13 +679,24 @@ impl LibraryStore {
                 .optional()?;
             match local {
                 None => {
-                    // Progress is tied to books on this device; ignore rows for books
-                    // that are not imported here yet (import resets the cursor to re-pull).
-                    tx.execute(
-                        "INSERT OR IGNORE INTO progress (hash, locator, percent, updated_at, dirty)
-                         VALUES (?1, ?2, ?3, ?4, 0)",
-                        params![row.hash, row.locator, percent, row.updated_at],
-                    )?;
+                    // Progress has a foreign key to books, so only keep rows for books
+                    // already imported on this device. Importing a book resets the sync
+                    // cursor, so skipped rows are re-pulled after import. (INSERT OR
+                    // IGNORE does not ignore foreign-key violations in SQLite.)
+                    let book_exists: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM books WHERE hash = ?1",
+                            params![row.hash],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if book_exists.is_some() {
+                        tx.execute(
+                            "INSERT INTO progress (hash, locator, percent, updated_at, dirty)
+                             VALUES (?1, ?2, ?3, ?4, 0)",
+                            params![row.hash, row.locator, percent, row.updated_at],
+                        )?;
+                    }
                 }
                 Some(local_updated) if row.updated_at >= local_updated => {
                     tx.execute(
@@ -1285,5 +1296,58 @@ mod tests {
         assert_eq!(store.list_annotations("a").unwrap().len(), 1);
         // Annotations are content-addressed: a row for a book not in this library is allowed (sync pull).
         assert!(store.add_annotation("missing", "{}", "q", "", 1).is_ok());
+    }
+
+    #[test]
+    fn apply_sync_skips_remote_progress_for_books_not_in_the_library() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        // Empty library: pulling a progress row for an unknown book must not fail
+        // with a foreign-key error; annotations are independent and still merge.
+        let remote_progress = SyncProgressRow {
+            hash: "not-here".into(),
+            locator: "remote".into(),
+            percent: 0.5,
+            updated_at: 10,
+        };
+        let remote_annotation = SyncAnnotationRow {
+            id: "ann-remote".into(),
+            hash: "not-here".into(),
+            locator: "{}".into(),
+            quote: "from laptop".into(),
+            note: "saved".into(),
+            created_at: 10,
+            updated_at: 10,
+            deleted_at: None,
+        };
+        store
+            .apply_sync(&[], &[], &[remote_progress], &[remote_annotation], 3, 100)
+            .unwrap();
+        assert!(store.list_progress().unwrap().is_empty());
+        assert_eq!(store.list_annotations("not-here").unwrap().len(), 1);
+        assert_eq!(store.sync_state().unwrap().unwrap().cursor, 3);
+
+        // Once the book is imported, the cursor resets so the next sync re-pulls progress.
+        store
+            .import_books(&[scanned("not-here", "/not-here.epub")], 5)
+            .unwrap();
+        assert_eq!(store.sync_state().unwrap().unwrap().cursor, 0);
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[SyncProgressRow {
+                    hash: "not-here".into(),
+                    locator: "remote".into(),
+                    percent: 0.5,
+                    updated_at: 10,
+                }],
+                &[],
+                4,
+                101,
+            )
+            .unwrap();
+        let progress = store.get_progress("not-here").unwrap().unwrap();
+        assert_eq!(progress.locator, "remote");
+        assert_eq!(progress.percent, 0.5);
     }
 }
