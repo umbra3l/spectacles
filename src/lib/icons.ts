@@ -38,6 +38,8 @@ export const ICONS = {
   zoomIn: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/><path d="M11 8.5v5"/><path d="M8.5 11h5"/>',
   zoomOut: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/><path d="M8.5 11h5"/>',
   minus: '<path d="M5 12h14"/>',
+  bookmark: '<path d="M6.5 4.5h11v15L12 15.9 6.5 19.5z"/>',
+  bookmarkFilled: '<path d="M6.5 4.5h11v15L12 15.9 6.5 19.5z" fill="currentColor"/>',
   glasses:
     '<circle cx="7" cy="14" r="3.5"/><circle cx="17" cy="14" r="3.5"/><path d="M10.5 14c.4-.6.9-.9 1.5-.9s1.1.3 1.5.9"/><path d="M3.5 12.5L5.5 8"/><path d="M20.5 12.5L18.5 8"/>',
 } as const;
