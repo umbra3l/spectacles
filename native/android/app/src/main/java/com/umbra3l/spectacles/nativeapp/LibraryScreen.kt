@@ -69,6 +69,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.umbra3l.spectacles.core.Book
+import com.umbra3l.spectacles.core.Collection
+import com.umbra3l.spectacles.core.CollectionBook
 import com.umbra3l.spectacles.core.Progress
 import com.umbra3l.spectacles.nativeapp.ui.theme.Stillwater
 import com.umbra3l.spectacles.nativeapp.ui.theme.StillwaterType
@@ -124,6 +126,16 @@ fun LibraryApp(core: CoreHolder, themeSetting: ThemeSetting) {
     var removeTarget by remember { mutableStateOf<Book?>(null) }
     var showBulkDelete by remember { mutableStateOf(false) }
     var bulkBusy by remember { mutableStateOf(false) }
+    var showCollections by remember { mutableStateOf(false) }
+    var collections by remember { mutableStateOf(emptyList<Collection>()) }
+    var collectionBooks by remember { mutableStateOf(emptyList<CollectionBook>()) }
+    var activeCollectionId by remember { mutableStateOf<String?>(null) }
+    var collectionDialog by remember { mutableStateOf<CollectionDialogState?>(null) }
+    var deleteCollectionTarget by remember { mutableStateOf<Collection?>(null) }
+    var deletingCollection by remember { mutableStateOf(false) }
+    var pickerHash by remember { mutableStateOf<String?>(null) }
+    var pickerError by remember { mutableStateOf<String?>(null) }
+    var membershipBusy by remember { mutableStateOf<String?>(null) }
 
     fun notify(text: String) {
         scope.launch {
@@ -310,6 +322,178 @@ fun LibraryApp(core: CoreHolder, themeSetting: ThemeSetting) {
         }
     }
 
+    suspend fun refreshCollections() {
+        val loaded = try {
+            withContext(Dispatchers.IO) {
+                val handle = core.get()
+                handle.listCollections() to handle.listCollectionBooks()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (loaded == null) return
+        collections = loaded.first
+        collectionBooks = loaded.second
+        val active = activeCollectionId
+        if (active != null && loaded.first.none { it.id == active }) activeCollectionId = null
+    }
+
+    fun openCollectionDialog(
+        mode: CollectionDialogMode,
+        parentId: String? = null,
+        collection: Collection? = null,
+        addHash: String? = null,
+    ) {
+        collectionDialog = CollectionDialogState(
+            mode = mode,
+            id = collection?.id,
+            parentId = parentId,
+            parentName = parentId?.let { id -> collections.firstOrNull { it.id == id }?.name },
+            addHash = addHash,
+            name = collection?.name.orEmpty(),
+        )
+    }
+
+    fun submitCollectionDialog() {
+        val dialog = collectionDialog ?: return
+        if (dialog.busy) return
+        val name = dialog.name.trim()
+        if (name.isEmpty()) {
+            collectionDialog = dialog.copy(error = "Give this folder a name.")
+            return
+        }
+        if (name.length > 200) {
+            collectionDialog = dialog.copy(error = "Folder names can be at most 200 characters.")
+            return
+        }
+        collectionDialog = dialog.copy(busy = true, error = null)
+        scope.launch {
+            val failure = try {
+                withContext(Dispatchers.IO) {
+                    val handle = core.get()
+                    if (dialog.mode == CollectionDialogMode.Create) {
+                        val created = handle.createCollection(name, dialog.parentId)
+                        if (dialog.addHash != null) {
+                            try {
+                                handle.addBookToCollection(created.id, dialog.addHash)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                // The folder exists; the picker shows the real membership after reload.
+                            }
+                        }
+                    } else {
+                        val id = dialog.id
+                        if (id == null || !handle.renameCollection(id, name)) {
+                            throw IllegalStateException("this folder no longer exists")
+                        }
+                    }
+                }
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.message?.trim()?.takeIf { it.isNotEmpty() } ?: "try again."
+            }
+            if (failure != null) {
+                collectionDialog = collectionDialog?.copy(busy = false, error = failure)
+                return@launch
+            }
+            collectionDialog = null
+            refreshCollections()
+            notify(
+                when (dialog.mode) {
+                    CollectionDialogMode.Create -> "Created “$name”."
+                    CollectionDialogMode.Rename -> "Renamed to “$name”."
+                },
+            )
+            runSync(manual = false, quiet = true, debounce = false)
+        }
+    }
+
+    fun confirmDeleteCollection() {
+        val target = deleteCollectionTarget ?: return
+        if (deletingCollection) return
+        deletingCollection = true
+        scope.launch {
+            val failure = try {
+                withContext(Dispatchers.IO) { core.get().deleteCollection(target.id) }
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.message?.trim()?.takeIf { it.isNotEmpty() } ?: "try again."
+            }
+            deletingCollection = false
+            deleteCollectionTarget = null
+            if (failure != null) {
+                notify("Could not delete folder: $failure")
+                return@launch
+            }
+            refreshCollections()
+            notify("Deleted “${target.name}”. Books stay in your library.")
+            runSync(manual = false, quiet = true, debounce = false)
+        }
+    }
+
+    fun toggleMembership(collectionId: String, hash: String) {
+        if (membershipBusy != null) return
+        membershipBusy = collectionId
+        pickerError = null
+        scope.launch {
+            val add = collectionBooks.none { it.collectionId == collectionId && it.hash == hash }
+            val failure = try {
+                withContext(Dispatchers.IO) {
+                    val handle = core.get()
+                    if (add) {
+                        handle.addBookToCollection(collectionId, hash)
+                    } else {
+                        handle.removeBookFromCollection(collectionId, hash)
+                    }
+                }
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.message?.trim()?.takeIf { it.isNotEmpty() } ?: "try again."
+            }
+            if (failure == null) {
+                refreshCollections()
+                runSync(manual = false, quiet = true, debounce = false)
+            } else {
+                pickerError = "Could not update collection: $failure"
+            }
+            membershipBusy = null
+        }
+    }
+
+    fun removeFromActiveCollection(book: Book, collection: Collection) {
+        if (membershipBusy != null) return
+        membershipBusy = collection.id
+        scope.launch {
+            val failure = try {
+                withContext(Dispatchers.IO) {
+                    core.get().removeBookFromCollection(collection.id, book.hash)
+                }
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.message?.trim()?.takeIf { it.isNotEmpty() } ?: "try again."
+            }
+            membershipBusy = null
+            if (failure != null) {
+                notify("Could not update folder: $failure")
+                return@launch
+            }
+            refreshCollections()
+            notify("Removed “${bookTitle(book)}” from ${collection.name}.")
+            runSync(manual = false, quiet = true, debounce = false)
+        }
+    }
+
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
@@ -344,19 +528,32 @@ fun LibraryApp(core: CoreHolder, themeSetting: ThemeSetting) {
     LaunchedEffect(reloadKey) {
         if (state !is LibraryState.Ready) state = LibraryState.Loading
         state = try {
-            val ready = withContext(Dispatchers.IO) {
+            val (ready, loadedCollections) = withContext(Dispatchers.IO) {
                 val handle = core.get()
-                LibraryState.Ready(
-                    books = handle.listBooks(),
-                    progress = handle.listProgress().associateBy { it.hash },
-                )
+                val books = handle.listBooks()
+                val progress = handle.listProgress().associateBy { it.hash }
+                val loaded = try {
+                    handle.listCollections() to handle.listCollectionBooks()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                LibraryState.Ready(books = books, progress = progress) to loaded
             }
+            loadedCollections?.let { (loadedList, loadedMemberships) ->
+                collections = loadedList
+                collectionBooks = loadedMemberships
+            }
+            val active = activeCollectionId
+            if (active != null && collections.none { it.id == active }) activeCollectionId = null
             if (selecting) {
                 val existing = ready.books.map { it.hash }.toSet()
                 selected = selected.intersect(existing)
                 if (ready.books.isEmpty()) exitSelection()
             }
             if (detailHash != null && ready.books.none { it.hash == detailHash }) detailHash = null
+            if (pickerHash != null && ready.books.none { it.hash == pickerHash }) pickerHash = null
             ready
         } catch (e: CancellationException) {
             throw e
@@ -415,6 +612,29 @@ fun LibraryApp(core: CoreHolder, themeSetting: ThemeSetting) {
                         runSync(manual = false, quiet = true)
                     },
                 )
+                showCollections -> CollectionsScreen(
+                    collections = collections,
+                    collectionBooks = collectionBooks,
+                    activeCollectionId = activeCollectionId,
+                    books = ready?.books.orEmpty(),
+                    progress = ready?.progress.orEmpty(),
+                    covers = covers,
+                    downloading = downloading,
+                    onSelectCollection = { activeCollectionId = it },
+                    onBack = {
+                        showCollections = false
+                        activeCollectionId = null
+                    },
+                    onNewFolder = { parentId ->
+                        openCollectionDialog(CollectionDialogMode.Create, parentId = parentId)
+                    },
+                    onRename = { collection ->
+                        openCollectionDialog(CollectionDialogMode.Rename, collection = collection)
+                    },
+                    onDelete = { deleteCollectionTarget = it },
+                    onClickBook = { book -> detailHash = book.hash },
+                    onDownloadBook = { book -> downloadBook(book) },
+                )
                 showSync -> SyncScreen(
                     sync = sync,
                     onBack = {
@@ -469,7 +689,13 @@ fun LibraryApp(core: CoreHolder, themeSetting: ThemeSetting) {
                                     onRetry = { reloadKey++ },
                                 )
                                 is LibraryState.Ready -> if (current.books.isEmpty()) {
-                                    EmptyState()
+                                    EmptyState(
+                                        onOpenCollections = {
+                                            exitSelection()
+                                            activeCollectionId = null
+                                            showCollections = true
+                                        },
+                                    )
                                 } else {
                                     val visible = filterAndSortBooks(
                                         books = current.books,
@@ -500,6 +726,11 @@ fun LibraryApp(core: CoreHolder, themeSetting: ThemeSetting) {
                                         onEnterSelect = {
                                             selecting = true
                                             selected = emptySet()
+                                        },
+                                        onOpenCollections = {
+                                            exitSelection()
+                                            activeCollectionId = null
+                                            showCollections = true
                                         },
                                     )
                                     if (visible.isEmpty()) {
@@ -616,42 +847,103 @@ fun LibraryApp(core: CoreHolder, themeSetting: ThemeSetting) {
                         }
                     }
 
-                    val sheetBook = detailBook
-                    if (sheetBook != null) {
-                        BookDetailsSheet(
-                            book = sheetBook,
-                            progress = ready?.progress?.get(sheetBook.hash),
-                            covers = covers,
-                            downloading = sheetBook.hash in downloading,
-                            onDismiss = { detailHash = null },
-                            onRead = { openOrDownload(sheetBook) },
-                            onDownload = { downloadBook(sheetBook, openWhenDone = true) },
-                            onShare = {
-                                val error = shareBooks(context, listOf(sheetBook))
-                                if (error != null) notify(error)
-                            },
-                            onRemove = { removeTarget = sheetBook },
-                        )
+                }
+            }
+
+            // Sheets and dialogs sit above the library, collections and folder views.
+            if (currentBook == null && !showSync && !showSettings) {
+                val sheetBook = detailBook
+                if (sheetBook != null) {
+                    val activeCollection = activeCollectionId?.let { id ->
+                        collections.firstOrNull { it.id == id }
                     }
-                    val target = removeTarget
-                    if (target != null) {
-                        RemoveBookDialog(
-                            book = target,
-                            onDismiss = { removeTarget = null },
-                            onConfirm = {
-                                removeTarget = null
-                                removeSingle(target)
-                            },
-                        )
-                    }
-                    if (showBulkDelete) {
-                        DeleteBooksDialog(
-                            count = selected.size,
-                            busy = bulkBusy,
-                            onDismiss = { if (!bulkBusy) showBulkDelete = false },
-                            onConfirm = { removeSelected() },
-                        )
-                    }
+                    val inActiveCollection = activeCollection != null &&
+                        collectionBooks.any { it.collectionId == activeCollection.id && it.hash == sheetBook.hash }
+                    BookDetailsSheet(
+                        book = sheetBook,
+                        progress = ready?.progress?.get(sheetBook.hash),
+                        covers = covers,
+                        downloading = sheetBook.hash in downloading,
+                        collectionPaths = bookCollectionPaths(collections, collectionBooks, sheetBook.hash),
+                        activeCollectionName = activeCollection?.name,
+                        inActiveCollection = inActiveCollection,
+                        removeFromCollectionBusy = activeCollection != null && membershipBusy == activeCollection.id,
+                        onDismiss = { detailHash = null },
+                        onRead = { openOrDownload(sheetBook) },
+                        onDownload = { downloadBook(sheetBook, openWhenDone = true) },
+                        onShare = {
+                            val error = shareBooks(context, listOf(sheetBook))
+                            if (error != null) notify(error)
+                        },
+                        onRemove = { removeTarget = sheetBook },
+                        onAddToCollection = {
+                            detailHash = null
+                            pickerError = null
+                            pickerHash = sheetBook.hash
+                        },
+                        onRemoveFromActiveCollection = {
+                            if (activeCollection != null) removeFromActiveCollection(sheetBook, activeCollection)
+                        },
+                    )
+                }
+                val pickerBook = ready?.books?.firstOrNull { it.hash == pickerHash }
+                if (pickerBook != null) {
+                    AddToCollectionSheet(
+                        bookTitle = bookTitle(pickerBook),
+                        flatCollections = flattenCollectionTree(buildCollectionTree(collections)),
+                        isMember = { id ->
+                            collectionBooks.any { it.collectionId == id && it.hash == pickerBook.hash }
+                        },
+                        busyCollectionId = membershipBusy,
+                        error = pickerError,
+                        onToggle = { id -> toggleMembership(id, pickerBook.hash) },
+                        onNewFolder = {
+                            openCollectionDialog(CollectionDialogMode.Create, addHash = pickerBook.hash)
+                        },
+                        onDismiss = {
+                            pickerHash = null
+                            pickerError = null
+                        },
+                    )
+                }
+                val target = removeTarget
+                if (target != null) {
+                    RemoveBookDialog(
+                        book = target,
+                        onDismiss = { removeTarget = null },
+                        onConfirm = {
+                            removeTarget = null
+                            removeSingle(target)
+                        },
+                    )
+                }
+                if (showBulkDelete) {
+                    DeleteBooksDialog(
+                        count = selected.size,
+                        busy = bulkBusy,
+                        onDismiss = { if (!bulkBusy) showBulkDelete = false },
+                        onConfirm = { removeSelected() },
+                    )
+                }
+                collectionDialog?.let { dialog ->
+                    CollectionDialog(
+                        state = dialog,
+                        onNameChange = { value ->
+                            collectionDialog = collectionDialog?.copy(name = value, error = null)
+                        },
+                        onSubmit = { submitCollectionDialog() },
+                        onDismiss = {
+                            if (collectionDialog?.busy != true) collectionDialog = null
+                        },
+                    )
+                }
+                deleteCollectionTarget?.let { targetCollection ->
+                    DeleteCollectionDialog(
+                        target = targetCollection,
+                        busy = deletingCollection,
+                        onDismiss = { if (!deletingCollection) deleteCollectionTarget = null },
+                        onConfirm = { confirmDeleteCollection() },
+                    )
                 }
             }
         }
@@ -838,7 +1130,7 @@ private fun ErrorState(message: String, onRetry: () -> Unit) {
 }
 
 @Composable
-private fun EmptyState() {
+private fun EmptyState(onOpenCollections: () -> Unit) {
     val colors = Stillwater.colors
     Column(
         modifier = Modifier
@@ -873,6 +1165,22 @@ private fun EmptyState() {
             textAlign = TextAlign.Center,
             modifier = Modifier.widthIn(max = 280.dp),
         )
+        Spacer(Modifier.height(18.dp))
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(colors.surface)
+                .border(1.dp, colors.lineStrong, RoundedCornerShape(999.dp))
+                .clickable(role = Role.Button, onClick = onOpenCollections)
+                .semantics(mergeDescendants = true) { contentDescription = "Collections" }
+                .heightIn(min = 44.dp)
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FolderGlyph(color = colors.accent, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(text = "Collections", style = StillwaterType.button, color = colors.ink)
+        }
     }
 }
 

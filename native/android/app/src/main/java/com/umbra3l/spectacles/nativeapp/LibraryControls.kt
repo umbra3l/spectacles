@@ -76,6 +76,7 @@ fun LibraryControls(
     onSelectSort: (SortMode) -> Unit,
     onSelectView: (LibraryView) -> Unit,
     onEnterSelect: () -> Unit,
+    onOpenCollections: () -> Unit,
 ) {
     val colors = Stillwater.colors
     val counts = formatCounts(books)
@@ -103,6 +104,10 @@ fun LibraryControls(
                 }
                 SortControl(sort = sortMode, onSelect = onSelectSort)
                 ViewToggle(view = view, onChange = onSelectView)
+                Spacer(Modifier.weight(1f))
+                GlyphButton(contentDescription = "Collections", onClick = onOpenCollections) {
+                    FolderGlyph(color = colors.accent, modifier = Modifier.size(18.dp))
+                }
             }
         }
         Spacer(Modifier.height(8.dp))

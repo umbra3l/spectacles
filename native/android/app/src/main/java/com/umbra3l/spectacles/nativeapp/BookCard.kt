@@ -241,7 +241,7 @@ fun BookRow(
     selecting: Boolean,
     selected: Boolean,
     onClick: () -> Unit,
-    onLongClick: () -> Unit,
+    onLongClick: (() -> Unit)?,
     onDownload: () -> Unit,
 ) {
     val colors = Stillwater.colors
@@ -265,7 +265,7 @@ fun BookRow(
                     selecting -> "Select"
                     else -> "Book details"
                 },
-                onLongClickLabel = "Select",
+                onLongClickLabel = if (onLongClick != null) "Select" else null,
             )
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,

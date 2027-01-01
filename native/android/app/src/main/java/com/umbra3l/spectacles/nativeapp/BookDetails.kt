@@ -54,11 +54,17 @@ fun BookDetailsSheet(
     progress: Progress?,
     covers: CoverCache,
     downloading: Boolean,
+    collectionPaths: List<String>,
+    activeCollectionName: String?,
+    inActiveCollection: Boolean,
+    removeFromCollectionBusy: Boolean,
     onDismiss: () -> Unit,
     onRead: () -> Unit,
     onDownload: () -> Unit,
     onShare: () -> Unit,
     onRemove: () -> Unit,
+    onAddToCollection: () -> Unit,
+    onRemoveFromActiveCollection: () -> Unit,
 ) {
     val colors = Stillwater.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -213,27 +219,68 @@ fun BookDetailsSheet(
                     modifier = Modifier.weight(1f),
                 )
             }
+
+            Spacer(Modifier.height(18.dp))
+            Text(
+                text = "COLLECTIONS",
+                style = StillwaterType.meta.copy(letterSpacing = 0.8.sp),
+                color = colors.ink3,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = if (collectionPaths.isEmpty()) {
+                    "Not in any folder"
+                } else {
+                    collectionPaths.joinToString(" · ")
+                },
+                style = StillwaterType.body,
+                color = if (collectionPaths.isEmpty()) colors.ink3 else colors.ink,
+            )
+            Spacer(Modifier.height(10.dp))
+            SheetAction(
+                label = "Add to collection",
+                onClick = onAddToCollection,
+                glyph = { color, modifier -> FolderGlyph(color = color, modifier = modifier) },
+            )
+            if (activeCollectionName != null && inActiveCollection) {
+                Spacer(Modifier.height(8.dp))
+                SheetAction(
+                    label = if (removeFromCollectionBusy) {
+                        "Removing from $activeCollectionName…"
+                    } else {
+                        "Remove from $activeCollectionName"
+                    },
+                    onClick = onRemoveFromActiveCollection,
+                    enabled = !removeFromCollectionBusy,
+                    glyph = { color, modifier -> FolderGlyph(color = color, modifier = modifier) },
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun SheetAction(
+fun SheetAction(
     label: String,
     onClick: () -> Unit,
     danger: Boolean = false,
+    enabled: Boolean = true,
     glyph: @Composable (color: androidx.compose.ui.graphics.Color, modifier: Modifier) -> Unit,
 ) {
     val colors = Stillwater.colors
     val shape = RoundedCornerShape(999.dp)
-    val foreground = if (danger) colors.danger else colors.ink
+    val foreground = when {
+        !enabled -> colors.ink3
+        danger -> colors.danger
+        else -> colors.ink
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(colors.surface)
             .border(1.dp, if (danger) colors.danger.copy(alpha = 0.45f) else colors.lineStrong, shape)
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = 44.dp)
             .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,

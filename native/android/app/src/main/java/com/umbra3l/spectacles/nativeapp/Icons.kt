@@ -16,6 +16,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -173,6 +174,40 @@ fun ChevronRightGlyph(color: Color, modifier: Modifier = Modifier) {
         val stroke = 2.dp.toPx()
         drawLine(color, Offset(w * 0.35f, h * 0.2f), Offset(w * 0.66f, h * 0.5f), strokeWidth = stroke, cap = StrokeCap.Round)
         drawLine(color, Offset(w * 0.66f, h * 0.5f), Offset(w * 0.35f, h * 0.8f), strokeWidth = stroke, cap = StrokeCap.Round)
+    }
+}
+
+@Composable
+fun FolderGlyph(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = 2.dp.toPx()
+        val path = Path().apply {
+            moveTo(w * 0.08f, h * 0.26f)
+            lineTo(w * 0.38f, h * 0.26f)
+            lineTo(w * 0.47f, h * 0.38f)
+            lineTo(w * 0.92f, h * 0.38f)
+            lineTo(w * 0.92f, h * 0.82f)
+            lineTo(w * 0.08f, h * 0.82f)
+            close()
+        }
+        drawPath(
+            path = path,
+            color = color,
+            style = Stroke(width = stroke, join = StrokeJoin.Round, cap = StrokeCap.Round),
+        )
+    }
+}
+
+@Composable
+fun DotsGlyph(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val radius = size.minDimension * 0.095f
+        val centerY = size.height * 0.5f
+        for (fraction in listOf(0.2f, 0.5f, 0.8f)) {
+            drawCircle(color = color, radius = radius, center = Offset(size.width * fraction, centerY))
+        }
     }
 }
 
