@@ -1,9 +1,11 @@
 package com.umbra3l.spectacles.nativeapp
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -23,11 +25,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -36,6 +40,7 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -45,15 +50,19 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -67,8 +76,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.items as listItems
 
 private const val AUTO_SYNC_MIN_INTERVAL_MS = 5_000L
+private const val PREFS_NAME = "native_prefs"
 
 sealed interface LibraryState {
     data object Loading : LibraryState
@@ -77,7 +89,7 @@ sealed interface LibraryState {
 }
 
 @Composable
-fun LibraryApp(core: CoreHolder) {
+fun LibraryApp(core: CoreHolder, themeSetting: ThemeSetting) {
     val context = LocalContext.current
     val colors = Stillwater.colors
     val snackbarHostState = remember { SnackbarHostState() }
@@ -85,21 +97,50 @@ fun LibraryApp(core: CoreHolder) {
     val covers = remember { CoverCache(core) }
     val sync = remember { SyncState(context, core) }
     val lifecycleOwner = LocalLifecycleOwner.current
+    val focusManager = LocalFocusManager.current
+    val prefs = remember {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
 
     var state by remember { mutableStateOf<LibraryState>(LibraryState.Loading) }
     var reloadKey by remember { mutableIntStateOf(0) }
     var showSync by remember { mutableStateOf(false) }
+    var syncFromSettings by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
     var openBook by remember { mutableStateOf<Book?>(null) }
     var importing by remember { mutableStateOf(false) }
     var downloading by remember { mutableStateOf(emptySet<String>()) }
     var pendingNetworkAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     val lastAutoSyncAt = remember { mutableLongStateOf(0L) }
 
+    var query by rememberSaveable { mutableStateOf("") }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var formatFilter by rememberSaveable { mutableStateOf("all") }
+    var sortMode by remember { mutableStateOf(SortMode.fromKey(prefs.getString("library_sort", null))) }
+    var viewMode by remember { mutableStateOf(LibraryView.fromKey(prefs.getString("library_view", null))) }
+    var selecting by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf(emptySet<String>()) }
+    var detailHash by remember { mutableStateOf<String?>(null) }
+    var removeTarget by remember { mutableStateOf<Book?>(null) }
+    var showBulkDelete by remember { mutableStateOf(false) }
+    var bulkBusy by remember { mutableStateOf(false) }
+
     fun notify(text: String) {
         scope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(text)
         }
+    }
+
+    fun exitSelection() {
+        selecting = false
+        selected = emptySet()
+    }
+
+    fun closeSearch() {
+        searchOpen = false
+        query = ""
+        focusManager.clearFocus()
     }
 
     // Android 17+ blocks LAN traffic until ACCESS_LOCAL_NETWORK is granted, so
@@ -159,7 +200,7 @@ fun LibraryApp(core: CoreHolder) {
         }
     }
 
-    fun downloadBook(book: Book) {
+    fun downloadBook(book: Book, openWhenDone: Boolean = false) {
         if (book.hash in downloading) return
         ensureLocalNetwork {
             downloading = downloading + book.hash
@@ -173,6 +214,10 @@ fun LibraryApp(core: CoreHolder) {
                         else -> current
                     }
                     notify("Downloaded ${bookTitle(updated)} — available offline.")
+                    if (openWhenDone) {
+                        detailHash = null
+                        openBook = updated
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -181,6 +226,87 @@ fun LibraryApp(core: CoreHolder) {
                     downloading = downloading - book.hash
                 }
             }
+        }
+    }
+
+    fun openOrDownload(book: Book) {
+        if (book.downloaded) {
+            detailHash = null
+            openBook = book
+        } else {
+            downloadBook(book, openWhenDone = true)
+        }
+    }
+
+    fun removeSingle(book: Book) {
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { core.get().removeBook(book.hash) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                notify("Could not remove ${bookTitle(book)}: ${e.message ?: "try again."}")
+                return@launch
+            }
+            if (detailHash == book.hash) detailHash = null
+            selected = selected - book.hash
+            state = when (val current = state) {
+                is LibraryState.Ready -> current.copy(
+                    books = current.books.filterNot { it.hash == book.hash },
+                    progress = current.progress - book.hash,
+                )
+                else -> current
+            }
+            reloadKey++
+            notify("Removed “${bookTitle(book)}”.")
+            runSync(manual = false, quiet = true, debounce = false)
+        }
+    }
+
+    fun removeSelected() {
+        val ready = state as? LibraryState.Ready ?: return
+        val targets = ready.books.filter { it.hash in selected }
+        if (targets.isEmpty() || bulkBusy) return
+        bulkBusy = true
+        scope.launch {
+            val results = withContext(Dispatchers.IO) {
+                val handle = core.get()
+                targets.map { book ->
+                    try {
+                        handle.removeBook(book.hash)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            }
+            val removedHashes = targets.filterIndexed { index, _ -> results.getOrElse(index) { false } }
+                .map { it.hash }
+                .toSet()
+            val failed = targets.size - removedHashes.size
+            if (removedHashes.isNotEmpty()) {
+                state = when (val current = state) {
+                    is LibraryState.Ready -> current.copy(
+                        books = current.books.filterNot { it.hash in removedHashes },
+                        progress = current.progress.filterKeys { it !in removedHashes },
+                    )
+                    else -> current
+                }
+                selected = selected - removedHashes
+            }
+            bulkBusy = false
+            showBulkDelete = false
+            if (selected.isEmpty()) exitSelection()
+            reloadKey++
+            when {
+                failed == 0 -> notify(
+                    "Deleted ${removedHashes.size} ${if (removedHashes.size == 1) "book" else "books"}.",
+                )
+                removedHashes.isEmpty() -> notify("Couldn't delete the selected books.")
+                else -> notify("Deleted ${removedHashes.size} of ${targets.size} books — $failed failed.")
+            }
+            runSync(manual = false, quiet = true, debounce = false)
         }
     }
 
@@ -218,13 +344,20 @@ fun LibraryApp(core: CoreHolder) {
     LaunchedEffect(reloadKey) {
         if (state !is LibraryState.Ready) state = LibraryState.Loading
         state = try {
-            withContext(Dispatchers.IO) {
+            val ready = withContext(Dispatchers.IO) {
                 val handle = core.get()
                 LibraryState.Ready(
                     books = handle.listBooks(),
                     progress = handle.listProgress().associateBy { it.hash },
                 )
             }
+            if (selecting) {
+                val existing = ready.books.map { it.hash }.toSet()
+                selected = selected.intersect(existing)
+                if (ready.books.isEmpty()) exitSelection()
+            }
+            if (detailHash != null && ready.books.none { it.hash == detailHash }) detailHash = null
+            ready
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -249,6 +382,10 @@ fun LibraryApp(core: CoreHolder) {
     }
 
     val currentBook = openBook
+    val ready = state as? LibraryState.Ready
+    val detailBook = ready?.books?.firstOrNull { it.hash == detailHash }
+    val continueList = if (ready != null) continueBooks(ready.books, ready.progress) else emptyList()
+
     Scaffold(
         containerColor = colors.canvas,
         snackbarHost = {
@@ -269,18 +406,6 @@ fun LibraryApp(core: CoreHolder) {
                 .padding(insets),
         ) {
             when {
-                showSync -> SyncScreen(
-                    sync = sync,
-                    onBack = { showSync = false },
-                    onSignIn = { url, username, password ->
-                        authenticate(false, url, username, password)
-                    },
-                    onRegister = { url, username, password ->
-                        authenticate(true, url, username, password)
-                    },
-                    onSyncNow = { runSync(manual = true) },
-                    onSignOut = { scope.launch { sync.signOut() } },
-                )
                 currentBook != null -> ReaderScreen(
                     book = currentBook,
                     core = core,
@@ -290,34 +415,242 @@ fun LibraryApp(core: CoreHolder) {
                         runSync(manual = false, quiet = true)
                     },
                 )
-                else -> Column(modifier = Modifier.fillMaxSize()) {
-                    LibraryHeader(
-                        count = (state as? LibraryState.Ready)?.books?.size,
-                        sync = sync,
-                        importing = importing,
-                        onImport = { importLauncher.launch(BOOK_IMPORT_MIME_TYPES) },
-                        onOpenSync = {
-                            showSync = true
-                            scope.launch { sync.refresh() }
-                        },
-                    )
-                    when (val current = state) {
-                        LibraryState.Loading -> LoadingState()
-                        is LibraryState.Failed -> ErrorState(current.message, onRetry = { reloadKey++ })
-                        is LibraryState.Ready -> if (current.books.isEmpty()) {
-                            EmptyState()
-                        } else {
-                            LibraryGrid(
-                                books = current.books,
-                                progress = current.progress,
-                                covers = covers,
-                                downloading = downloading,
-                                onClickBook = { book ->
-                                    if (book.downloaded) openBook = book else downloadBook(book)
+                showSync -> SyncScreen(
+                    sync = sync,
+                    onBack = {
+                        showSync = false
+                        if (syncFromSettings) {
+                            syncFromSettings = false
+                            showSettings = true
+                        }
+                    },
+                    onSignIn = { url, username, password ->
+                        authenticate(false, url, username, password)
+                    },
+                    onRegister = { url, username, password ->
+                        authenticate(true, url, username, password)
+                    },
+                    onSyncNow = { runSync(manual = true) },
+                    onSignOut = { scope.launch { sync.signOut() } },
+                )
+                showSettings -> SettingsScreen(
+                    themeSetting = themeSetting,
+                    syncConfigured = sync.configured,
+                    onBack = { showSettings = false },
+                    onOpenSync = {
+                        showSettings = false
+                        syncFromSettings = true
+                        showSync = true
+                        scope.launch { sync.refresh() }
+                    },
+                )
+                else -> {
+                    BackHandler(enabled = selecting || searchOpen) {
+                        if (selecting) exitSelection() else closeSearch()
+                    }
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            LibraryHeader(
+                                count = ready?.books?.size,
+                                sync = sync,
+                                importing = importing,
+                                onImport = { importLauncher.launch(BOOK_IMPORT_MIME_TYPES) },
+                                onOpenSync = {
+                                    syncFromSettings = false
+                                    showSync = true
+                                    scope.launch { sync.refresh() }
                                 },
-                                onDownloadBook = { book -> downloadBook(book) },
+                                onOpenSettings = { showSettings = true },
+                            )
+                            when (val current = state) {
+                                LibraryState.Loading -> LoadingState()
+                                is LibraryState.Failed -> ErrorState(
+                                    current.message,
+                                    onRetry = { reloadKey++ },
+                                )
+                                is LibraryState.Ready -> if (current.books.isEmpty()) {
+                                    EmptyState()
+                                } else {
+                                    val visible = filterAndSortBooks(
+                                        books = current.books,
+                                        query = query,
+                                        format = formatFilter,
+                                        sort = sortMode,
+                                    )
+                                    LibraryControls(
+                                        books = current.books,
+                                        query = query,
+                                        searchOpen = searchOpen,
+                                        formatFilter = formatFilter,
+                                        sortMode = sortMode,
+                                        view = viewMode,
+                                        selecting = selecting,
+                                        onQueryChange = { query = it },
+                                        onOpenSearch = { searchOpen = true },
+                                        onCloseSearch = { closeSearch() },
+                                        onSelectFormat = { formatFilter = it },
+                                        onSelectSort = {
+                                            sortMode = it
+                                            prefs.edit().putString("library_sort", it.key).apply()
+                                        },
+                                        onSelectView = {
+                                            viewMode = it
+                                            prefs.edit().putString("library_view", it.key).apply()
+                                        },
+                                        onEnterSelect = {
+                                            selecting = true
+                                            selected = emptySet()
+                                        },
+                                    )
+                                    if (visible.isEmpty()) {
+                                        NoMatchesState(
+                                            query = query,
+                                            onClearFilters = {
+                                                query = ""
+                                                formatFilter = "all"
+                                                searchOpen = false
+                                                focusManager.clearFocus()
+                                            },
+                                        )
+                                    } else {
+                                        val bottomPadding = if (selecting) 140.dp else 28.dp
+                                        val hero = if (
+                                            !selecting &&
+                                            viewMode == LibraryView.Grid &&
+                                            formatFilter == "all" &&
+                                            query.isBlank()
+                                        ) {
+                                            continueList.firstOrNull()
+                                        } else {
+                                            null
+                                        }
+                                        val onClickBook: (Book) -> Unit = { book ->
+                                            if (selecting) {
+                                                selected = if (book.hash in selected) {
+                                                    selected - book.hash
+                                                } else {
+                                                    selected + book.hash
+                                                }
+                                            } else {
+                                                detailHash = book.hash
+                                            }
+                                        }
+                                        val onLongClickBook: (Book) -> Unit = { book ->
+                                            selecting = true
+                                            selected = selected + book.hash
+                                        }
+                                        if (viewMode == LibraryView.List) {
+                                            LibraryList(
+                                                books = visible,
+                                                progress = current.progress,
+                                                covers = covers,
+                                                downloading = downloading,
+                                                selecting = selecting,
+                                                selected = selected,
+                                                bottomPadding = bottomPadding,
+                                                onClickBook = onClickBook,
+                                                onLongClickBook = onLongClickBook,
+                                                onDownloadBook = { book -> downloadBook(book) },
+                                            )
+                                        } else {
+                                            LibraryGrid(
+                                                books = visible,
+                                                progress = current.progress,
+                                                covers = covers,
+                                                downloading = downloading,
+                                                selecting = selecting,
+                                                selected = selected,
+                                                hero = hero,
+                                                heroProgress = hero?.let { current.progress[it.hash] },
+                                                bottomPadding = bottomPadding,
+                                                onResumeHero = { book -> openOrDownload(book) },
+                                                onClickBook = onClickBook,
+                                                onLongClickBook = onLongClickBook,
+                                                onDownloadBook = { book -> downloadBook(book) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        val selectionReady = state as? LibraryState.Ready
+                        if (selecting && selectionReady != null && selectionReady.books.isNotEmpty()) {
+                            val visibleNow = filterAndSortBooks(
+                                books = selectionReady.books,
+                                query = query,
+                                format = formatFilter,
+                                sort = sortMode,
+                            )
+                            val visibleHashes = visibleNow.map { it.hash }.toSet()
+                            val allVisibleSelected =
+                                visibleNow.isNotEmpty() && visibleNow.all { it.hash in selected }
+                            val selectedBooks = selectionReady.books.filter { it.hash in selected }
+                            val shareable = selectedBooks.filter { it.downloaded }
+                            SelectionBar(
+                                count = selected.size,
+                                hasVisible = visibleNow.isNotEmpty(),
+                                allVisibleSelected = allVisibleSelected,
+                                shareReady = shareable.isNotEmpty(),
+                                onToggleAll = {
+                                    selected = if (allVisibleSelected) {
+                                        selected - visibleHashes
+                                    } else {
+                                        selected + visibleHashes
+                                    }
+                                },
+                                onShare = {
+                                    if (shareable.isEmpty()) {
+                                        notify("Download the selected books first to share them.")
+                                    } else {
+                                        val error = shareBooks(context, shareable)
+                                        if (error != null) notify(error)
+                                    }
+                                },
+                                onDelete = { showBulkDelete = true },
+                                onCancel = { exitSelection() },
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
                             )
                         }
+                    }
+
+                    val sheetBook = detailBook
+                    if (sheetBook != null) {
+                        BookDetailsSheet(
+                            book = sheetBook,
+                            progress = ready?.progress?.get(sheetBook.hash),
+                            covers = covers,
+                            downloading = sheetBook.hash in downloading,
+                            onDismiss = { detailHash = null },
+                            onRead = { openOrDownload(sheetBook) },
+                            onDownload = { downloadBook(sheetBook, openWhenDone = true) },
+                            onShare = {
+                                val error = shareBooks(context, listOf(sheetBook))
+                                if (error != null) notify(error)
+                            },
+                            onRemove = { removeTarget = sheetBook },
+                        )
+                    }
+                    val target = removeTarget
+                    if (target != null) {
+                        RemoveBookDialog(
+                            book = target,
+                            onDismiss = { removeTarget = null },
+                            onConfirm = {
+                                removeTarget = null
+                                removeSingle(target)
+                            },
+                        )
+                    }
+                    if (showBulkDelete) {
+                        DeleteBooksDialog(
+                            count = selected.size,
+                            busy = bulkBusy,
+                            onDismiss = { if (!bulkBusy) showBulkDelete = false },
+                            onConfirm = { removeSelected() },
+                        )
                     }
                 }
             }
@@ -332,12 +665,13 @@ private fun LibraryHeader(
     importing: Boolean,
     onImport: () -> Unit,
     onOpenSync: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     val colors = Stillwater.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 10.dp),
+            .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
@@ -346,6 +680,7 @@ private fun LibraryHeader(
                 style = StillwaterType.title,
                 color = colors.ink,
                 maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             )
             if (count != null) {
                 Text(
@@ -359,6 +694,10 @@ private fun LibraryHeader(
         ImportPill(importing = importing, onClick = onImport)
         Spacer(Modifier.width(8.dp))
         SyncPill(sync = sync, onClick = onOpenSync)
+        Spacer(Modifier.width(2.dp))
+        GlyphButton(contentDescription = "Settings", onClick = onOpenSettings) {
+            SlidersGlyph(color = colors.ink2, modifier = Modifier.size(18.dp))
+        }
     }
 }
 
@@ -543,25 +882,181 @@ private fun LibraryGrid(
     progress: Map<String, Progress>,
     covers: CoverCache,
     downloading: Set<String>,
+    selecting: Boolean,
+    selected: Set<String>,
+    hero: Book?,
+    heroProgress: Progress?,
+    bottomPadding: Dp,
+    onResumeHero: (Book) -> Unit,
     onClickBook: (Book) -> Unit,
+    onLongClickBook: (Book) -> Unit,
     onDownloadBook: (Book) -> Unit,
 ) {
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 100.dp),
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomPadding),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        items(items = books, key = { it.hash }) { book ->
+        if (hero != null && heroProgress != null) {
+            item(key = "continue-hero", span = { GridItemSpan(maxLineSpan) }) {
+                ContinueHero(
+                    book = hero,
+                    progress = heroProgress,
+                    covers = covers,
+                    downloading = hero.hash in downloading,
+                    onResume = { onResumeHero(hero) },
+                )
+            }
+        }
+        gridItems(items = books, key = { it.hash }) { book ->
             BookCard(
                 book = book,
                 progress = progress[book.hash],
                 covers = covers,
                 downloading = book.hash in downloading,
+                selecting = selecting,
+                selected = book.hash in selected,
                 onClick = { onClickBook(book) },
+                onLongClick = { onLongClickBook(book) },
                 onDownload = { onDownloadBook(book) },
             )
         }
     }
+}
+
+@Composable
+private fun LibraryList(
+    books: List<Book>,
+    progress: Map<String, Progress>,
+    covers: CoverCache,
+    downloading: Set<String>,
+    selecting: Boolean,
+    selected: Set<String>,
+    bottomPadding: Dp,
+    onClickBook: (Book) -> Unit,
+    onLongClickBook: (Book) -> Unit,
+    onDownloadBook: (Book) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        listItems(items = books, key = { it.hash }) { book ->
+            BookRow(
+                book = book,
+                progress = progress[book.hash],
+                covers = covers,
+                downloading = book.hash in downloading,
+                selecting = selecting,
+                selected = book.hash in selected,
+                onClick = { onClickBook(book) },
+                onLongClick = { onLongClickBook(book) },
+                onDownload = { onDownloadBook(book) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun RemoveBookDialog(book: Book, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    val colors = Stillwater.colors
+    val onDanger = if (colors.isDark) Color(0xFF1B0D0B) else Color.White
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(22.dp),
+        containerColor = colors.surface,
+        titleContentColor = colors.ink,
+        textContentColor = colors.ink2,
+        title = { Text(text = "Remove from library?", style = StillwaterType.section) },
+        text = {
+            Text(
+                text = "“${bookTitle(book)}” will be removed from your library and synced devices. " +
+                    "Files you imported on a computer aren't touched.",
+                style = StillwaterType.body,
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.danger,
+                    contentColor = onDanger,
+                ),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+            ) {
+                Text(text = "Remove", style = StillwaterType.button)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "Cancel", style = StillwaterType.button, color = colors.ink2)
+            }
+        },
+    )
+}
+
+@Composable
+private fun DeleteBooksDialog(count: Int, busy: Boolean, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    val colors = Stillwater.colors
+    val onDanger = if (colors.isDark) Color(0xFF1B0D0B) else Color.White
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(22.dp),
+        containerColor = colors.surface,
+        titleContentColor = colors.ink,
+        textContentColor = colors.ink2,
+        title = {
+            Text(
+                text = if (count == 1) "Delete book?" else "Delete $count books?",
+                style = StillwaterType.section,
+            )
+        },
+        text = {
+            Text(
+                text = "Removed from your library and synced devices. " +
+                    "Files you imported on a computer aren't touched.",
+                style = StillwaterType.body,
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                enabled = !busy && count > 0,
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.danger,
+                    contentColor = onDanger,
+                    disabledContainerColor = colors.danger.copy(alpha = 0.5f),
+                    disabledContentColor = onDanger,
+                ),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        color = onDanger,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(
+                    text = when {
+                        busy -> "Deleting…"
+                        count == 1 -> "Delete book"
+                        else -> "Delete $count books"
+                    },
+                    style = StillwaterType.button,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !busy) {
+                Text(text = "Cancel", style = StillwaterType.button, color = colors.ink2)
+            }
+        },
+    )
 }

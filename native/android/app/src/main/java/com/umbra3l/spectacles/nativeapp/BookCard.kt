@@ -2,12 +2,16 @@ package com.umbra3l.spectacles.nativeapp
 
 import android.graphics.BitmapFactory
 import android.util.Base64
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -16,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,6 +42,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -85,96 +91,255 @@ private fun decodePreview(dataUrl: String): ImageBitmap? {
     }
 }
 
+/** Cover preview with the shared generated fallback; used by grid, list, hero and details. */
+@Composable
+fun CoverArt(
+    book: Book,
+    covers: CoverCache,
+    modifier: Modifier = Modifier,
+    shape: RoundedCornerShape = RoundedCornerShape(10.dp),
+    elevated: Boolean = true,
+) {
+    val colors = Stillwater.colors
+    val title = bookTitle(book)
+    val cloudOnly = !book.downloaded
+    val image = if (cloudOnly) null else covers.get(book.hash)
+    if (!cloudOnly) {
+        LaunchedEffect(book.hash, book.downloaded) { covers.load(book.hash) }
+    }
+    Box(
+        modifier = modifier
+            .then(
+                if (elevated) {
+                    Modifier.shadow(
+                        elevation = 8.dp,
+                        shape = shape,
+                        clip = false,
+                        ambientColor = colors.coverShadow,
+                        spotColor = colors.coverShadow,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .clip(shape)
+            .background(colors.raised),
+    ) {
+        if (image != null) {
+            Image(
+                bitmap = image,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            FallbackCover(title = title, format = book.format)
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BookCard(
     book: Book,
     progress: Progress?,
     covers: CoverCache,
     downloading: Boolean,
+    selecting: Boolean,
+    selected: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
     onDownload: () -> Unit,
 ) {
     val colors = Stillwater.colors
     val title = bookTitle(book)
-    val coverShape = RoundedCornerShape(10.dp)
     val cloudOnly = !book.downloaded
-    val image = if (cloudOnly) null else covers.get(book.hash)
-    if (!cloudOnly) {
-        LaunchedEffect(book.hash, book.downloaded) { covers.load(book.hash) }
-    }
+    val isSelected = selecting && selected
+    val shape = RoundedCornerShape(12.dp)
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
+            .clip(shape)
+            .then(if (isSelected) Modifier.background(colors.accentSoft) else Modifier)
+            .then(if (isSelected) Modifier.border(2.dp, colors.accent, shape) else Modifier)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+                role = Role.Button,
+                onClickLabel = when {
+                    selecting && isSelected -> "Deselect"
+                    selecting -> "Select"
+                    else -> "Book details"
+                },
+                onLongClickLabel = "Select",
+            )
+            .padding(3.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(2f / 3f)
-                .shadow(
-                    elevation = 8.dp,
-                    shape = coverShape,
-                    clip = false,
-                    ambientColor = colors.coverShadow,
-                    spotColor = colors.coverShadow,
-                )
-                .clip(coverShape)
-                .background(colors.raised),
-        ) {
-            if (image != null) {
-                Image(
-                    bitmap = image,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(2f / 3f),
+            ) {
+                CoverArt(
+                    book = book,
+                    covers = covers,
                     modifier = Modifier.fillMaxSize(),
+                    shape = RoundedCornerShape(10.dp),
                 )
-            } else {
-                FallbackCover(title = title, format = book.format)
+                if (cloudOnly) {
+                    DownloadBadge(
+                        title = title,
+                        busy = downloading,
+                        onClick = onDownload,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp),
+                    )
+                }
+                if (selecting) {
+                    SelectBadge(
+                        checked = isSelected,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp),
+                    )
+                }
             }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = title,
+                style = StillwaterType.bookTitle,
+                color = colors.ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "${formatName(book.format)} · ${formatBytes(book.size)}",
+                style = StillwaterType.meta,
+                color = colors.ink2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (progress != null && progress.percent > 0.0) {
+                Spacer(Modifier.height(6.dp))
+                ReadingProgress(progress.percent)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun BookRow(
+    book: Book,
+    progress: Progress?,
+    covers: CoverCache,
+    downloading: Boolean,
+    selecting: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onDownload: () -> Unit,
+) {
+    val colors = Stillwater.colors
+    val title = bookTitle(book)
+    val cloudOnly = !book.downloaded
+    val isSelected = selecting && selected
+    val shape = RoundedCornerShape(14.dp)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(if (isSelected) colors.accentSoft else colors.surface)
+            .border(if (isSelected) 2.dp else 1.dp, if (isSelected) colors.accent else colors.line, shape)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+                role = Role.Button,
+                onClickLabel = when {
+                    selecting && isSelected -> "Deselect"
+                    selecting -> "Select"
+                    else -> "Book details"
+                },
+                onLongClickLabel = "Select",
+            )
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(modifier = Modifier.width(46.dp).aspectRatio(2f / 3f)) {
+            CoverArt(
+                book = book,
+                covers = covers,
+                modifier = Modifier.fillMaxSize(),
+                shape = RoundedCornerShape(6.dp),
+                elevated = false,
+            )
             if (cloudOnly) {
                 DownloadBadge(
                     title = title,
                     busy = downloading,
                     onClick = onDownload,
+                    size = 22.dp,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(6.dp),
+                        .padding(2.dp),
+                )
+            }
+            if (selecting) {
+                SelectBadge(
+                    checked = isSelected,
+                    size = 20.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(2.dp),
                 )
             }
         }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = title,
-            style = StillwaterType.bookTitle,
-            color = colors.ink,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = "${formatName(book.format)} · ${formatBytes(book.size)}",
-            style = StillwaterType.meta,
-            color = colors.ink2,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (progress != null && progress.percent > 0.0) {
-            Spacer(Modifier.height(6.dp))
-            ReadingProgress(progress.percent)
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = StillwaterType.bookTitle,
+                color = colors.ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "${formatName(book.format)} · ${formatBytes(book.size)}",
+                style = StillwaterType.meta,
+                color = colors.ink2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (progress != null && progress.percent > 0.0) {
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ReadingProgress(percent = progress.percent, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "${percentLabel(progress.percent)} read",
+                        style = StillwaterType.meta,
+                        color = colors.ink2,
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun ReadingProgress(percent: Double) {
+fun ReadingProgress(percent: Double, modifier: Modifier = Modifier, height: Dp = 3.dp) {
     val colors = Stillwater.colors
     val fraction = percent.coerceIn(0.0, 1.0).toFloat()
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .height(3.dp)
+            .height(height)
             .clip(RoundedCornerShape(2.dp))
             .background(colors.sunken),
     ) {
@@ -185,6 +350,24 @@ private fun ReadingProgress(percent: Double) {
                 .clip(RoundedCornerShape(2.dp))
                 .background(colors.accent),
         )
+    }
+}
+
+/** Selection checkbox drawn over a cover's top-left corner. */
+@Composable
+fun SelectBadge(checked: Boolean, modifier: Modifier = Modifier, size: Dp = 24.dp) {
+    val colors = Stillwater.colors
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(if (checked) colors.accent else colors.raised.copy(alpha = 0.92f))
+            .border(1.5.dp, if (checked) colors.accent else colors.ink3, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (checked) {
+            CheckGlyph(color = colors.onAccent, modifier = Modifier.size(size * 0.6f))
+        }
     }
 }
 
@@ -236,11 +419,12 @@ private fun DownloadBadge(
     busy: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    size: Dp = 30.dp,
 ) {
     val colors = Stillwater.colors
     Box(
         modifier = modifier
-            .size(30.dp)
+            .size(size)
             .clip(CircleShape)
             .background(colors.raised.copy(alpha = 0.94f))
             .clickable(enabled = !busy, role = Role.Button, onClick = onClick)
@@ -253,10 +437,10 @@ private fun DownloadBadge(
             CircularProgressIndicator(
                 color = colors.accent,
                 strokeWidth = 2.dp,
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(size * 0.46f),
             )
         } else {
-            DownloadGlyph(color = colors.accent, modifier = Modifier.size(16.dp))
+            DownloadGlyph(color = colors.accent, modifier = Modifier.size(size * 0.53f))
         }
     }
 }

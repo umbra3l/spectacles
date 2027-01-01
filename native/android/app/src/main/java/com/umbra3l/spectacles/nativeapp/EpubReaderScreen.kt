@@ -13,7 +13,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -69,7 +68,7 @@ private data class EpubStart(val locator: String?, val percent: Double)
 @Composable
 fun EpubReaderScreen(book: Book, core: CoreHolder, onBack: () -> Unit) {
     val colors = Stillwater.colors
-    val theme = if (isSystemInDarkTheme()) "dark" else "light"
+    val theme = if (colors.isDark) "dark" else "light"
     var reloadKey by remember { mutableIntStateOf(0) }
     var start by remember(book.hash, reloadKey) { mutableStateOf<EpubStart?>(null) }
 
@@ -131,7 +130,7 @@ private fun EpubReaderSession(
     val writer = remember {
         EpubProgressWriter(core, book.hash, cfiLocator(restored.first ?: "", restored.second))
     }
-    val configJson = remember {
+    val configJson = remember(theme) {
         JSONObject()
             .put("bookUrl", EpubBookUrl)
             .put("locator", start.locator ?: JSONObject.NULL)
