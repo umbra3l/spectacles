@@ -6,6 +6,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// CI passes the workflow run number so every preview APK has a monotonic
+// versionCode/versionName and screenshots can identify the exact build.
+val buildNumber = System.getenv("SPECTACLES_BUILD_NUMBER")?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+
 android {
     // "native" is a Java keyword, so AGP rejects it as a namespace/R package.
     // The install identity (applicationId) keeps the requested app id.
@@ -18,8 +22,8 @@ android {
         applicationId = "com.umbra3l.spectacles.native"
         minSdk = 24
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0-native"
+        versionCode = 1000 + buildNumber
+        versionName = "0.1.0-native.$buildNumber"
         ndk {
             abiFilters += "arm64-v8a"
         }
