@@ -7,7 +7,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 
-/** Document-picker filters; markdown books usually report text/* or octet-stream. */
+// Document-picker filters; markdown books usually report text types or octet-stream.
 val BOOK_IMPORT_MIME_TYPES = arrayOf(
     "application/pdf",
     "application/epub+zip",
