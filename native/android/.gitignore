@@ -1,0 +1,10 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+.idea/
+*.iml
+
+# Generated at build time by CI (UniFFI bindings + Rust cdylib for Android).
+app/src/main/java/com/umbra3l/spectacles/core/
+app/src/main/jniLibs/
