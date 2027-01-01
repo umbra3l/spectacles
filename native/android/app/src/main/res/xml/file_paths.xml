@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Native books live at <dataDir>/books/<uuid>/<name>, which no other root
+         covers. The provider is not exported and URIs are only handed out with
+         per-intent read grants, so the device root is safe here. -->
+    <root-path name="books_root" path="." />
+</paths>
