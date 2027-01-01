@@ -813,7 +813,7 @@ async fn handle_book_delete(
             );
         }
     };
-    let now = now_unix();
+    let now = now_unix_ms();
     let result = if existing.is_some() {
         conn.execute(
             "UPDATE books SET deleted_at = ?1 WHERE user_id = ?2 AND hash = ?3",
@@ -859,6 +859,12 @@ fn apply_sync(
         |row| row.get(0),
     )?;
 
+    let mut rejected_progress: Vec<String> = Vec::new();
+    let mut rejected_annotations: Vec<String> = Vec::new();
+    let mut rejected_bookmarks: Vec<String> = Vec::new();
+    let mut rejected_collections: Vec<String> = Vec::new();
+    let mut rejected_collection_books: Vec<(String, String)> = Vec::new();
+
     for row in &body.progress {
         let existing: Option<i64> = tx
             .query_row(
@@ -867,7 +873,7 @@ fn apply_sync(
                 |r| r.get(0),
             )
             .optional()?;
-        if existing.is_none_or(|updated_at| row.updated_at >= updated_at) {
+        if existing.is_none_or(|updated_at| row.updated_at > updated_at) {
             tx.execute(
                 "INSERT INTO progress (user_id, hash, locator, percent, updated_at, server_seq)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -886,6 +892,8 @@ fn apply_sync(
                 ],
             )?;
             next_seq += 1;
+        } else {
+            rejected_progress.push(row.hash.clone());
         }
     }
 
@@ -897,7 +905,7 @@ fn apply_sync(
                 |r| r.get(0),
             )
             .optional()?;
-        if existing.is_none_or(|updated_at| row.updated_at >= updated_at) {
+        if existing.is_none_or(|updated_at| row.updated_at > updated_at) {
             tx.execute(
                 "INSERT INTO annotations
                      (user_id, id, hash, locator, quote, note, created_at, updated_at, deleted_at, server_seq)
@@ -925,6 +933,8 @@ fn apply_sync(
                 ],
             )?;
             next_seq += 1;
+        } else {
+            rejected_annotations.push(row.id.clone());
         }
     }
 
@@ -936,7 +946,7 @@ fn apply_sync(
                 |r| r.get(0),
             )
             .optional()?;
-        if existing.is_none_or(|updated_at| row.updated_at >= updated_at) {
+        if existing.is_none_or(|updated_at| row.updated_at > updated_at) {
             tx.execute(
                 "INSERT INTO bookmarks
                      (user_id, id, hash, locator, label, created_at, updated_at, deleted_at, server_seq)
@@ -962,6 +972,8 @@ fn apply_sync(
                 ],
             )?;
             next_seq += 1;
+        } else {
+            rejected_bookmarks.push(row.id.clone());
         }
     }
 
@@ -973,7 +985,7 @@ fn apply_sync(
                 |r| r.get(0),
             )
             .optional()?;
-        if existing.is_none_or(|updated_at| row.updated_at >= updated_at) {
+        if existing.is_none_or(|updated_at| row.updated_at > updated_at) {
             tx.execute(
                 "INSERT INTO collections
                      (user_id, id, name, parent_id, created_at, updated_at, deleted_at, server_seq)
@@ -997,6 +1009,8 @@ fn apply_sync(
                 ],
             )?;
             next_seq += 1;
+        } else {
+            rejected_collections.push(row.id.clone());
         }
     }
 
@@ -1009,7 +1023,7 @@ fn apply_sync(
                 |r| r.get(0),
             )
             .optional()?;
-        if existing.is_none_or(|updated_at| row.updated_at >= updated_at) {
+        if existing.is_none_or(|updated_at| row.updated_at > updated_at) {
             tx.execute(
                 "INSERT INTO collection_books
                      (user_id, collection_id, hash, created_at, updated_at, deleted_at, server_seq)
@@ -1030,6 +1044,8 @@ fn apply_sync(
                 ],
             )?;
             next_seq += 1;
+        } else {
+            rejected_collection_books.push((row.collection_id.clone(), row.hash.clone()));
         }
     }
 
@@ -1046,7 +1062,7 @@ fn apply_sync(
         body.cursor.max(0)
     };
 
-    let progress = {
+    let mut progress = {
         let mut statement = tx.prepare(
             "SELECT hash, locator, percent, updated_at FROM progress
              WHERE user_id = ?1 AND server_seq > ?2 ORDER BY server_seq ASC",
@@ -1066,7 +1082,7 @@ fn apply_sync(
         out
     };
 
-    let annotations = {
+    let mut annotations = {
         let mut statement = tx.prepare(
             "SELECT id, hash, locator, quote, note, created_at, updated_at, deleted_at
              FROM annotations WHERE user_id = ?1 AND server_seq > ?2 ORDER BY server_seq ASC",
@@ -1090,7 +1106,7 @@ fn apply_sync(
         out
     };
 
-    let bookmarks = {
+    let mut bookmarks = {
         let mut statement = tx.prepare(
             "SELECT id, hash, locator, label, created_at, updated_at, deleted_at
              FROM bookmarks WHERE user_id = ?1 AND server_seq > ?2 ORDER BY server_seq ASC",
@@ -1113,7 +1129,7 @@ fn apply_sync(
         out
     };
 
-    let collections = {
+    let mut collections = {
         let mut statement = tx.prepare(
             "SELECT id, name, parent_id, created_at, updated_at, deleted_at
              FROM collections WHERE user_id = ?1 AND server_seq > ?2 ORDER BY server_seq ASC",
@@ -1135,7 +1151,7 @@ fn apply_sync(
         out
     };
 
-    let collection_books = {
+    let mut collection_books = {
         let mut statement = tx.prepare(
             "SELECT collection_id, hash, created_at, updated_at, deleted_at
              FROM collection_books WHERE user_id = ?1 AND server_seq > ?2 ORDER BY server_seq ASC",
@@ -1155,6 +1171,112 @@ fn apply_sync(
         }
         out
     };
+
+    // A rejected push means the stored row is newer or equal: echo it back so the
+    // pushing device can settle on the authoritative value and clear its dirty flag.
+    for hash in rejected_progress {
+        if progress.iter().any(|row| row.hash == hash) {
+            continue;
+        }
+        progress.push(tx.query_row(
+            "SELECT hash, locator, percent, updated_at FROM progress
+             WHERE user_id = ?1 AND hash = ?2",
+            params![user_id, hash],
+            |row| {
+                Ok(SyncProgressRow {
+                    hash: row.get(0)?,
+                    locator: row.get(1)?,
+                    percent: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            },
+        )?);
+    }
+    for id in rejected_annotations {
+        if annotations.iter().any(|row| row.id == id) {
+            continue;
+        }
+        annotations.push(tx.query_row(
+            "SELECT id, hash, locator, quote, note, created_at, updated_at, deleted_at
+             FROM annotations WHERE user_id = ?1 AND id = ?2",
+            params![user_id, id],
+            |row| {
+                Ok(SyncAnnotationRow {
+                    id: row.get(0)?,
+                    hash: row.get(1)?,
+                    locator: row.get(2)?,
+                    quote: row.get(3)?,
+                    note: row.get(4)?,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                    deleted_at: row.get(7)?,
+                })
+            },
+        )?);
+    }
+    for id in rejected_bookmarks {
+        if bookmarks.iter().any(|row| row.id == id) {
+            continue;
+        }
+        bookmarks.push(tx.query_row(
+            "SELECT id, hash, locator, label, created_at, updated_at, deleted_at
+             FROM bookmarks WHERE user_id = ?1 AND id = ?2",
+            params![user_id, id],
+            |row| {
+                Ok(SyncBookmarkRow {
+                    id: row.get(0)?,
+                    hash: row.get(1)?,
+                    locator: row.get(2)?,
+                    label: row.get(3)?,
+                    created_at: row.get(4)?,
+                    updated_at: row.get(5)?,
+                    deleted_at: row.get(6)?,
+                })
+            },
+        )?);
+    }
+    for id in rejected_collections {
+        if collections.iter().any(|row| row.id == id) {
+            continue;
+        }
+        collections.push(tx.query_row(
+            "SELECT id, name, parent_id, created_at, updated_at, deleted_at
+             FROM collections WHERE user_id = ?1 AND id = ?2",
+            params![user_id, id],
+            |row| {
+                Ok(SyncCollectionRow {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    parent_id: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    deleted_at: row.get(5)?,
+                })
+            },
+        )?);
+    }
+    for (collection_id, hash) in rejected_collection_books {
+        if collection_books
+            .iter()
+            .any(|row| row.collection_id == collection_id && row.hash == hash)
+        {
+            continue;
+        }
+        collection_books.push(tx.query_row(
+            "SELECT collection_id, hash, created_at, updated_at, deleted_at
+             FROM collection_books WHERE user_id = ?1 AND collection_id = ?2 AND hash = ?3",
+            params![user_id, collection_id, hash],
+            |row| {
+                Ok(SyncCollectionBookRow {
+                    collection_id: row.get(0)?,
+                    hash: row.get(1)?,
+                    created_at: row.get(2)?,
+                    updated_at: row.get(3)?,
+                    deleted_at: row.get(4)?,
+                })
+            },
+        )?);
+    }
 
     tx.commit()?;
     Ok(SyncResponseBody {
@@ -1501,5 +1623,13 @@ fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Book tombstones share the client's millisecond `added_at` scale.
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or(0)
 }

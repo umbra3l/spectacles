@@ -8,13 +8,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::import::{now_unix_ms, remove_owned_copy};
 use crate::store::{
-    LibraryStore, SyncAnnotationRow, SyncBookmarkRow, SyncCollectionBookRow, SyncCollectionRow,
-    SyncProgressRow,
+    LibraryStore, StoredBook, SyncAnnotationRow, SyncBookmarkRow, SyncCollectionBookRow,
+    SyncCollectionRow, SyncProgressRow,
 };
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 const BOOK_TIMEOUT: Duration = Duration::from_secs(600);
+const SUPPORTED_FORMATS: [&str; 4] = ["epub", "pdf", "markdown", "txt"];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +37,8 @@ pub struct SyncSummary {
     pub pending: usize,
     pub books_uploaded: usize,
     pub books_downloaded: usize,
+    /// Cloud rows added to the library for remote books not present on this device.
+    pub books_listed: usize,
     pub books_removed: usize,
 }
 
@@ -92,6 +96,8 @@ struct RemoteBook {
     #[serde(default)]
     format: String,
     #[serde(default)]
+    size: u64,
+    #[serde(default)]
     deleted_at: Option<i64>,
 }
 
@@ -104,7 +110,7 @@ struct BooksResponse {
 #[derive(Debug, Default)]
 struct BookSyncOutcome {
     uploaded: usize,
-    downloaded: usize,
+    listed: usize,
     removed: usize,
 }
 
@@ -322,9 +328,52 @@ pub fn sync_now(db_path: &Path, books_dir: &Path) -> Result<SyncSummary, String>
         last_sync_at: now,
         pending,
         books_uploaded: books.uploaded,
-        books_downloaded: books.downloaded,
+        books_downloaded: 0,
+        books_listed: books.listed,
         books_removed: books.removed,
     })
+}
+
+/// Download one cloud-listed book on demand into this device's library.
+pub fn download_remote_book(
+    db_path: &Path,
+    books_dir: &Path,
+    hash: &str,
+) -> Result<StoredBook, String> {
+    if !crate::preview::is_valid_hash(hash) {
+        return Err("invalid book hash".to_string());
+    }
+    let mut store = LibraryStore::open(db_path).map_err(|error| error.to_string())?;
+    let state = store
+        .sync_state()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    if state.server_url.is_empty() || state.token.is_empty() {
+        return Err("Set up sync in Settings before downloading books.".to_string());
+    }
+    let base = normalize_server_url(&state.server_url)?;
+    let remote: BooksResponse = get_json(&format!("{base}/api/v1/books"), &state.token)?;
+    let Some(entry) = remote
+        .books
+        .into_iter()
+        .find(|book| book.hash == hash && book.deleted_at.is_none())
+    else {
+        return Err("Book is no longer available on the server.".to_string());
+    };
+    if !SUPPORTED_FORMATS.contains(&entry.format.as_str()) {
+        return Err("This book's format cannot be downloaded.".to_string());
+    }
+    let downloaded = download_book(&base, &state.token, &entry, books_dir)?;
+    let path = downloaded.path.to_string_lossy().into_owned();
+    // Inserting first marks the new row downloaded; for an existing cloud row the
+    // insert is ignored and mark_book_downloaded points it at the file.
+    store
+        .add_synced_book(hash, &path, &entry.format, downloaded.size, now_unix_ms())
+        .map_err(|error| error.to_string())?;
+    store
+        .mark_book_downloaded(hash, &path, downloaded.size)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Could not save the downloaded book.".to_string())
 }
 
 fn sync_books(
@@ -336,10 +385,14 @@ fn sync_books(
     let mut outcome = BookSyncOutcome::default();
 
     // 1. Push local removals as server tombstones.
-    for (hash, _) in store
+    let pending_tombstones = store
         .pending_book_tombstones()
-        .map_err(|error| error.to_string())?
-    {
+        .map_err(|error| error.to_string())?;
+    let tombstoned: HashSet<String> = pending_tombstones
+        .iter()
+        .map(|(hash, _)| hash.clone())
+        .collect();
+    for (hash, _) in pending_tombstones {
         delete_remote_book(base, token, &hash)?;
         store
             .clear_book_tombstone(&hash)
@@ -363,6 +416,7 @@ fn sync_books(
                 .remove_book_from_remote(&book.hash)
                 .map_err(|error| error.to_string())?
         {
+            remove_owned_copy(books_dir, &book.path);
             outcome.removed += 1;
         }
     }
@@ -370,6 +424,10 @@ fn sync_books(
     // 4. Upload local books the server does not have (or that were re-imported after
     //    a remote tombstone).
     for book in store.list_books().map_err(|error| error.to_string())? {
+        if !book.downloaded || book.path.is_empty() {
+            // Cloud-only row: no file on this device yet.
+            continue;
+        }
         let should_upload = match remote_by_hash.get(&book.hash) {
             None => true,
             Some(entry) => entry
@@ -392,33 +450,30 @@ fn sync_books(
         outcome.uploaded += 1;
     }
 
-    // 5. Download live remote books that are not in this device's library yet.
+    // 5. List live remote books that are not in this device's library yet as
+    //    cloud-only rows; files are fetched on demand via `download_remote_book`.
     let local_hashes: HashSet<String> = store
         .list_books()
         .map_err(|error| error.to_string())?
         .into_iter()
         .map(|book| book.hash)
         .collect();
+    let now = now_unix_ms();
     for entry in remote_by_hash.values() {
-        if entry.deleted_at.is_some() || local_hashes.contains(&entry.hash) {
+        if entry.deleted_at.is_some()
+            || local_hashes.contains(&entry.hash)
+            || tombstoned.contains(&entry.hash)
+        {
             continue;
         }
-        if !matches!(entry.format.as_str(), "epub" | "pdf" | "markdown" | "txt") {
+        if !SUPPORTED_FORMATS.contains(&entry.format.as_str()) {
             continue;
         }
-        let downloaded = download_book(base, token, entry, books_dir)?;
-        let path = downloaded.path.to_string_lossy().into_owned();
         if store
-            .add_synced_book(
-                &entry.hash,
-                &path,
-                &entry.format,
-                downloaded.size,
-                now_unix(),
-            )
+            .add_cloud_book(&entry.hash, &entry.format, entry.size, now)
             .map_err(|error| error.to_string())?
         {
-            outcome.downloaded += 1;
+            outcome.listed += 1;
         }
     }
 

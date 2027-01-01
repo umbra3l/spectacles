@@ -56,8 +56,16 @@ async fn import_files(
 async fn remove_book(state: State<'_, AppState>, hash: String) -> Result<bool, String> {
     let db_path = state.db_path.clone();
     let preview_dir = state.preview_dir.clone();
+    let books_dir = state.books_dir.clone();
     run_blocking(move || {
+        let book = store::LibraryStore::open(&db_path)
+            .map_err(|error| error.to_string())?
+            .get_book(&hash)
+            .map_err(|error| error.to_string())?;
         let removed = import::remove_book(&db_path, &hash)?;
+        if removed && let Some(book) = book {
+            import::remove_owned_copy(&books_dir, &book.path);
+        }
         preview::clear_preview(&preview_dir, &hash);
         Ok::<bool, String>(removed)
     })
@@ -82,7 +90,7 @@ async fn save_progress(
         if !preview::is_valid_hash(&hash) {
             return Err("invalid book hash".to_string());
         }
-        let updated_at = import::now_unix();
+        let updated_at = import::now_unix_ms();
         store::LibraryStore::open(&db_path)
             .map_err(|error| error.to_string())?
             .save_progress(&hash, &locator, percent, updated_at)
@@ -317,6 +325,13 @@ async fn sync_now(state: State<'_, AppState>) -> Result<sync::SyncSummary, Strin
 }
 
 #[tauri::command]
+async fn download_book(state: State<'_, AppState>, hash: String) -> Result<StoredBook, String> {
+    let db_path = state.db_path.clone();
+    let books_dir = state.books_dir.clone();
+    run_blocking(move || sync::download_remote_book(&db_path, &books_dir, &hash)).await
+}
+
+#[tauri::command]
 async fn ensure_preview(
     state: State<'_, AppState>,
     hash: String,
@@ -334,6 +349,7 @@ async fn ensure_preview(
         let Some(book) = book else {
             return Ok(None);
         };
+        import::ensure_downloaded(&book)?;
         let preview =
             preview::ensure_preview(&hash, Path::new(&book.path), book.format, &preview_dir)
                 .map_err(|error| error.to_string())?;
@@ -405,6 +421,7 @@ pub fn run() {
             sync_login,
             sync_logout,
             sync_now,
+            download_book,
             read_text,
             read_book_bytes,
             save_book_text,
@@ -412,4 +429,37 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_owned_copy_only_deletes_files_inside_books_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let books_dir = dir.path().join("books");
+        let owned = books_dir.join("uuid-1").join("note.md");
+        fs::create_dir_all(owned.parent().unwrap()).unwrap();
+        fs::write(&owned, b"owned").unwrap();
+        let direct = books_dir.join("direct.md");
+        fs::write(&direct, b"direct").unwrap();
+        let user_file = dir.path().join("Documents").join("user.md");
+        fs::create_dir_all(user_file.parent().unwrap()).unwrap();
+        fs::write(&user_file, b"user").unwrap();
+
+        import::remove_owned_copy(&books_dir, &user_file.to_string_lossy());
+        import::remove_owned_copy(&books_dir, &books_dir.to_string_lossy());
+        import::remove_owned_copy(&books_dir, &direct.to_string_lossy());
+        assert!(user_file.is_file(), "user-owned source file must stay");
+        assert!(books_dir.is_dir());
+        assert!(direct.is_file(), "files outside a per-book folder stay");
+
+        import::remove_owned_copy(&books_dir, &owned.to_string_lossy());
+        assert!(!owned.exists());
+        assert!(
+            !owned.parent().unwrap().exists(),
+            "empty per-book folder is removed"
+        );
+    }
 }

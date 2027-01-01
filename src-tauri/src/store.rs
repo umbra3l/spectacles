@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::library::{BookFormat, ScannedBook};
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const MAX_BOOKMARK_LOCATOR_BYTES: usize = 10_000;
 const MAX_BOOKMARK_LABEL_BYTES: usize = 500;
@@ -67,6 +67,8 @@ pub struct StoredBook {
     pub format: BookFormat,
     pub size: u64,
     pub added_at: i64,
+    /// False for a cloud-only row listed by sync; its file is fetched on demand.
+    pub downloaded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -377,6 +379,9 @@ impl LibraryStore {
                          PRIMARY KEY (collection_id, hash)
                      );",
                 )?,
+                6 => tx.execute_batch(
+                    "ALTER TABLE books ADD COLUMN downloaded INTEGER NOT NULL DEFAULT 1;",
+                )?,
                 _ => unreachable!("missing migration for schema version {version}"),
             }
             version += 1;
@@ -443,7 +448,7 @@ impl LibraryStore {
     /// All books, newest import first, then by hash for a stable order within one import.
     pub fn list_books(&self) -> Result<Vec<StoredBook>, StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT hash, path, format, size, added_at FROM books
+            "SELECT hash, path, format, size, added_at, downloaded FROM books
              ORDER BY added_at DESC, hash ASC",
         )?;
         let rows = statement.query_map([], |row| {
@@ -453,20 +458,23 @@ impl LibraryStore {
                 row.get::<_, String>(2)?,
                 row.get::<_, i64>(3)?,
                 row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)? != 0,
             ))
         })?;
         let mut books = Vec::new();
         for row in rows {
-            let (hash, path, format, size, added_at) = row?;
-            books.push(book_from_row(hash, path, format, size, added_at)?);
+            let (hash, path, format, size, added_at, downloaded) = row?;
+            books.push(book_from_row(
+                hash, path, format, size, added_at, downloaded,
+            )?);
         }
         Ok(books)
     }
 
     pub fn get_book(&self, hash: &str) -> Result<Option<StoredBook>, StoreError> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT hash, path, format, size, added_at FROM books WHERE hash = ?1")?;
+        let mut statement = self.conn.prepare(
+            "SELECT hash, path, format, size, added_at, downloaded FROM books WHERE hash = ?1",
+        )?;
         let mut rows = statement.query_map(params![hash], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -474,12 +482,15 @@ impl LibraryStore {
                 row.get::<_, String>(2)?,
                 row.get::<_, i64>(3)?,
                 row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)? != 0,
             ))
         })?;
         match rows.next() {
             Some(row) => {
-                let (hash, path, format, size, added_at) = row?;
-                Ok(Some(book_from_row(hash, path, format, size, added_at)?))
+                let (hash, path, format, size, added_at, downloaded) = row?;
+                Ok(Some(book_from_row(
+                    hash, path, format, size, added_at, downloaded,
+                )?))
             }
             None => Ok(None),
         }
@@ -569,12 +580,43 @@ impl LibraryStore {
         size: u64,
         added_at: i64,
     ) -> Result<bool, StoreError> {
+        self.insert_synced_book(hash, path, format, size, added_at, true)
+    }
+
+    /// Insert a cloud-only row listed by sync (no local file yet). Resets the sync
+    /// cursor so progress/annotations for it are pulled too.
+    pub fn add_cloud_book(
+        &mut self,
+        hash: &str,
+        format: &str,
+        size: u64,
+        added_at: i64,
+    ) -> Result<bool, StoreError> {
+        self.insert_synced_book(hash, "", format, size, added_at, false)
+    }
+
+    fn insert_synced_book(
+        &mut self,
+        hash: &str,
+        path: &str,
+        format: &str,
+        size: u64,
+        added_at: i64,
+        downloaded: bool,
+    ) -> Result<bool, StoreError> {
         let parsed = BookFormat::parse(format)
             .ok_or_else(|| StoreError::UnknownFormat(format.to_string()))?;
         let inserted = self.conn.execute(
-            "INSERT OR IGNORE INTO books (hash, path, format, size, added_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![hash, path, parsed.as_str(), size as i64, added_at],
+            "INSERT OR IGNORE INTO books (hash, path, format, size, added_at, downloaded)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                hash,
+                path,
+                parsed.as_str(),
+                size as i64,
+                added_at,
+                downloaded as i64
+            ],
         )?;
         if inserted > 0 {
             self.conn
@@ -583,6 +625,20 @@ impl LibraryStore {
                 .execute("UPDATE sync_state SET cursor = 0 WHERE id = 1", [])?;
         }
         Ok(inserted > 0)
+    }
+
+    /// Point a book row at its freshly downloaded file, keeping `added_at`.
+    pub fn mark_book_downloaded(
+        &mut self,
+        hash: &str,
+        path: &str,
+        size: u64,
+    ) -> Result<Option<StoredBook>, StoreError> {
+        self.conn.execute(
+            "UPDATE books SET downloaded = 1, path = ?2, size = ?3 WHERE hash = ?1",
+            params![hash, path, size as i64],
+        )?;
+        self.get_book(hash)
     }
 
     /// Local book removals waiting to be pushed to the sync server.
@@ -1055,21 +1111,23 @@ impl LibraryStore {
             "INSERT INTO books (hash, path, format, size, added_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![new_hash, path, format, size as i64, deleted_at],
         )?;
+        // The move itself is a mutation: bump updated_at so strict last-write-wins
+        // servers accept the rows under their new hash.
         tx.execute(
-            "UPDATE progress SET hash = ?1, dirty = 1 WHERE hash = ?2",
-            params![new_hash, old_hash],
+            "UPDATE progress SET hash = ?1, updated_at = ?3, dirty = 1 WHERE hash = ?2",
+            params![new_hash, old_hash, deleted_at],
         )?;
         tx.execute(
-            "UPDATE annotations SET hash = ?1, dirty = 1 WHERE hash = ?2",
-            params![new_hash, old_hash],
+            "UPDATE annotations SET hash = ?1, updated_at = ?3, dirty = 1 WHERE hash = ?2",
+            params![new_hash, old_hash, deleted_at],
         )?;
         tx.execute(
-            "UPDATE bookmarks SET hash = ?1, dirty = 1 WHERE hash = ?2",
-            params![new_hash, old_hash],
+            "UPDATE bookmarks SET hash = ?1, updated_at = ?3, dirty = 1 WHERE hash = ?2",
+            params![new_hash, old_hash, deleted_at],
         )?;
         tx.execute(
-            "UPDATE collection_books SET hash = ?1, dirty = 1 WHERE hash = ?2",
-            params![new_hash, old_hash],
+            "UPDATE collection_books SET hash = ?1, updated_at = ?3, dirty = 1 WHERE hash = ?2",
+            params![new_hash, old_hash, deleted_at],
         )?;
         tx.execute(
             "INSERT INTO book_tombstones (hash, deleted_at) VALUES (?1, ?2)
@@ -1613,6 +1671,7 @@ fn book_from_row(
     format: String,
     size: i64,
     added_at: i64,
+    downloaded: bool,
 ) -> Result<StoredBook, StoreError> {
     let parsed = BookFormat::parse(&format).ok_or(StoreError::UnknownFormat(format))?;
     Ok(StoredBook {
@@ -1621,6 +1680,7 @@ fn book_from_row(
         format: parsed,
         size: size as u64,
         added_at,
+        downloaded,
     })
 }
 
@@ -2500,20 +2560,20 @@ mod tests {
     }
 
     #[test]
-    fn fresh_database_is_schema_version_6() {
+    fn fresh_database_is_schema_version_7() {
         let store = LibraryStore::open_in_memory().unwrap();
         let version: i64 = store
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert!(store.list_bookmarks("missing").unwrap().is_empty());
         assert!(store.list_collections().unwrap().is_empty());
         assert!(store.list_collection_books().unwrap().is_empty());
     }
 
     #[test]
-    fn migrates_v5_database_to_v6_keeping_existing_data() {
+    fn migrates_v5_database_to_the_latest_schema_keeping_existing_data() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v5.db");
         {
@@ -2577,8 +2637,9 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert_eq!(store.list_books().unwrap()[0].hash, "book-a");
+        assert!(store.list_books().unwrap()[0].downloaded);
         assert_eq!(store.get_progress("book-a").unwrap().unwrap().percent, 0.25);
         assert_eq!(
             store.list_annotations("book-a").unwrap()[0].quote,
@@ -2593,6 +2654,131 @@ mod tests {
         let collection = store.create_collection("Fiction", None, 11).unwrap();
         assert_eq!(store.list_collections().unwrap(), [collection]);
         assert_eq!(store.pending_sync_count().unwrap(), 4);
+    }
+
+    #[test]
+    fn migrates_v6_database_to_v7_defaulting_existing_books_to_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                     hash TEXT PRIMARY KEY NOT NULL,
+                     path TEXT NOT NULL,
+                     format TEXT NOT NULL,
+                     size INTEGER NOT NULL,
+                     added_at INTEGER NOT NULL
+                 );
+                 INSERT INTO books (hash, path, format, size, added_at)
+                     VALUES ('book-a', '/book-a.epub', 'epub', 10, 1);
+                 PRAGMA user_version = 6;",
+            )
+            .unwrap();
+        }
+
+        let store = LibraryStore::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 7);
+        let book = store.get_book("book-a").unwrap().unwrap();
+        assert_eq!(book.path, "/book-a.epub");
+        assert!(book.downloaded);
+    }
+
+    #[test]
+    fn cloud_book_rows_are_listed_without_files_and_marked_downloaded_later() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store
+            .import_books(&[scanned("local", "/a.epub")], 1)
+            .unwrap();
+        store
+            .save_sync_account("http://server", "alice", "token", 7, None)
+            .unwrap();
+
+        assert!(store.add_cloud_book("cloud", "epub", 99, 10).unwrap());
+        let cloud = store.get_book("cloud").unwrap().unwrap();
+        assert!(!cloud.downloaded);
+        assert_eq!(cloud.path, "");
+        assert_eq!(cloud.size, 99);
+        assert_eq!(cloud.added_at, 10);
+        assert_eq!(
+            store.sync_state().unwrap().unwrap().cursor,
+            0,
+            "listing a cloud row resets the cursor so its data is pulled"
+        );
+        assert!(
+            !store.add_cloud_book("cloud", "epub", 99, 11).unwrap(),
+            "existing rows are left untouched"
+        );
+        assert!(store.get_book("local").unwrap().unwrap().downloaded);
+
+        let marked = store
+            .mark_book_downloaded("cloud", "/books/u/b.epub", 99)
+            .unwrap()
+            .unwrap();
+        assert!(marked.downloaded);
+        assert_eq!(marked.path, "/books/u/b.epub");
+        assert_eq!(marked.added_at, 10, "added_at is kept when downloading");
+        assert!(
+            store
+                .mark_book_downloaded("missing", "/x", 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn apply_sync_equal_timestamp_pushed_echo_settles_on_server_row() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("a", "/a.epub")], 1).unwrap();
+        store.save_progress("a", "local", 0.4, 10).unwrap();
+        let annotation = store
+            .add_annotation("a", "{}", "quote", "local note", 10)
+            .unwrap();
+        let pushed_progress = store.dirty_progress().unwrap();
+        let pushed_annotations = store.dirty_annotations().unwrap();
+        let server_progress = SyncProgressRow {
+            hash: "a".into(),
+            locator: "server".into(),
+            percent: 0.6,
+            updated_at: 10,
+        };
+        let server_annotation = SyncAnnotationRow {
+            id: annotation.id.clone(),
+            hash: "a".into(),
+            locator: "{}".into(),
+            quote: "quote".into(),
+            note: "server note".into(),
+            created_at: 10,
+            updated_at: 10,
+            deleted_at: None,
+        };
+
+        store
+            .apply_sync(
+                &pushed_progress,
+                &pushed_annotations,
+                &[],
+                &[],
+                &[],
+                std::slice::from_ref(&server_progress),
+                std::slice::from_ref(&server_annotation),
+                &[],
+                &[],
+                &[],
+                5,
+                100,
+            )
+            .unwrap();
+
+        let progress = store.get_progress("a").unwrap().unwrap();
+        assert_eq!(progress.locator, "server");
+        assert!((progress.percent - 0.6).abs() < 1e-9);
+        assert_eq!(store.list_annotations("a").unwrap()[0].note, "server note");
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
     }
 
     #[test]
