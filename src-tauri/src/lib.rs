@@ -4,13 +4,9 @@ use std::sync::Arc;
 
 use tauri::{Manager, State};
 
-pub mod import;
-pub mod library;
 mod mobile_import;
 mod mobile_share;
-pub mod preview;
-pub mod store;
-pub mod sync;
+pub use spectacles_core::{import, library, preview, store, sync};
 
 use store::{ImportSummary, StoredBook};
 
