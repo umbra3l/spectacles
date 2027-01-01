@@ -11,6 +11,39 @@ export interface LibraryBook {
 export type SortMode = "newest" | "title" | "size";
 export type FormatFilter = BookFormat | "all";
 
+export interface ReadingProgress {
+  percent: number;
+  updatedAt: number;
+}
+
+/**
+ * At/above this fraction a book counts as finished and leaves "Continue reading".
+ * EPUB fractions rarely land on exactly 1 and the last page of a short book
+ * should not keep nagging, so leave a little headroom below 100%.
+ */
+export const FINISHED_THRESHOLD = 0.99;
+
+/** Started but unfinished books, most recently read first. Does not mutate inputs. */
+export function sortContinueReading(
+  books: LibraryBook[],
+  progress: Record<string, ReadingProgress>,
+): LibraryBook[] {
+  return books
+    .filter((book) => {
+      const entry = progress[book.hash];
+      return entry !== undefined && entry.percent > 0.005 && entry.percent < FINISHED_THRESHOLD;
+    })
+    .sort((a, b) => {
+      const ea = progress[a.hash];
+      const eb = progress[b.hash];
+      return (
+        eb.updatedAt - ea.updatedAt ||
+        eb.percent - ea.percent ||
+        a.hash.localeCompare(b.hash)
+      );
+    });
+}
+
 export function formatCounts(books: LibraryBook[]): Record<BookFormat, number> {
   const counts: Record<BookFormat, number> = { epub: 0, pdf: 0, markdown: 0, txt: 0 };
   for (const book of books) {

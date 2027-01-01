@@ -98,36 +98,55 @@ export const EPUB_STYLES = `
 @namespace epub "http://www.idpf.org/2007/ops";
 html { color-scheme: light dark; }
 body {
-  background: #f2f3f1;
-  color: #101418;
-  font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "DejaVu Serif", serif !important;
-  line-height: 1.55;
+  background: #f8faf8;
+  color: #1b211e;
+  font-family: "Source Serif 4", Georgia, "Iowan Old Style", "Palatino Linotype", serif !important;
+  line-height: 1.6;
   margin: 0 !important;
   padding: 0 !important;
 }
 p, li, blockquote, dd {
-  line-height: 1.55;
+  line-height: 1.6;
   text-align: justify;
   -webkit-hyphens: auto;
   hyphens: auto;
   widows: 2;
 }
-h1, h2, h3, h4 { line-height: 1.2; text-align: left; }
-a:link { color: #002fa7; }
-pre { white-space: pre-wrap !important; font-family: "IBM Plex Mono", monospace; }
+h1, h2, h3, h4 { line-height: 1.25; text-align: left; }
+a:link { color: #0e6f5c; }
+pre { white-space: pre-wrap !important; font-family: ui-monospace, Menlo, Consolas, monospace; }
 img, svg { max-width: 100%; height: auto; }
 @media (prefers-color-scheme: dark) {
-  body { background: #101418; color: #f2f3f1; }
-  a:link { color: #7ea2ff; }
+  body { background: #1b1f23; color: #e8ebe9; }
+  a:link { color: #4cc5a1; }
 }
 `;
 
-export function buildEpubStyles(fontSize: number, vertical: boolean): string {
+/** Explicit theme overrides for the iframe, appended after EPUB_STYLES. */
+const EPUB_THEME_OVERRIDES: Record<"light" | "dark", string> = {
+  light: `
+html { color-scheme: light; }
+body { background: #f8faf8 !important; color: #1b211e !important; }
+a:link { color: #0e6f5c !important; }
+`,
+  dark: `
+html { color-scheme: dark; }
+body { background: #1b1f23 !important; color: #e8ebe9 !important; }
+a:link { color: #4cc5a1 !important; }
+`,
+};
+
+export function buildEpubStyles(
+  fontSize: number,
+  vertical: boolean,
+  theme: "auto" | "light" | "dark" = "auto",
+): string {
   const size = Number.isFinite(fontSize)
     ? Math.min(160, Math.max(80, Math.round(fontSize / 10) * 10))
     : 100;
   const readingMode = vertical
     ? "html, body { writing-mode: vertical-rl !important; }\n"
     : "";
-  return `${readingMode}${EPUB_STYLES}\nbody { font-size: ${size}% !important; }\n`;
+  const themeStyles = theme === "auto" ? "" : EPUB_THEME_OVERRIDES[theme];
+  return `${readingMode}${EPUB_STYLES}${themeStyles}\nbody { font-size: ${size}% !important; }\n`;
 }

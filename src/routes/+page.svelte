@@ -25,12 +25,14 @@
     type TextAnnotationLocator,
   } from "$lib/annotations";
   import { formatAdded, formatBytes, formatFormat, formatName, titleFromPath } from "$lib/format";
+  import { ICONS, type IconName } from "$lib/icons";
   import { canHavePreview, ensurePreview, previews } from "$lib/previews.svelte";
   import {
     DEFAULT_READER_OPTIONS,
     PDF_CSS_UNITS_PER_POINT,
     PDF_ZOOM_MAX,
     PDF_ZOOM_MIN,
+    effectiveEpubColumns,
     formatPercent,
     makePdfLocator,
     makeScrollLocator,
@@ -48,11 +50,14 @@
     filterBooks,
     formatCounts,
     sortBooks,
+    sortContinueReading,
     type FormatFilter,
     type LibraryBook,
+    type ReadingProgress,
     type SortMode,
   } from "$lib/library";
   import { isInteractiveTarget, isTouchLayout } from "$lib/platform";
+  import { applyTheme, parseTheme, resolveTheme, THEME_KEY, type ThemeMode } from "$lib/theme";
 
   interface ImportSummary {
     scanned: number;
@@ -95,6 +100,7 @@
     next(): Promise<void>;
     close(): void;
     goTo?(target: string): Promise<unknown>;
+    goToFraction?(fraction: number): Promise<void>;
     getCFI?(index: number, range: Range): string;
     addAnnotation?(annotation: { value: string }, remove?: boolean): Promise<unknown>;
     deleteAnnotation?(annotation: { value: string }): Promise<unknown>;
@@ -142,8 +148,15 @@
   let sidebarCollapsed = $state(false);
   let overviewCollapsed = $state(false);
   let view = $state<ViewMode>("gallery");
+  let navSection = $state<"library" | "continue">("library");
+  let settingsSheetOpen = $state(false);
+  let mobileSearchOpen = $state(false);
 
+  let themeMode = $state<ThemeMode>("auto");
+  let systemDark = $state(false);
   let progress = $state<Record<string, number>>({});
+  let progressUpdatedAt = $state<Record<string, number>>({});
+  let viewportWidth = $state(typeof window === "undefined" ? 1200 : window.innerWidth);
   let reading = $state<LibraryBook | null>(null);
   let annotations = $state<Annotation[]>([]);
   let notesOpen = $state(false);
@@ -211,6 +224,29 @@
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let scrollFrame = 0;
 
+  // Immersive touch chrome (phone layout only; desktop keeps persistent bars).
+  let chromeHidden = $state(false);
+  let chromeTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastScrollTop = 0;
+  let scrubbing = $state(false);
+  let scrubRatio = $state(0);
+  let unlistenBack: (() => void) | undefined;
+  let searchEl: HTMLInputElement | undefined = $state();
+
+  interface ReaderGesture {
+    x: number;
+    y: number;
+    t: number;
+    target: EventTarget | null;
+    rect: () => { left: number; width: number };
+    selection: () => Selection | null;
+    boundary: HTMLElement | null;
+  }
+  let gesture: ReaderGesture | null = null;
+  let epubGestureCleanups: Array<() => void> = [];
+  let epubLastScroll = 0;
+  let appliedEpubColumns: 1 | 2 = 2;
+
   async function refresh() {
     books = await invoke<LibraryBook[]>("list_books");
   }
@@ -218,8 +254,13 @@
   async function loadProgress() {
     const entries = await invoke<ProgressEntry[]>("list_progress");
     const next: Record<string, number> = {};
-    for (const entry of entries) next[entry.hash] = entry.percent;
+    const stamps: Record<string, number> = {};
+    for (const entry of entries) {
+      next[entry.hash] = entry.percent;
+      stamps[entry.hash] = entry.updatedAt;
+    }
     progress = next;
+    progressUpdatedAt = stamps;
   }
 
   async function refreshSyncInfo() {
@@ -325,7 +366,7 @@
     syncMessage = null;
     try {
       syncInfo = await invoke<SyncInfo>("sync_logout");
-      syncMessage = "Signed out — local books, progress and notes are unchanged.";
+      syncMessage = "Signed out. Your books, progress and notes stay on this device.";
     } catch (cause) {
       syncError = String(cause);
     } finally {
@@ -333,9 +374,49 @@
     }
   }
 
+  function setTheme(mode: ThemeMode) {
+    themeMode = mode;
+    applyTheme(mode);
+    try {
+      localStorage.setItem(THEME_KEY, mode);
+    } catch {
+      // ignore persistence failures
+    }
+    if (reading?.format === "epub") scheduleEpubReload();
+  }
+
+  function onSystemThemeChange(event: MediaQueryListEvent) {
+    systemDark = event.matches;
+    if (reading?.format === "epub" && themeMode === "auto") scheduleEpubReload();
+  }
+
   onMount(async () => {
     window.addEventListener("resize", onWindowResize);
     window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("pagehide", flushPendingSave);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    viewportWidth = window.innerWidth;
+    const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    systemDark = darkQuery.matches;
+    darkQuery.addEventListener("change", onSystemThemeChange);
+    try {
+      themeMode = parseTheme(localStorage.getItem(THEME_KEY));
+      applyTheme(themeMode);
+    } catch {
+      // keep auto
+    }
+    // Android hardware back (Kotlin emitter lives in a parallel lane). Guarded so
+    // browser dev / headless without Tauri IPC simply has no back event source.
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        unlistenBack = await listen("spectacles-back", () => {
+          if (!handleBack()) void invoke("exit_app").catch(() => {});
+        });
+      } catch {
+        // No Tauri event bridge available; Esc still works.
+      }
+    })();
     try {
       sidebarCollapsed = localStorage.getItem(SIDEBAR_KEY) === "1";
     } catch {
@@ -360,7 +441,7 @@
     try {
       await Promise.all([refresh(), loadProgress()]);
     } catch (cause) {
-      error = `Could not load the library: ${String(cause)}`;
+      error = `Could not load your library: ${String(cause)}`;
     } finally {
       loading = false;
     }
@@ -373,10 +454,18 @@
   });
 
   onDestroy(() => {
+    flushPendingSave();
     window.removeEventListener("resize", onWindowResize);
     window.removeEventListener("focus", onWindowFocus);
+    window.removeEventListener("pagehide", flushPendingSave);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    window
+      .matchMedia("(prefers-color-scheme: dark)")
+      .removeEventListener("change", onSystemThemeChange);
+    unlistenBack?.();
     clearTimeout(statusTimer);
     clearTimeout(saveTimer);
+    clearTimeout(chromeTimer);
     clearTimeout(resizeTimer);
     clearTimeout(epubReloadTimer);
     clearTimeout(syncDebounce);
@@ -480,6 +569,10 @@
         if (oldHash in progress) {
           progress[newHash] = progress[oldHash];
           delete progress[oldHash];
+        }
+        if (oldHash in progressUpdatedAt) {
+          progressUpdatedAt[newHash] = progressUpdatedAt[oldHash];
+          delete progressUpdatedAt[oldHash];
         }
       }
       reading = { ...reading, hash: newHash, size };
@@ -931,7 +1024,7 @@
       const length = text.data.length;
       const nodeStart = offset;
       offset += length;
-      if (offset > start && nodeStart < end) {
+      if (offset > nodeStart && nodeStart < end) {
         const from = Math.max(0, start - nodeStart);
         const to = Math.min(length, end - nodeStart);
         if (to > from) segments.push({ node: text, from, to });
@@ -941,9 +1034,7 @@
     for (const segment of segments) {
       let target = segment.node;
       if (segment.from > 0) target = target.splitText(segment.from);
-      if (segment.to - segment.from < target.data.length) {
-        target.splitText(segment.to - segment.from);
-      }
+      if (segment.to < target.data.length) target.splitText(segment.to);
       const mark = document.createElement("mark");
       mark.className = "annotation-mark-text";
       mark.dataset.annotationId = String(id);
@@ -1026,6 +1117,7 @@
 
   async function persistProgress(hash: string, percent: number, locator: string) {
     progress[hash] = percent;
+    progressUpdatedAt[hash] = Date.now() / 1000;
     try {
       await invoke("save_progress", { hash, locator, percent });
       scheduleSync(2000);
@@ -1041,6 +1133,18 @@
     }, 400);
   }
 
+  // Save now instead of waiting out the debounce: backgrounding/destroying the
+  // WebView can kill the timer before it fires.
+  function flushPendingSave() {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    if (reading) void persistProgress(reading.hash, readPercent, currentLocator());
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) flushPendingSave();
+  }
+
   function currentLocator(): string {
     if (!reading) return "{}";
     if (reading.format === "pdf") return makePdfLocator(pdfPage, pdfPages || 1);
@@ -1050,6 +1154,8 @@
   }
 
   function teardownEpub() {
+    for (const cleanup of epubGestureCleanups) cleanup();
+    epubGestureCleanups = [];
     if (epubView) {
       try {
         epubView.close();
@@ -1436,6 +1542,7 @@
   }
 
   function onWindowResize() {
+    viewportWidth = window.innerWidth;
     if (!reading) return;
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
@@ -1443,6 +1550,12 @@
       if (reading.format === "pdf") {
         if (readerOptions.mode === "scroll") void setupPdfScroll(pdfPage);
         else void renderPdfPage();
+      } else if (reading.format === "epub") {
+        const columns = effectiveEpubColumns(readerOptions.columns, window.innerWidth);
+        if (columns !== appliedEpubColumns) {
+          appliedEpubColumns = columns;
+          scheduleEpubReload();
+        }
       } else if (
         (reading.format === "markdown" || reading.format === "txt") &&
         readerOptions.mode === "paged" &&
@@ -1505,7 +1618,7 @@
         draw?: (drawer: (rects: DOMRectList) => Element, options?: unknown) => void;
       };
       detail?.draw?.(
-        (rects) => overlayerModule.Overlayer.highlight(rects, { color: "#ffd400" }),
+        (rects) => overlayerModule.Overlayer.highlight(rects, { color: "#f2c14e" }),
         {},
       );
     });
@@ -1514,6 +1627,7 @@
       const detail = (event as CustomEvent).detail as { doc?: Document; index?: number };
       if (detail?.doc && typeof detail.index === "number") {
         attachEpubSelection(view, detail.doc, detail.index, hash);
+        attachEpubGestures(detail.doc);
       }
       scheduleEpubAnnotationSync();
     });
@@ -1521,9 +1635,14 @@
       "flow",
       readerOptions.mode === "scroll" ? "scrolled" : "paginated",
     );
-    view.renderer?.setAttribute?.("max-column-count", String(readerOptions.columns));
+    appliedEpubColumns = effectiveEpubColumns(readerOptions.columns, window.innerWidth);
+    view.renderer?.setAttribute?.("max-column-count", String(appliedEpubColumns));
     view.renderer?.setStyles(
-      buildEpubStyles(readerOptions.fontSize, readerOptions.direction === "vertical"),
+      buildEpubStyles(
+        readerOptions.fontSize,
+        readerOptions.direction === "vertical",
+        resolveTheme(themeMode, systemDark),
+      ),
     );
     const restored = saved ? parseCfi(saved.locator, saved.percent) : { cfi: null, fraction: 0 };
     readPercent = restored.fraction;
@@ -1551,7 +1670,168 @@
     if (reading.format === "pdf") pdfStep(delta);
     else if (reading.format === "epub") void epubStep(delta > 0);
     else textStep(delta);
+    pokeChrome();
   }
+
+  // ---------- Immersive touch chrome ----------
+
+  function pokeChrome() {
+    if (!reading || !isTouchLayout()) return;
+    chromeHidden = false;
+    clearTimeout(chromeTimer);
+    if (readerOptions.mode === "paged" && !editing) {
+      chromeTimer = setTimeout(() => {
+        if (reading && !settingsOpen && !notesOpen && !editing) chromeHidden = true;
+      }, 3000);
+    }
+  }
+
+  function toggleChrome() {
+    if (chromeHidden) pokeChrome();
+    else {
+      clearTimeout(chromeTimer);
+      chromeHidden = true;
+    }
+  }
+
+  function gestureBlocked(target: EventTarget | null, selection: Selection | null): boolean {
+    if (!reading || editing || settingsOpen || notesOpen || pendingSelection) return true;
+    if (isInteractiveTarget(target)) return true;
+    if (selection && !selection.isCollapsed) return true;
+    return false;
+  }
+
+  function hasHorizontalScroll(target: EventTarget | null, boundary: HTMLElement | null): boolean {
+    let node = target as HTMLElement | null;
+    while (node && node !== boundary) {
+      if (node.scrollWidth > node.clientWidth + 1) {
+        const overflowX = getComputedStyle(node).overflowX;
+        if (overflowX === "auto" || overflowX === "scroll") return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function onGestureDown(event: PointerEvent, g: Omit<ReaderGesture, "x" | "y" | "t" | "target">) {
+    if (!isTouchLayout() || readerOptions.mode !== "paged") return;
+    if (gestureBlocked(event.target, g.selection())) return;
+    if (hasHorizontalScroll(event.target, g.boundary)) return;
+    gesture = { x: event.clientX, y: event.clientY, t: Date.now(), target: event.target, ...g };
+  }
+
+  function onGestureUp(event: PointerEvent) {
+    const g = gesture;
+    gesture = null;
+    if (!g || !reading || readerOptions.mode !== "paged") return;
+    if (gestureBlocked(g.target, g.selection())) return;
+    const dx = event.clientX - g.x;
+    const dy = event.clientY - g.y;
+    if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      stepReader(dx < 0 ? 1 : -1);
+      return;
+    }
+    if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && Date.now() - g.t < 400) {
+      const rect = g.rect();
+      const localX = event.clientX - rect.left;
+      const zone = localX / Math.max(1, rect.width);
+      if (zone < 0.25) stepReader(-1);
+      else if (zone > 0.75) stepReader(1);
+      else toggleChrome();
+    }
+  }
+
+  function onStagePointerDown(event: PointerEvent) {
+    const stage = event.currentTarget as HTMLElement;
+    onGestureDown(event, {
+      rect: () => stage.getBoundingClientRect(),
+      selection: () => window.getSelection(),
+      boundary: stage,
+    });
+  }
+
+  function attachEpubGestures(doc: Document) {
+    const frame = doc.defaultView?.frameElement as HTMLElement | null;
+    const selection = () => doc.getSelection();
+    const down = (event: PointerEvent) =>
+      onGestureDown(event, {
+        rect: () => frame?.getBoundingClientRect() ?? { left: 0, width: window.innerWidth },
+        selection,
+        boundary: doc.documentElement,
+      });
+    const up = (event: PointerEvent) => onGestureUp(event);
+    const cancel = () => {
+      gesture = null;
+    };
+    const scroll = () => {
+      if (!isTouchLayout() || readerOptions.mode !== "scroll") return;
+      const top = doc.scrollingElement?.scrollTop ?? 0;
+      if (top > epubLastScroll + 8) {
+        chromeHidden = true;
+        clearTimeout(chromeTimer);
+      } else if (top < epubLastScroll - 8) {
+        pokeChrome();
+      }
+      epubLastScroll = top;
+    };
+    doc.addEventListener("pointerdown", down, { passive: true });
+    doc.addEventListener("pointerup", up, { passive: true });
+    doc.addEventListener("pointercancel", cancel, { passive: true });
+    doc.addEventListener("scroll", scroll, { passive: true, capture: true });
+    epubGestureCleanups.push(() => {
+      doc.removeEventListener("pointerdown", down);
+      doc.removeEventListener("pointerup", up);
+      doc.removeEventListener("pointercancel", cancel);
+      doc.removeEventListener("scroll", scroll, { capture: true });
+    });
+  }
+
+  // ---------- Progress scrubber ----------
+
+  const scrubValue = $derived(scrubbing ? scrubRatio : readPercent);
+
+  function onScrubInput(event: Event) {
+    const value = Number((event.currentTarget as HTMLInputElement).value) / 1000;
+    scrubbing = true;
+    scrubRatio = value;
+  }
+
+  function commitScrub() {
+    if (!scrubbing || !reading) return;
+    const ratio = scrubRatio;
+    scrubbing = false;
+    pokeChrome();
+    if (reading.format === "epub") {
+      readPercent = ratio;
+      void epubView?.goToFraction?.(ratio)?.catch(() => {});
+      return;
+    }
+    if (reading.format === "pdf") {
+      if (readerOptions.mode === "paged") {
+        void goToPdfPage(Math.max(1, Math.round(ratio * pdfPages)));
+      } else if (readerEl) {
+        const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
+        readerEl.scrollTop = max * ratio;
+      }
+      return;
+    }
+    if (readerOptions.mode === "paged") {
+      textPageTo(Math.max(1, Math.round(ratio * textPages)));
+    } else if (readerEl) {
+      const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
+      readerEl.scrollTop = max * ratio;
+    }
+  }
+
+  const pageCounter = $derived.by(() => {
+    if (!reading) return "";
+    if (reading.format === "pdf") {
+      return `${pdfPage}${pdfShownCount() === 2 ? `–${pdfPage + 1}` : ""} / ${pdfPages || "…"}`;
+    }
+    if (reading.format === "epub") return formatPercent(scrubValue);
+    if (readerOptions.mode === "paged") return `${textPage} / ${textPages}`;
+    return formatPercent(scrubValue);
+  });
 
   async function openBook(book: LibraryBook) {
     if (!canRead(book.format)) return;
@@ -1576,6 +1856,9 @@
     readerText = "";
     readerHtml = "";
     readPercent = 0;
+    chromeHidden = false;
+    lastScrollTop = 0;
+    epubLastScroll = 0;
     void loadAnnotations(book.hash);
     try {
       const saved = await invoke<ProgressEntry | null>("get_progress", { hash: book.hash });
@@ -1629,6 +1912,7 @@
     cancelAnimationFrame(scrollFrame);
     cancelAnimationFrame(selectionFrame);
     clearTimeout(epubReloadTimer);
+    clearTimeout(chromeTimer);
     settingsOpen = false;
     editing = false;
     draft = "";
@@ -1645,11 +1929,22 @@
     readerHtml = "";
     readerError = null;
     readerLoading = false;
+    chromeHidden = false;
   }
 
   function onReaderScroll() {
     if (!reading || editing) return;
     cancelAnimationFrame(scrollFrame);
+    if (isTouchLayout() && readerOptions.mode === "scroll" && readerEl) {
+      const top = readerEl.scrollTop;
+      if (top > lastScrollTop + 8) {
+        chromeHidden = true;
+        clearTimeout(chromeTimer);
+      } else if (top < lastScrollTop - 8) {
+        pokeChrome();
+      }
+      lastScrollTop = top;
+    }
     if (reading.format === "pdf") {
       if (readerOptions.mode !== "scroll") return;
       scrollFrame = requestAnimationFrame(() => {
@@ -1721,7 +2016,7 @@
       sheetBook = book;
       void tick().then(() => {
         const read = document.querySelector<HTMLButtonElement>(".book-sheet .read-button");
-        (read ?? document.querySelector<HTMLButtonElement>(".book-sheet .step-button"))?.focus();
+        (read ?? document.querySelector<HTMLButtonElement>(".book-sheet .icon-button"))?.focus();
       });
     } else {
       selectBook(book.hash);
@@ -1769,12 +2064,12 @@
       if (summary.imported === 0) {
         flashStatus(
           summary.alreadyPresent > 0
-            ? `Nothing new — ${plural(summary.alreadyPresent, "book")} already in the library.`
+            ? `Nothing new — ${plural(summary.alreadyPresent, "book")} already in your library.`
             : "No supported books among the selected files.",
         );
       } else {
         const already = summary.alreadyPresent ? ` · ${summary.alreadyPresent} already present` : "";
-        flashStatus(`Imported ${plural(summary.imported, "book")}${already}.`);
+        flashStatus(`Added ${plural(summary.imported, "book")}${already}.`);
       }
     } catch (cause) {
       error = `Import failed: ${String(cause)}`;
@@ -1794,10 +2089,15 @@
         delete next[book.hash];
         progress = next;
       }
+      if (progressUpdatedAt[book.hash] !== undefined) {
+        const stamps = { ...progressUpdatedAt };
+        delete stamps[book.hash];
+        progressUpdatedAt = stamps;
+      }
       if (selectedHash === book.hash) selectedHash = null;
       if (sheetBook?.hash === book.hash) sheetBook = null;
       confirmRemove = null;
-      flashStatus(`Removed “${titleFromPath(book.path)}” from the library — the file is still on disk.`);
+      flashStatus(`Removed “${titleFromPath(book.path)}”. The file is still on disk.`);
     } catch (cause) {
       error = `Could not remove book: ${String(cause)}`;
     } finally {
@@ -1808,6 +2108,57 @@
   function clearFilters() {
     query = "";
     formatFilter = "all";
+  }
+
+  /** Dismiss the topmost transient layer. Returns false at the library root. */
+  function handleBack(): boolean {
+    if (pendingSelection) {
+      pendingSelection = null;
+      clearSelectionEverywhere();
+      return true;
+    }
+    if (settingsOpen) {
+      settingsOpen = false;
+      return true;
+    }
+    if (notesOpen) {
+      notesOpen = false;
+      return true;
+    }
+    if (settingsSheetOpen) {
+      settingsSheetOpen = false;
+      return true;
+    }
+    if (sheetBook) {
+      sheetBook = null;
+      confirmRemove = null;
+      return true;
+    }
+    if (confirmRemove) {
+      confirmRemove = null;
+      return true;
+    }
+    if (syncOpen) {
+      closeSync();
+      return true;
+    }
+    if (reading) {
+      closeReader();
+      return true;
+    }
+    if (mobileSearchOpen) {
+      mobileSearchOpen = false;
+      return true;
+    }
+    if (query || formatFilter !== "all") {
+      clearFilters();
+      return true;
+    }
+    if (selectedHash) {
+      selectedHash = null;
+      return true;
+    }
+    return false;
   }
 
   function onKeydown(event: KeyboardEvent) {
@@ -1822,25 +2173,22 @@
       return;
     }
     if (event.key === "Escape") {
-      if (pendingSelection) {
-        pendingSelection = null;
-        clearSelectionEverywhere();
-      } else if (settingsOpen) {
-        settingsOpen = false;
-      } else if (notesOpen) {
-        notesOpen = false;
-      } else if (reading) {
-        closeReader();
-      } else if (sheetBook) {
-        sheetBook = null;
-      } else if (syncOpen) {
-        closeSync();
-      } else {
-        selectedHash = null;
-      }
+      handleBack();
       return;
     }
     if (isInteractiveTarget(event.target)) return;
+    if (!reading && ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k")) {
+      event.preventDefault();
+      mobileSearchOpen = true;
+      void tick().then(() => searchEl?.focus());
+      return;
+    }
+    if (!reading && event.key === "/") {
+      event.preventDefault();
+      mobileSearchOpen = true;
+      void tick().then(() => searchEl?.focus());
+      return;
+    }
     if (reading) {
       if (reading.format === "pdf") {
         if (event.ctrlKey || event.metaKey) {
@@ -1905,23 +2253,34 @@
   const visible = $derived(sortBooks(filterBooks(books, query, formatFilter), sortMode));
   const selected = $derived(visible.find((book) => book.hash === selectedHash) ?? null);
   const totalSize = $derived(books.reduce((sum, book) => sum + book.size, 0));
-  const viewTitle = $derived(formatFilter === "all" ? "Library" : formatName(formatFilter));
+  const readingProgress = $derived.by(() => {
+    const record: Record<string, ReadingProgress> = {};
+    for (const hash of Object.keys(progress)) {
+      record[hash] = { percent: progress[hash], updatedAt: progressUpdatedAt[hash] ?? 0 };
+    }
+    return record;
+  });
+  const inProgress = $derived(sortContinueReading(books, readingProgress));
+  const shelfBooks = $derived(inProgress.slice(0, 3));
+  const heroBook = $derived(inProgress[0] ?? null);
+  const viewTitle = $derived(
+    navSection === "continue" ? "Continue reading" : formatFilter === "all" ? "Library" : formatName(formatFilter),
+  );
   const viewCount = $derived(
-    visible.length === books.length
-      ? `${plural(books.length, "book")} · ${formatBytes(totalSize)}`
-      : `${visible.length} of ${plural(books.length, "book")}`,
+    navSection === "continue"
+      ? plural(inProgress.length, "book")
+      : visible.length === books.length
+        ? `${plural(books.length, "book")} · ${formatBytes(totalSize)}`
+        : `${visible.length} of ${plural(books.length, "book")}`,
   );
-  const inProgress = $derived(
-    books
-      .filter((book) => (progress[book.hash] ?? 0) > 0.005)
-      .sort((a, b) => (progress[b.hash] ?? 0) - (progress[a.hash] ?? 0)),
-  );
+  const phoneReader = $derived(viewportWidth <= 760);
 
   $effect(() => {
     if (loading) return;
     if (view === "gallery") {
       for (const book of visible) ensurePreview(book.hash, book.format);
-      for (const book of inProgress.slice(0, 3)) ensurePreview(book.hash, book.format);
+      for (const book of shelfBooks) ensurePreview(book.hash, book.format);
+      if (heroBook) ensurePreview(heroBook.hash, heroBook.format);
     } else if (selected) {
       ensurePreview(selected.hash, selected.format);
     }
@@ -1961,6 +2320,17 @@
       applyTextAnnotationMarks();
     });
   });
+
+  // Restart the idle timer whenever a layer opens/closes or the mode changes.
+  $effect(() => {
+    const active = reading !== null;
+    const mode = readerOptions.mode;
+    const layers = settingsOpen || notesOpen || editing;
+    if (!active) return;
+    void mode;
+    void layers;
+    pokeChrome();
+  });
 </script>
 
 <svelte:head>
@@ -1974,17 +2344,98 @@
   onkeyup={scheduleSelectionProbe}
 />
 
+{#snippet icon(name: IconName, size = 20)}
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.6"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >{@html ICONS[name]}</svg>
+{/snippet}
+
+{#snippet formatIcon(format: LibraryBook["format"], size = 18)}
+  {@render icon(format === "epub" ? "book" : format === "pdf" ? "file" : format === "markdown" ? "markdown" : "text", size)}
+{/snippet}
+
+{#snippet coverContent(book: LibraryBook, preview: string | null | undefined, initialSize: string)}
+  {#if canHavePreview(book.format) && preview === undefined}
+    <span class="skeleton" aria-hidden="true"></span>
+  {:else if preview}
+    <img src={preview} alt="" loading="lazy" decoding="async" />
+  {:else}
+    <span class="cover-fallback" data-format={book.format}>
+      <span class="cover-fallback-title" style="font-size: {initialSize}">
+        {titleFromPath(book.path)}
+      </span>
+      <span class="cover-fallback-format">{formatFormat(book.format)}</span>
+    </span>
+  {/if}
+{/snippet}
+
+{#snippet themeControl()}
+  <div class="theme-seg" role="group" aria-label="Appearance">
+    <button
+      type="button"
+      class:active={themeMode === "auto"}
+      aria-pressed={themeMode === "auto"}
+      onclick={() => setTheme("auto")}
+    >
+      {@render icon("auto", 16)} Auto
+    </button>
+    <button
+      type="button"
+      class:active={themeMode === "light"}
+      aria-pressed={themeMode === "light"}
+      onclick={() => setTheme("light")}
+    >
+      {@render icon("sun", 16)} Light
+    </button>
+    <button
+      type="button"
+      class:active={themeMode === "dark"}
+      aria-pressed={themeMode === "dark"}
+      onclick={() => setTheme("dark")}
+    >
+      {@render icon("moon", 16)} Dark
+    </button>
+  </div>
+{/snippet}
+
+{#snippet scrubber()}
+  <input
+    class="scrubber"
+    type="range"
+    min="0"
+    max="1000"
+    step="1"
+    value={Math.round(scrubValue * 1000)}
+    oninput={onScrubInput}
+    onchange={commitScrub}
+    onpointerup={commitScrub}
+    onblur={() => (scrubbing = false)}
+    disabled={readerLoading || editing}
+    aria-label="Reading position"
+    aria-valuetext={formatPercent(scrubValue)}
+  />
+{/snippet}
+
 <div class="stage">
 {#if reading}
   <section
     class="reader"
+    class:chrome-hidden={chromeHidden && phoneReader}
     aria-label="Reader"
-    in:fade={{ duration: prefersReducedMotion.current ? 0 : 180 }}
-    out:fade={{ duration: prefersReducedMotion.current ? 0 : 120 }}
+    in:fade={{ duration: prefersReducedMotion.current ? 0 : 200 }}
+    out:fade={{ duration: prefersReducedMotion.current ? 0 : 140 }}
   >
     <header class="reader-bar">
-      <button class="reader-back" type="button" onclick={closeReader} title="Back to library (Esc)">
-        <span aria-hidden="true">←</span> Library
+      <button class="icon-button reader-back" type="button" onclick={closeReader} aria-label="Back to library" title="Back to library (Esc)">
+        {@render icon("arrowLeft")}
       </button>
       <div class="reader-title">
         <span class="reader-name">{titleFromPath(reading.path)}</span>
@@ -1993,7 +2444,7 @@
       {#if !editing && (reading.format === "pdf" || ((reading.format === "epub" || reading.format === "markdown" || reading.format === "txt") && readerOptions.mode === "paged"))}
         <div class="page-controls">
           <button
-            class="step-button"
+            class="icon-button"
             type="button"
             onclick={() => stepReader(-1)}
             disabled={reading.format === "pdf"
@@ -2004,7 +2455,7 @@
             aria-label="Previous page"
             title="Previous page (←)"
           >
-            ←
+            {@render icon("back")}
           </button>
           {#if reading.format === "pdf"}
             <span class="page-count">{pdfPage}{pdfShownCount() === 2 ? `–${pdfPage + 1}` : ""} / {pdfPages || "…"}</span>
@@ -2012,7 +2463,7 @@
             <span class="page-count">{textPage} / {textPages}</span>
           {/if}
           <button
-            class="step-button"
+            class="icon-button"
             type="button"
             onclick={() => stepReader(1)}
             disabled={reading.format === "pdf"
@@ -2023,14 +2474,14 @@
             aria-label="Next page"
             title="Next page (→)"
           >
-            →
+            {@render icon("forward")}
           </button>
         </div>
       {/if}
       {#if !editing && reading.format === "pdf"}
         <div class="zoom-controls">
           <button
-            class="step-button"
+            class="icon-button"
             type="button"
             onclick={() => pdfStepZoom(-1)}
             disabled={typeof readerOptions.pdfZoom === "number" &&
@@ -2038,11 +2489,11 @@
             aria-label="Zoom out"
             title="Zoom out (Ctrl −)"
           >
-            −
+            {@render icon("zoomOut")}
           </button>
           <span class="zoom-value" title="PDF zoom">{pdfZoomLabel(readerOptions.pdfZoom)}</span>
           <button
-            class="step-button"
+            class="icon-button"
             type="button"
             onclick={() => pdfStepZoom(1)}
             disabled={typeof readerOptions.pdfZoom === "number" &&
@@ -2050,25 +2501,27 @@
             aria-label="Zoom in"
             title="Zoom in (Ctrl +)"
           >
-            +
+            {@render icon("zoomIn")}
           </button>
         </div>
       {/if}
       {#if !editing}
         <button
-          class="edit-button"
+          class="text-button notes-trigger"
           class:primary={notesOpen}
           type="button"
           onclick={() => (notesOpen = !notesOpen)}
           aria-expanded={notesOpen}
           title="Highlights and notes"
         >
-          Notes{annotations.length ? ` · ${annotations.length}` : ""}
+          {@render icon("note", 18)}
+          <span class="notes-trigger-label">Notes</span>
+          {#if annotations.length}<span class="count-badge">{annotations.length}</span>{/if}
         </button>
       {/if}
       {#if !editing}
         <button
-          class="step-button"
+          class="icon-button"
           class:active={settingsOpen}
           type="button"
           onclick={() => (settingsOpen = !settingsOpen)}
@@ -2076,29 +2529,25 @@
           aria-expanded={settingsOpen}
           title="Reading options"
         >
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-            <path d="M2 4.5h7M12 4.5h2M2 8h2M7 8h7M2 11.5h5M10 11.5h4"></path>
-            <circle cx="10.5" cy="4.5" r="1.5"></circle>
-            <circle cx="5.5" cy="8" r="1.5"></circle>
-            <circle cx="8.5" cy="11.5" r="1.5"></circle>
-          </svg>
+          {@render icon("sliders")}
         </button>
       {/if}
       {#if reading.format === "markdown" && !editing}
-        <button class="edit-button" type="button" onclick={startEditing} title="Edit Markdown">
-          Edit
+        <button class="text-button edit-trigger" type="button" onclick={startEditing} title="Edit Markdown">
+          {@render icon("edit", 18)}
+          <span class="edit-trigger-label">Edit</span>
         </button>
       {/if}
       {#if editing}
         <button
-          class="edit-button primary"
+          class="text-button primary"
           type="button"
           onclick={() => void saveEditing()}
           disabled={saving}
         >
           {saving ? "Saving…" : "Save"}
         </button>
-        <button class="edit-button" type="button" onclick={cancelEditing} disabled={saving}>
+        <button class="text-button" type="button" onclick={cancelEditing} disabled={saving}>
           Cancel
         </button>
       {/if}
@@ -2116,7 +2565,7 @@
       ></button>
       <div class="settings-panel" role="dialog" aria-label="Reading options">
         <div class="option-row">
-          <span class="option-label">Mode</span>
+          <span class="option-label">Layout</span>
           <div class="option-group">
             <button
               type="button"
@@ -2206,22 +2655,26 @@
           {#if readerOptions.mode === "paged"}
             <div class="option-row">
               <span class="option-label">Columns</span>
-              <div class="option-group">
-                <button
-                  type="button"
-                  class:active={readerOptions.columns === 1}
-                  onclick={() => setReaderOption({ columns: 1 })}
-                >
-                  Single
-                </button>
-                <button
-                  type="button"
-                  class:active={readerOptions.columns === 2}
-                  onclick={() => setReaderOption({ columns: 2 })}
-                >
-                  Spread
-                </button>
-              </div>
+              {#if phoneReader}
+                <p class="option-hint">Single column on phones — your spread preference is kept for larger screens.</p>
+              {:else}
+                <div class="option-group">
+                  <button
+                    type="button"
+                    class:active={readerOptions.columns === 1}
+                    onclick={() => setReaderOption({ columns: 1 })}
+                  >
+                    Single
+                  </button>
+                  <button
+                    type="button"
+                    class:active={readerOptions.columns === 2}
+                    onclick={() => setReaderOption({ columns: 2 })}
+                  >
+                    Spread
+                  </button>
+                </div>
+              {/if}
             </div>
           {/if}
         {/if}
@@ -2249,10 +2702,21 @@
             </div>
           </div>
         {/if}
+        <div class="option-row">
+          <span class="option-label">Appearance</span>
+          {@render themeControl()}
+        </div>
       </div>
     {/if}
 
-    <div class="reader-stage">
+    <div
+      class="reader-stage"
+      role="group"
+      aria-label="Reading area"
+      onpointerdown={onStagePointerDown}
+      onpointerup={onGestureUp}
+      onpointercancel={() => (gesture = null)}
+    >
       {#if reading.format === "epub"}
         <div class="epub-host" bind:this={epubHost}></div>
       {:else}
@@ -2334,13 +2798,13 @@
               </p>
             </div>
             <button
-              class="step-button"
+              class="icon-button"
               type="button"
               onclick={() => (notesOpen = false)}
               aria-label="Close highlights and notes"
               title="Close"
             >
-              ×
+              {@render icon("close", 18)}
             </button>
           </header>
           {#if annotationError}
@@ -2395,8 +2859,34 @@
         </aside>
       {/if}
     </div>
-    <div class="reader-progress" aria-hidden="true">
-      <span style="width: {(readPercent * 100).toFixed(1)}%"></span>
+
+    <div class="reader-dock">
+      <button
+        class="icon-button"
+        type="button"
+        onclick={() => stepReader(-1)}
+        disabled={reading.format === "pdf" ? pdfPage <= 1 : reading.format === "epub" ? readerLoading : readerLoading || textPage <= 1}
+        aria-label="Previous page"
+      >
+        {@render icon("back")}
+      </button>
+      <div class="dock-track">
+        {@render scrubber()}
+        <span class="dock-count">{pageCounter}</span>
+      </div>
+      <button
+        class="icon-button"
+        type="button"
+        onclick={() => stepReader(1)}
+        disabled={reading.format === "pdf" ? pdfAtEnd() : reading.format === "epub" ? readerLoading : readerLoading || textPage >= textPages}
+        aria-label="Next page"
+      >
+        {@render icon("forward")}
+      </button>
+    </div>
+    <div class="reader-progress">
+      <span style="width: {(scrubValue * 100).toFixed(1)}%"></span>
+      <div class="progress-scrub">{@render scrubber()}</div>
     </div>
     {#if pendingSelection && !editing}
       <div
@@ -2429,102 +2919,76 @@
 <div
   class="shell"
   class:sidebar-collapsed={sidebarCollapsed}
-  in:fade={{ duration: prefersReducedMotion.current ? 0 : 180 }}
-  out:fade={{ duration: prefersReducedMotion.current ? 0 : 120 }}
+  in:fade={{ duration: prefersReducedMotion.current ? 0 : 200 }}
+  out:fade={{ duration: prefersReducedMotion.current ? 0 : 140 }}
 >
-  {#snippet brandMark()}
-    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-      <circle cx="6.5" cy="13" r="4"></circle>
-      <circle cx="17.5" cy="13" r="4"></circle>
-      <path d="M10.5 13c.5-.6 1-.9 1.5-.9s1 .3 1.5.9"></path>
-      <path d="M2.2 10.5 4.5 6.5M21.8 10.5 19.5 6.5"></path>
-    </svg>
-  {/snippet}
-
-  {#snippet collapseIcon()}
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-      <rect x="1.75" y="2.75" width="12.5" height="10.5"></rect>
-      <line x1="5.75" y1="2.75" x2="5.75" y2="13.25"></line>
-      <path d="M10.75 5.75 8.25 8l2.5 2.25"></path>
-    </svg>
-  {/snippet}
-
-  {#snippet expandIcon()}
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-      <rect x="1.75" y="2.75" width="12.5" height="10.5"></rect>
-      <line x1="5.75" y1="2.75" x2="5.75" y2="13.25"></line>
-      <path d="M8.25 5.75 10.75 8l-2.5 2.25"></path>
-    </svg>
-  {/snippet}
-
-  {#snippet allIcon()}
-    <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-      <rect x="2" y="2" width="5" height="5"></rect>
-      <rect x="9" y="2" width="5" height="5"></rect>
-      <rect x="2" y="9" width="5" height="5"></rect>
-      <rect x="9" y="9" width="5" height="5"></rect>
-    </svg>
-  {/snippet}
-
-  {#snippet formatIcon(format: LibraryBook["format"])}
-    {#if format === "epub"}
-      <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-        <path d="M2.5 4.2c1.9-.8 3.6-.8 5.5 0 1.9-.8 3.6-.8 5.5 0v8c-1.9-.8-3.6-.8-5.5 0-1.9-.8-3.6-.8-5.5 0v-8Z"></path>
-        <path d="M8 4.2v8"></path>
-      </svg>
-    {:else if format === "pdf"}
-      <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-        <path d="M4 1.75h5.2L12.25 4.8v9.45H4V1.75Z"></path>
-        <path d="M9 1.75V5h3.25"></path>
-      </svg>
-    {:else if format === "markdown"}
-      <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-        <path d="M5.5 2.5 4 13.5M11 2.5l-1.5 11M2.5 6h11M2 10h11"></path>
-      </svg>
-    {:else}
-      <svg class="nav-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-        <path d="M2.5 4h11M2.5 8h11M2.5 12h7"></path>
-      </svg>
-    {/if}
-  {/snippet}
-
   <aside class="sidebar" class:collapsed={sidebarCollapsed} aria-label="Library navigation">
     <div class="sidebar-expanded" aria-hidden={sidebarCollapsed} inert={sidebarCollapsed}>
       <div class="brand">
         <div class="brand-text">
+          <span class="brand-mark">{@render icon("glasses", 24)}</span>
           <span class="wordmark">Spectacles</span>
-          <span class="tagline">Local reading library</span>
         </div>
         <button
-          class="brand-toggle"
+          class="icon-button subtle brand-toggle"
           type="button"
           onclick={toggleSidebar}
           aria-label="Collapse sidebar"
           aria-expanded={!sidebarCollapsed}
           title="Collapse sidebar (Ctrl+B)"
         >
-          {@render collapseIcon()}
+          {@render icon("sidebar", 18)}
         </button>
       </div>
 
-      <nav aria-label="Library filters">
-        <p class="nav-label">Library</p>
+      <nav class="side-nav" aria-label="Sections">
         <button
           class="nav-item"
-          class:active={formatFilter === "all"}
+          class:active={navSection === "library"}
           type="button"
-          aria-pressed={formatFilter === "all"}
-          onclick={() => (formatFilter = "all")}
+          aria-pressed={navSection === "library"}
+          onclick={() => (navSection = "library")}
         >
-          <span class="nav-format">
-            {@render allIcon()}
-            <span>All books</span>
-          </span>
+          {@render icon("home", 18)}
+          <span>Library</span>
           <span class="nav-count">{books.length}</span>
         </button>
+        <button
+          class="nav-item"
+          class:active={navSection === "continue"}
+          type="button"
+          aria-pressed={navSection === "continue"}
+          onclick={() => (navSection = "continue")}
+        >
+          {@render icon("clock", 18)}
+          <span>Continue</span>
+          <span class="nav-count">{inProgress.length}</span>
+        </button>
+        <button class="nav-item" type="button" onclick={() => void openSync()}>
+          {@render icon("sync", 18)}
+          <span>Sync</span>
+          {#if syncInfo?.configured}<span class="sync-dot" class:on={true} aria-hidden="true"></span>{/if}
+        </button>
+        <button class="nav-item" type="button" onclick={() => (settingsSheetOpen = true)}>
+          {@render icon("sliders", 18)}
+          <span>Settings</span>
+        </button>
+      </nav>
 
-        {#if books.length > 0}
+      {#if books.length > 0 && navSection === "library"}
+        <nav class="side-nav formats" aria-label="Format filters">
           <p class="nav-label">Formats</p>
+          <button
+            class="nav-item"
+            class:active={formatFilter === "all"}
+            type="button"
+            aria-pressed={formatFilter === "all"}
+            onclick={() => (formatFilter = "all")}
+          >
+            {@render icon("grid", 18)}
+            <span>All books</span>
+            <span class="nav-count">{books.length}</span>
+          </button>
           {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
             <button
               class="nav-item"
@@ -2533,15 +2997,17 @@
               aria-pressed={formatFilter === format}
               onclick={() => (formatFilter = format)}
             >
-              <span class="nav-format">
-                {@render formatIcon(format)}
-                <span>{formatName(format)}</span>
-              </span>
+              {@render formatIcon(format)}
+              <span>{formatName(format)}</span>
               <span class="nav-count">{counts[format]}</span>
             </button>
           {/each}
-        {/if}
-      </nav>
+        </nav>
+      {/if}
+
+      <div class="sidebar-foot">
+        {@render themeControl()}
+      </div>
     </div>
 
     <div class="sidebar-rail" aria-hidden={!sidebarCollapsed} inert={!sidebarCollapsed}>
@@ -2553,34 +3019,49 @@
         aria-expanded={!sidebarCollapsed}
         title="Expand sidebar (Ctrl+B)"
       >
-        <span class="icon-glasses">{@render brandMark()}</span>
-        <span class="icon-expand">{@render expandIcon()}</span>
+        {@render icon("glasses", 22)}
       </button>
-      <nav class="rail-nav" aria-label="Library filters">
+      <nav class="rail-nav" aria-label="Sections">
         <button
           class="rail-item"
-          class:active={formatFilter === "all"}
+          class:active={navSection === "library"}
           type="button"
-          aria-label="All books ({books.length})"
-          aria-pressed={formatFilter === "all"}
-          title="All books ({books.length})"
-          onclick={() => (formatFilter = "all")}
+          aria-label="Library ({books.length})"
+          aria-pressed={navSection === "library"}
+          title="Library"
+          onclick={() => (navSection = "library")}
         >
-          {@render allIcon()}
+          {@render icon("home", 18)}
         </button>
-        {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
-          <button
-            class="rail-item"
-            class:active={formatFilter === format}
-            type="button"
-            aria-label="{formatName(format)} ({counts[format]})"
-            aria-pressed={formatFilter === format}
-            title="{formatName(format)} ({counts[format]})"
-            onclick={() => (formatFilter = format)}
-          >
-            {@render formatIcon(format)}
-          </button>
-        {/each}
+        <button
+          class="rail-item"
+          class:active={navSection === "continue"}
+          type="button"
+          aria-label="Continue reading ({inProgress.length})"
+          aria-pressed={navSection === "continue"}
+          title="Continue reading"
+          onclick={() => (navSection = "continue")}
+        >
+          {@render icon("clock", 18)}
+        </button>
+        <button
+          class="rail-item"
+          type="button"
+          aria-label="Sync"
+          title="Sync"
+          onclick={() => void openSync()}
+        >
+          {@render icon("sync", 18)}
+        </button>
+        <button
+          class="rail-item"
+          type="button"
+          aria-label="Settings"
+          title="Settings"
+          onclick={() => (settingsSheetOpen = true)}
+        >
+          {@render icon("sliders", 18)}
+        </button>
       </nav>
     </div>
   </aside>
@@ -2588,101 +3069,122 @@
   <section class="main">
     <header class="topbar">
       <div class="topbar-left">
-        <div class="view-head">
-          <h1 class="view-title">{viewTitle}</h1>
-          {#if !loading}<span class="view-count">{viewCount}</span>{/if}
-        </div>
+        <h1 class="view-title">{viewTitle}</h1>
+        {#if !loading}<span class="view-count">{viewCount}</span>{/if}
       </div>
 
       <div class="controls">
-        {#if books.length > 0}
-          <div class="filter-chips" role="group" aria-label="Format filters">
+        <label class="search" class:open={mobileSearchOpen}>
+          {@render icon("search", 16)}
+          <span class="sr-only">Search books</span>
+          <input
+            type="search"
+            placeholder="Search titles"
+            bind:value={query}
+            bind:this={searchEl}
+            onkeydown={(event) => {
+              if (event.key === "Escape") {
+                mobileSearchOpen = false;
+                event.currentTarget.blur();
+              }
+            }}
+          />
+        </label>
+        <button
+          class="icon-button search-toggle"
+          type="button"
+          aria-label="Search books"
+          aria-expanded={mobileSearchOpen}
+          onclick={() => {
+            mobileSearchOpen = !mobileSearchOpen;
+            if (mobileSearchOpen) void tick().then(() => searchEl?.focus());
+          }}
+        >
+          {@render icon("search")}
+        </button>
+
+        {#if navSection === "library"}
+          <label class="sort">
+            {@render icon("sort", 15)}
+            <span class="sr-only">Sort books</span>
+            <select bind:value={sortMode}>
+              <option value="newest">Newest</option>
+              <option value="title">Title A–Z</option>
+              <option value="size">Largest</option>
+            </select>
+          </label>
+
+          <div class="view-switch" role="group" aria-label="Library view">
             <button
-              class="chip"
-              class:active={formatFilter === "all"}
+              class="view-button"
+              class:active={view === "gallery"}
               type="button"
-              aria-pressed={formatFilter === "all"}
-              onclick={() => (formatFilter = "all")}
+              aria-label="Gallery view"
+              aria-pressed={view === "gallery"}
+              title="Gallery"
+              onclick={() => setView("gallery")}
             >
-              All<span class="chip-count">{books.length}</span>
+              {@render icon("grid", 16)}
             </button>
-            {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
-              <button
-                class="chip"
-                class:active={formatFilter === format}
-                type="button"
-                aria-pressed={formatFilter === format}
-                onclick={() => (formatFilter = format)}
-              >
-                {formatFormat(format)}<span class="chip-count">{counts[format]}</span>
-              </button>
-            {/each}
+            <button
+              class="view-button"
+              class:active={view === "list"}
+              type="button"
+              aria-label="List view"
+              aria-pressed={view === "list"}
+              title="List"
+              onclick={() => setView("list")}
+            >
+              {@render icon("list", 16)}
+            </button>
           </div>
         {/if}
-        <div class="view-switch" role="group" aria-label="Library view">
-          <button
-            class="view-button"
-            class:active={view === "gallery"}
-            type="button"
-            aria-label="Gallery view"
-            aria-pressed={view === "gallery"}
-            title="Gallery"
-            onclick={() => setView("gallery")}
-          >
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-              <rect x="2" y="2" width="5" height="5"></rect>
-              <rect x="9" y="2" width="5" height="5"></rect>
-              <rect x="2" y="9" width="5" height="5"></rect>
-              <rect x="9" y="9" width="5" height="5"></rect>
-            </svg>
-          </button>
-          <button
-            class="view-button"
-            class:active={view === "list"}
-            type="button"
-            aria-label="List view"
-            aria-pressed={view === "list"}
-            title="List"
-            onclick={() => setView("list")}
-          >
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-              <path d="M2 3.5h2M6.5 3.5h7.5M2 8h2M6.5 8h7.5M2 12.5h2M6.5 12.5h7.5"></path>
-            </svg>
-          </button>
-        </div>
-
-        <label class="search">
-          <span class="sr-only">Search books</span>
-          <input type="search" placeholder="Search titles" bind:value={query} />
-        </label>
-
-        <label class="sort">
-          <span class="sr-only">Sort books</span>
-          <select bind:value={sortMode}>
-            <option value="newest">Newest</option>
-            <option value="title">Title A–Z</option>
-            <option value="size">Largest</option>
-          </select>
-        </label>
 
         <button
-          class="sync-button"
+          class="icon-button sync-status"
           class:on={syncInfo?.configured}
           type="button"
           onclick={() => void openSync()}
+          aria-label="Sync"
           title="Sync progress, highlights and notes"
         >
-          <span class="sync-dot" aria-hidden="true"></span>
-          Sync{syncInfo?.pending ? ` · ${syncInfo.pending}` : ""}
+          {@render icon("sync", 18)}
+          {#if syncInfo?.pending}<span class="count-badge">{syncInfo.pending}</span>{/if}
         </button>
 
         {#if !loading && books.length > 0}
-          <button class="action" type="button" onclick={importFiles} disabled={importing}>
-            {importing ? "Importing…" : "Import files"}<span class="arrow" aria-hidden="true">→</span>
+          <button class="button primary import-button" type="button" onclick={importFiles} disabled={importing}>
+            {@render icon("plus", 16)}
+            {importing ? "Importing…" : "Import"}
           </button>
         {/if}
       </div>
     </header>
+
+    {#if navSection === "library" && books.length > 0}
+      <div class="filter-row" role="group" aria-label="Format filters">
+        <button
+          class="chip"
+          class:active={formatFilter === "all"}
+          type="button"
+          aria-pressed={formatFilter === "all"}
+          onclick={() => (formatFilter = "all")}
+        >
+          All<span class="chip-count">{books.length}</span>
+        </button>
+        {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
+          <button
+            class="chip"
+            class:active={formatFilter === format}
+            type="button"
+            aria-pressed={formatFilter === format}
+            onclick={() => (formatFilter = format)}
+          >
+            {formatName(format)}<span class="chip-count">{counts[format]}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
 
     <div class="workspace">
       {#if importing}
@@ -2691,9 +3193,9 @@
 
       {#if loading}
         <div class="gallery-pane" aria-busy="true">
-          <p class="sr-only">Opening the catalogue…</p>
+          <p class="sr-only">Opening your library…</p>
           <ul class="gallery" aria-hidden="true">
-            {#each Array(9) as _, index (index)}
+            {#each Array(10) as _, index (index)}
               <li>
                 <span class="tile tile-skeleton">
                   <span class="tile-cover"><span class="skeleton"></span></span>
@@ -2707,69 +3209,109 @@
       {:else if books.length === 0}
         <div
           class="empty"
-          in:fade={{ duration: prefersReducedMotion.current ? 0 : 180 }}
+          in:fade={{ duration: prefersReducedMotion.current ? 0 : 220 }}
         >
-          <div class="empty-copy">
-            <h2>Nothing<br />on the shelf<br />yet.</h2>
-            <p class="lede">
-              Pick the books you want on the shelf and Spectacles will index them — one catalogue,
-              stored on this machine.
-            </p>
+          <div class="empty-art" aria-hidden="true">
+            <span class="empty-book b1"></span>
+            <span class="empty-book b2"></span>
+            <span class="empty-book b3"></span>
           </div>
-          <aside class="field-card">
-            <div>
-              <p class="field-label">What goes in</p>
-              <p class="field-formats">EPUB<br />PDF<br />MD</p>
-            </div>
-            <div class="field-foot">
-              <p class="field-note">
-                Content-hashed with BLAKE3, indexed in SQLite. Local-first — no account needed,
-                sync is optional.
-              </p>
-              <button class="action" type="button" onclick={importFiles} disabled={importing}>
-                {importing ? "Importing…" : "Import files"}
-                <span class="arrow" aria-hidden="true">→</span>
+          <h2>Your library starts here</h2>
+          <p class="lede">
+            Add EPUB, PDF, Markdown or text files. Everything stays on this device —
+            no account needed, sync is optional.
+          </p>
+          <button class="button primary large" type="button" onclick={importFiles} disabled={importing}>
+            {@render icon("plus", 18)}
+            {importing ? "Importing…" : "Import books"}
+          </button>
+        </div>
+      {:else if navSection === "continue"}
+        <div class="gallery-pane" in:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}>
+          {#if inProgress.length === 0}
+            <div class="no-matches">
+              <p>Nothing in progress yet. Open a book and it will show up here.</p>
+              <button class="text-action" type="button" onclick={() => (navSection = "library")}>
+                Browse library
               </button>
             </div>
-          </aside>
+          {:else}
+            <ul class="gallery">
+              {#each inProgress as book, index (book.hash)}
+                {@const preview = previews[book.hash]}
+                {@const readProgress = progress[book.hash] ?? 0}
+                <li
+                  in:fly={{
+                    y: prefersReducedMotion.current ? 0 : 10,
+                    duration: prefersReducedMotion.current ? 0 : 180,
+                    delay: prefersReducedMotion.current ? 0 : Math.min(index, 10) * 14,
+                  }}
+                  animate:flip={{ duration: prefersReducedMotion.current ? 0 : 180 }}
+                >
+                  <button
+                    class="tile"
+                    type="button"
+                    title={book.path}
+                    onclick={() => onBookTap(book)}
+                    ondblclick={() => onBookOpen(book)}
+                  >
+                    <span class="tile-cover">
+                      {@render coverContent(book, preview, "15px")}
+                      {#if readProgress > 0.005}
+                        <span
+                          class="tile-progress"
+                          style="width: {(Math.min(1, readProgress) * 100).toFixed(1)}%"
+                        ></span>
+                      {/if}
+                    </span>
+                    <span class="tile-title">{titleFromPath(book.path)}</span>
+                    <span class="tile-meta">{formatPercent(readProgress)} read</span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
         </div>
       {:else}
         {#if view === "gallery"}
           <div
             class="gallery-pane"
-            in:fade={{ duration: prefersReducedMotion.current ? 0 : 130 }}
+            in:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
           >
-            {#if inProgress.length > 0}
-              <section class="continue-shelf" aria-label="Continue reading">
-                <p class="continue-label">Continue reading</p>
-                <div class="continue-row">
-                  {#each inProgress.slice(0, 3) as book (book.hash)}
-                    {@const shelfPreview = previews[book.hash]}
-                    {@const shelfPercent = progress[book.hash] ?? 0}
-                    <button class="continue-card" type="button" onclick={() => void openBook(book)}>
-                      <span class="continue-cover" data-format={book.format}>
-                        {#if canHavePreview(book.format) && shelfPreview === undefined}
-                          <span class="skeleton" aria-hidden="true"></span>
-                        {:else if shelfPreview}
-                          <img src={shelfPreview} alt="" loading="lazy" decoding="async" />
-                        {:else}
-                          <span class="tile-initial" aria-hidden="true">
-                            {titleFromPath(book.path).charAt(0).toUpperCase()}
-                          </span>
-                        {/if}
-                      </span>
-                      <span class="continue-info">
-                        <span class="continue-title">{titleFromPath(book.path)}</span>
-                        <span class="continue-progress" aria-hidden="true">
-                          <span style="width: {(Math.min(1, shelfPercent) * 100).toFixed(1)}%"></span>
-                        </span>
-                        <span class="continue-meta">
-                          {formatPercent(shelfPercent)} · Resume <span aria-hidden="true">→</span>
-                        </span>
-                      </span>
-                    </button>
-                  {/each}
+            {#if heroBook}
+              {@const heroPreview = previews[heroBook.hash]}
+              {@const heroPercent = progress[heroBook.hash] ?? 0}
+              <section class="continue-hero" aria-label="Continue reading">
+                <button class="hero-cover" type="button" onclick={() => void openBook(heroBook)} aria-label="Resume {titleFromPath(heroBook.path)}">
+                  {@render coverContent(heroBook, heroPreview, "13px")}
+                </button>
+                <div class="hero-info">
+                  <p class="hero-eyebrow">Continue reading</p>
+                  <h2 class="hero-title">{titleFromPath(heroBook.path)}</h2>
+                  <p class="hero-meta">{formatName(heroBook.format)} · {formatPercent(heroPercent)} read</p>
+                  <div class="hero-progress" aria-hidden="true">
+                    <span style="width: {(Math.min(1, heroPercent) * 100).toFixed(1)}%"></span>
+                  </div>
+                  <button class="button primary" type="button" onclick={() => void openBook(heroBook)}>
+                    {@render icon("play", 16)} Resume
+                  </button>
                 </div>
+                {#if shelfBooks.length > 1}
+                  <div class="hero-queue">
+                    {#each shelfBooks.slice(1) as book (book.hash)}
+                      {@const queuePreview = previews[book.hash]}
+                      <button class="queue-card" type="button" onclick={() => void openBook(book)}>
+                        <span class="queue-cover">
+                          {@render coverContent(book, queuePreview, "10px")}
+                        </span>
+                        <span class="queue-info">
+                          <span class="queue-title">{titleFromPath(book.path)}</span>
+                          <span class="queue-meta">{formatPercent(progress[book.hash] ?? 0)}</span>
+                        </span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
               </section>
             {/if}
             {#if visible.length === 0}
@@ -2785,10 +3327,10 @@
                   <li
                     in:fly={{
                       y: prefersReducedMotion.current ? 0 : 10,
-                      duration: prefersReducedMotion.current ? 0 : 160,
-                      delay: prefersReducedMotion.current ? 0 : Math.min(index, 10) * 12,
+                      duration: prefersReducedMotion.current ? 0 : 180,
+                      delay: prefersReducedMotion.current ? 0 : Math.min(index, 10) * 14,
                     }}
-                    animate:flip={{ duration: prefersReducedMotion.current ? 0 : 160 }}
+                    animate:flip={{ duration: prefersReducedMotion.current ? 0 : 180 }}
                   >
                     <button
                       class="tile"
@@ -2799,17 +3341,8 @@
                       onclick={() => onBookTap(book)}
                       ondblclick={() => onBookOpen(book)}
                     >
-                      <span class="tile-cover" data-format={book.format}>
-                        {#if canHavePreview(book.format) && preview === undefined}
-                          <span class="skeleton" aria-hidden="true"></span>
-                        {:else if preview}
-                          <img src={preview} alt="" loading="lazy" decoding="async" />
-                        {:else}
-                          <span class="tile-format">{formatFormat(book.format)}</span>
-                          <span class="tile-initial" aria-hidden="true">
-                            {titleFromPath(book.path).charAt(0).toUpperCase()}
-                          </span>
-                        {/if}
+                      <span class="tile-cover">
+                        {@render coverContent(book, preview, "15px")}
                         {#if readProgress > 0.005}
                           <span
                             class="tile-progress"
@@ -2830,10 +3363,9 @@
         {:else}
           <div
             class="list-pane"
-            in:fade={{ duration: prefersReducedMotion.current ? 0 : 130 }}
+            in:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
           >
             <div class="columns" aria-hidden="true">
-              <span>№</span>
               <span>Title</span>
               <span>Format</span>
               <span>Size</span>
@@ -2851,10 +3383,10 @@
                   <li
                     in:fly={{
                       y: prefersReducedMotion.current ? 0 : 5,
-                      duration: prefersReducedMotion.current ? 0 : 140,
-                      delay: prefersReducedMotion.current ? 0 : Math.min(index, 6) * 10,
+                      duration: prefersReducedMotion.current ? 0 : 160,
+                      delay: prefersReducedMotion.current ? 0 : Math.min(index, 6) * 12,
                     }}
-                    animate:flip={{ duration: prefersReducedMotion.current ? 0 : 140 }}
+                    animate:flip={{ duration: prefersReducedMotion.current ? 0 : 160 }}
                   >
                     <button
                       class="row"
@@ -2865,12 +3397,10 @@
                       onclick={() => onBookTap(book)}
                       ondblclick={() => onBookOpen(book)}
                     >
-                      <span class="num">{String(index + 1).padStart(2, "0")}</span>
                       <span class="row-title">{titleFromPath(book.path)}</span>
                       <span class="row-format">
-                        <span class="swatch" data-format={book.format} aria-hidden="true"></span>{formatFormat(
-                          book.format,
-                        )}
+                        {@render formatIcon(book.format, 15)}
+                        {formatFormat(book.format)}
                       </span>
                       <span class="size">{formatBytes(book.size)}</span>
                       <span class="added">{formatAdded(book.addedAt)}</span>
@@ -2882,47 +3412,34 @@
           </div>
         {/if}
 
-        <aside class="overview" class:collapsed={overviewCollapsed} aria-label="Overview">
+        <aside class="overview" class:collapsed={overviewCollapsed} aria-label="Details">
           <div class="overview-expanded" aria-hidden={overviewCollapsed} inert={overviewCollapsed}>
             <div class="overview-tools">
               <button
-                class="overview-collapse"
+                class="icon-button subtle"
                 type="button"
                 onclick={toggleOverview}
-                aria-label="Collapse overview"
+                aria-label="Collapse details"
                 aria-expanded={!overviewCollapsed}
-                title="Collapse overview"
+                title="Collapse details"
               >
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-                  <rect x="1.75" y="2.75" width="12.5" height="10.5"></rect>
-                  <line x1="10.25" y1="2.75" x2="10.25" y2="13.25"></line>
-                  <path d="M6.5 5.75 9 8l-2.5 2.25"></path>
-                </svg>
+                {@render icon("chevronRight", 18)}
               </button>
             </div>
             {#key selected?.hash ?? "summary"}
               <div
                 class="overview-body"
-                in:fade={{ duration: prefersReducedMotion.current ? 0 : 140 }}
+                in:fade={{ duration: prefersReducedMotion.current ? 0 : 160 }}
               >
               {#if selected}
                 {@const detailPreview = previews[selected.hash]}
-                <div class="plate" data-format={selected.format}>
-                  {#if canHavePreview(selected.format) && detailPreview === undefined}
-                    <span class="skeleton" aria-hidden="true"></span>
-                  {:else if detailPreview}
-                    <img src={detailPreview} alt="" decoding="async" />
-                  {:else}
-                    <span class="plate-format">{formatFormat(selected.format)}</span>
-                    <span class="plate-initial" aria-hidden="true">
-                      {titleFromPath(selected.path).charAt(0).toUpperCase()}
-                    </span>
-                  {/if}
+                <div class="detail-cover">
+                  {@render coverContent(selected, detailPreview, "18px")}
                 </div>
                 <h2 class="detail-title">{titleFromPath(selected.path)}</h2>
                 {#if canRead(selected.format)}
-                  <button class="read-button" type="button" onclick={() => openBook(selected)}>
-                    Read <span aria-hidden="true">→</span>
+                  <button class="button primary read-button" type="button" onclick={() => openBook(selected)}>
+                    {@render icon("play", 16)} Read
                   </button>
                 {/if}
                 <dl class="facts">
@@ -2934,10 +3451,10 @@
                 </dl>
                 {#if confirmRemove === selected.hash}
                   <div class="remove-confirm">
-                    <p>Remove from the library? The file stays on disk.</p>
+                    <p>Remove from your library? The file stays on disk.</p>
                     <div class="remove-actions">
                       <button
-                        class="danger"
+                        class="button danger"
                         type="button"
                         onclick={() => void removeSelected(selected)}
                         disabled={removing === selected.hash}
@@ -2945,7 +3462,7 @@
                         {removing === selected.hash ? "Removing…" : "Remove"}
                       </button>
                       <button
-                        class="keep"
+                        class="button ghost"
                         type="button"
                         onclick={() => (confirmRemove = null)}
                         disabled={removing === selected.hash}
@@ -2960,22 +3477,23 @@
                     type="button"
                     onclick={() => (confirmRemove = selected.hash)}
                   >
-                    Remove from library
+                    {@render icon("trash", 15)} Remove from library
                   </button>
                 {/if}
               {:else}
                 <p class="overview-label">Overview</p>
-                <p class="overview-count">{String(books.length).padStart(2, "0")}</p>
+                <p class="overview-count">{books.length}</p>
                 <p class="overview-count-label">
-                  {books.length === 1 ? "book" : "books"} · {formatBytes(totalSize)} on this machine
+                  {books.length === 1 ? "book" : "books"} · {formatBytes(totalSize)} on this device
                 </p>
-                <p class="overview-hint">Click a book to inspect it. Double-click to read.</p>
+                <p class="overview-hint">Click a book to see details. Double-click to read.</p>
 
                 <div class="overview-section">
                   <p class="overview-label">Formats</p>
                   {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
                     <p class="overview-format">
-                      <span class="swatch" data-format={format} aria-hidden="true"></span>{formatName(format)}
+                      {@render formatIcon(format, 15)}
+                      {formatName(format)}
                       <span class="overview-format-count">{counts[format]}</span>
                     </p>
                   {/each}
@@ -3008,20 +3526,16 @@
 
           <div class="overview-rail" aria-hidden={!overviewCollapsed} inert={!overviewCollapsed}>
             <button
-              class="overview-expand"
+              class="icon-button subtle"
               type="button"
               onclick={toggleOverview}
-              aria-label="Expand overview"
+              aria-label="Expand details"
               aria-expanded={!overviewCollapsed}
-              title="Expand overview"
+              title="Expand details"
             >
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-                <rect x="1.75" y="2.75" width="12.5" height="10.5"></rect>
-                <line x1="10.25" y1="2.75" x2="10.25" y2="13.25"></line>
-                <path d="M9.5 5.75 7 8l2.5 2.25"></path>
-              </svg>
+              {@render icon("back", 18)}
             </button>
-            <p class="rail-label">Overview</p>
+            <p class="rail-label">Details</p>
           </div>
         </aside>
       {/if}
@@ -3033,38 +3547,95 @@
         class:error={!!error}
         role="status"
         aria-live="polite"
-        in:fly={{ y: prefersReducedMotion.current ? 0 : 8, duration: prefersReducedMotion.current ? 0 : 160 }}
-        out:fade={{ duration: prefersReducedMotion.current ? 0 : 120 }}
+        in:fly={{ y: prefersReducedMotion.current ? 0 : 8, duration: prefersReducedMotion.current ? 0 : 180 }}
+        out:fade={{ duration: prefersReducedMotion.current ? 0 : 140 }}
       >
-        <span class="dot" class:error={!!error} aria-hidden="true"></span>
+        {@render icon(error ? "alert" : "check", 16)}
         <span class="message-text">{error ?? status}</span>
+        <button class="icon-button subtle message-close" type="button" aria-label="Dismiss message" onclick={() => { error = null; status = null; }}>
+          {@render icon("close", 14)}
+        </button>
       </footer>
     {/if}
 
     <button
-      class="import-stamp"
+      class="fab"
       type="button"
       onclick={importFiles}
       disabled={importing}
-      aria-label="Import files"
-      title="Import files"
+      aria-label="Import books"
+      title="Import books"
     >
-      <span class="stamp-plus" aria-hidden="true">＋</span>
-      <span class="stamp-label">{importing ? "…" : "Add"}</span>
+      {@render icon("plus", 22)}
     </button>
+
+    <nav class="bottom-nav" aria-label="Primary">
+      <button
+        class="bottom-item"
+        class:active={navSection === "library"}
+        type="button"
+        aria-pressed={navSection === "library"}
+        onclick={() => (navSection = "library")}
+      >
+        {@render icon("home", 20)}
+        <span>Library</span>
+      </button>
+      <button
+        class="bottom-item"
+        class:active={navSection === "continue"}
+        type="button"
+        aria-pressed={navSection === "continue"}
+        onclick={() => (navSection = "continue")}
+      >
+        {@render icon("clock", 20)}
+        <span>Continue</span>
+      </button>
+      <button
+        class="bottom-item"
+        type="button"
+        onclick={() => (settingsSheetOpen = true)}
+      >
+        {@render icon("sliders", 20)}
+        <span>Settings</span>
+      </button>
+    </nav>
   </section>
 </div>
 
+{#if settingsSheetOpen}
+  <button class="scrim" type="button" aria-label="Close settings" onclick={() => (settingsSheetOpen = false)}></button>
+  <div class="sheet settings-sheet" role="dialog" aria-modal="true" aria-label="Settings">
+    <header class="sheet-head">
+      <h2>Settings</h2>
+      <button class="icon-button" type="button" onclick={() => (settingsSheetOpen = false)} aria-label="Close settings">
+        {@render icon("close", 18)}
+      </button>
+    </header>
+    <div class="option-row">
+      <span class="option-label">Appearance</span>
+      {@render themeControl()}
+    </div>
+    <div class="option-row">
+      <span class="option-label">Sync</span>
+      <button class="button ghost wide" type="button" onclick={() => { settingsSheetOpen = false; void openSync(); }}>
+        {@render icon("sync", 16)}
+        {syncInfo?.configured ? `Signed in as ${syncInfo.username}` : "Set up sync"}
+      </button>
+    </div>
+    <p class="sheet-note">Books, progress and notes live on this device. Sync is optional and works over your own network.</p>
+  </div>
+{/if}
+
 {#if syncOpen}
-  <button class="sync-scrim" type="button" aria-label="Close sync" onclick={closeSync}></button>
-  <div class="sync-dialog" role="dialog" aria-modal="true" aria-label="Sync">
-    <header class="sync-head">
+  <button class="scrim" type="button" aria-label="Close sync" onclick={closeSync}></button>
+  <div class="sheet sync-dialog" role="dialog" aria-modal="true" aria-label="Sync">
+    <header class="sheet-head">
       <div>
-        <p class="sync-label">Sync</p>
-        <p class="sync-sub">LAN or your own server · local-first</p>
+        <h2>Sync</h2>
+        <p class="sheet-sub">Your own server, over LAN · local-first</p>
       </div>
-      <button class="step-button" type="button" onclick={closeSync} aria-label="Close sync" title="Close">
-        ×
+      <button class="icon-button" type="button" onclick={closeSync} aria-label="Close sync" title="Close">
+        {@render icon("close", 18)}
       </button>
     </header>
     {#if syncInfo?.configured}
@@ -3088,15 +3659,16 @@
       {/if}
       <div class="sync-actions">
         <button
-          class="sync-primary"
+          class="button primary"
           type="button"
           onclick={() => void runSync(true)}
           disabled={syncBusy}
         >
+          {@render icon("sync", 16)}
           {syncBusy ? "Syncing…" : "Sync now"}
         </button>
         <button
-          class="sync-secondary"
+          class="button ghost"
           type="button"
           onclick={() => void signOutSync()}
           disabled={syncBusy}
@@ -3112,7 +3684,7 @@
           void submitSync("login");
         }}
       >
-        <label class="sync-field">
+        <label class="field">
           <span>Server URL</span>
           <input
             type="url"
@@ -3124,7 +3696,7 @@
             spellcheck="false"
           />
         </label>
-        <label class="sync-field">
+        <label class="field">
           <span>Username</span>
           <input
             type="text"
@@ -3134,7 +3706,7 @@
             spellcheck="false"
           />
         </label>
-        <label class="sync-field">
+        <label class="field">
           <span>Password</span>
           <input
             type="password"
@@ -3150,17 +3722,15 @@
           <p class="sync-message" role="status">{syncMessage}</p>
         {/if}
         <p class="sync-hint">
-          Both devices need the same server and account. Books, progress, highlights and notes
-          sync through the server to your other devices. Use the LAN address of the machine
-          running <code>spectacles-sync</code> — create an account on the first device, then sign
-          in with that account on your other devices.
+          Both devices need the same server and account. Run <code>spectacles-sync</code> on one
+          machine, create an account there, then sign in with it on your other devices.
         </p>
         <div class="sync-actions">
-          <button class="sync-primary" type="submit" disabled={syncBusy}>
+          <button class="button primary" type="submit" disabled={syncBusy}>
             {syncBusy ? "Signing in…" : "Sign in"}
           </button>
           <button
-            class="sync-secondary"
+            class="button ghost"
             type="button"
             onclick={() => void submitSync("register")}
             disabled={syncBusy}
@@ -3177,42 +3747,33 @@
   {@const book = sheetBook}
   {@const sheetPreview = previews[book.hash]}
   <button
-    class="book-scrim"
+    class="scrim"
     type="button"
     aria-label="Close book details"
     onclick={() => (sheetBook = null)}
   ></button>
-  <div class="book-sheet" role="dialog" aria-modal="true" aria-label="Book details">
+  <div class="sheet book-sheet" role="dialog" aria-modal="true" aria-label="Book details">
     <header class="book-sheet-head">
-      <div class="plate" data-format={book.format}>
-        {#if canHavePreview(book.format) && sheetPreview === undefined}
-          <span class="skeleton" aria-hidden="true"></span>
-        {:else if sheetPreview}
-          <img src={sheetPreview} alt="" decoding="async" />
-        {:else}
-          <span class="plate-format">{formatFormat(book.format)}</span>
-          <span class="plate-initial" aria-hidden="true">
-            {titleFromPath(book.path).charAt(0).toUpperCase()}
-          </span>
-        {/if}
+      <div class="book-sheet-cover">
+        {@render coverContent(book, sheetPreview, "13px")}
       </div>
       <div class="book-sheet-id">
         <h2 class="detail-title">{titleFromPath(book.path)}</h2>
         <p class="book-sheet-meta">{formatName(book.format)} · {formatBytes(book.size)}</p>
       </div>
       <button
-        class="step-button"
+        class="icon-button"
         type="button"
         onclick={() => (sheetBook = null)}
         aria-label="Close book details"
         title="Close"
       >
-        ×
+        {@render icon("close", 18)}
       </button>
     </header>
     {#if canRead(book.format)}
-      <button class="read-button" type="button" onclick={readFromSheet}>
-        Read <span aria-hidden="true">→</span>
+      <button class="button primary large read-button" type="button" onclick={readFromSheet}>
+        {@render icon("play", 16)} Read
       </button>
     {/if}
     <dl class="facts">
@@ -3222,10 +3783,10 @@
     </dl>
     {#if confirmRemove === book.hash}
       <div class="remove-confirm">
-        <p>Remove from the library? The file stays on disk.</p>
+        <p>Remove from your library? The file stays on disk.</p>
         <div class="remove-actions">
           <button
-            class="danger"
+            class="button danger"
             type="button"
             onclick={() => void removeSelected(book)}
             disabled={removing === book.hash}
@@ -3233,7 +3794,7 @@
             {removing === book.hash ? "Removing…" : "Remove"}
           </button>
           <button
-            class="keep"
+            class="button ghost"
             type="button"
             onclick={() => (confirmRemove = null)}
             disabled={removing === book.hash}
@@ -3244,7 +3805,7 @@
       </div>
     {:else}
       <button class="remove-button" type="button" onclick={() => (confirmRemove = book.hash)}>
-        Remove from library
+        {@render icon("trash", 15)} Remove from library
       </button>
     {/if}
   </div>
@@ -3258,6 +3819,228 @@
     overflow: hidden;
   }
 
+  .stage {
+    display: grid;
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  .stage > .reader,
+  .stage > .shell {
+    grid-area: 1 / 1;
+    min-height: 0;
+  }
+
+  /* ---------- Shared controls ---------- */
+
+  .button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 38px;
+    padding: 0 16px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-m);
+    background: var(--raised);
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      background var(--dur-fast) ease,
+      border-color var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      transform var(--dur-fast) var(--ease-out),
+      box-shadow var(--dur-fast) ease;
+  }
+
+  .button:hover:not(:disabled) {
+    border-color: var(--line-strong);
+    background: var(--surface);
+    box-shadow: var(--shadow-1);
+  }
+
+  .button:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .button:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .button.primary {
+    border-color: transparent;
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+
+  .button.primary:hover:not(:disabled) {
+    background: var(--accent-strong);
+    box-shadow: var(--shadow-2);
+  }
+
+  .button.ghost {
+    border-color: transparent;
+    background: transparent;
+  }
+
+  .button.ghost:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+    box-shadow: none;
+  }
+
+  .button.danger {
+    border-color: transparent;
+    background: var(--danger);
+    color: #fff;
+  }
+
+  .button.danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger) 85%, black);
+  }
+
+  .button.large {
+    height: 48px;
+    padding: 0 24px;
+    font-size: 15px;
+    border-radius: var(--r-m);
+  }
+
+  .button.wide {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .icon-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 38px;
+    height: 38px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: var(--r-m);
+    background: transparent;
+    color: var(--ink-2);
+    cursor: pointer;
+    transition:
+      background var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      transform var(--dur-fast) var(--ease-out);
+  }
+
+  .icon-button:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+    color: var(--ink);
+  }
+
+  .icon-button:active:not(:disabled) {
+    transform: scale(0.92);
+  }
+
+  .icon-button:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .icon-button.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .icon-button.subtle {
+    width: 32px;
+    height: 32px;
+    border-radius: var(--r-s);
+  }
+
+  .text-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 38px;
+    padding: 0 13px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-m);
+    background: transparent;
+    color: var(--ink);
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      background var(--dur-fast) ease,
+      border-color var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      transform var(--dur-fast) var(--ease-out);
+  }
+
+  .text-button:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+  }
+
+  .text-button:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .text-button:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .text-button.primary {
+    border-color: transparent;
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+
+  .text-button.primary:hover:not(:disabled) {
+    background: var(--accent-strong);
+  }
+
+  .count-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--r-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .text-action {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font-size: 13.5px;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  /* ---------- Shell ---------- */
+
   .shell {
     display: flex;
     height: 100vh;
@@ -3265,32 +4048,28 @@
     overflow: hidden;
   }
 
-  /* ---------- Sidebar (collapsible) ---------- */
-
   .sidebar {
     position: relative;
     flex: none;
-    width: 228px;
+    width: 232px;
     overflow: hidden;
     background: var(--surface);
-    box-shadow: inset -1.5px 0 0 var(--ink);
-    /* The width snaps: animating it reflowed the whole workspace (gallery grid,
-       previews) every frame. Inner panels still fade/slide on the compositor. */
+    border-right: 1px solid var(--line);
   }
 
   .sidebar.collapsed {
-    width: 56px;
+    width: 60px;
   }
 
   .sidebar-expanded {
     display: flex;
     flex-direction: column;
-    width: 228px;
+    width: 232px;
     height: 100%;
     min-height: 0;
     transition:
-      opacity 110ms ease,
-      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      opacity 120ms ease,
+      transform 220ms var(--ease-spring);
   }
 
   .sidebar.collapsed .sidebar-expanded {
@@ -3307,13 +4086,13 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    width: 56px;
+    width: 60px;
     opacity: 0;
     pointer-events: none;
     transform: translateX(10px);
     transition:
       opacity 120ms ease,
-      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      transform 220ms var(--ease-spring);
   }
 
   .sidebar.collapsed .sidebar-rail {
@@ -3322,225 +4101,202 @@
     transform: translateX(0);
     transition:
       opacity 140ms ease 50ms,
-      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      transform 220ms var(--ease-spring);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 18px 14px 14px 18px;
+  }
+
+  .brand-text {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .brand-mark {
+    display: inline-flex;
+    color: var(--accent);
+  }
+
+  .wordmark {
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
   }
 
   .rail-brand {
-    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
     width: 100%;
-    height: 82px;
+    height: 60px;
     padding: 0;
     border: 0;
-    border-bottom: 1.5px solid var(--ink);
-    border-radius: 0;
     background: transparent;
-    color: var(--field);
+    color: var(--accent);
     cursor: pointer;
-    transition:
-      background 140ms ease,
-      color 140ms ease;
+    transition: background var(--dur-fast) ease;
   }
 
-  .rail-brand:hover,
-  .rail-brand:focus-visible {
+  .rail-brand:hover {
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+  }
+
+  .side-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 12px;
+  }
+
+  .side-nav.formats {
+    margin-top: 8px;
+    overflow-y: auto;
+  }
+
+  .nav-label {
+    margin: 10px 10px 6px;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+  }
+
+  .nav-item {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 9px 11px;
+    border: 0;
+    border-radius: var(--r-m);
+    background: transparent;
+    color: var(--ink-2);
+    font-size: 14px;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background var(--dur-fast) ease,
+      color var(--dur-fast) ease;
+  }
+
+  .nav-item:hover {
     background: color-mix(in srgb, var(--ink) 6%, transparent);
     color: var(--ink);
   }
 
-  .rail-brand .icon-glasses,
-  .rail-brand .icon-expand {
-    position: absolute;
-    display: inline-flex;
-    transition:
-      opacity 140ms ease,
-      transform 180ms cubic-bezier(0.32, 0.72, 0, 1);
+  .nav-item.active {
+    background: var(--accent-soft);
+    color: var(--accent);
   }
 
-  .rail-brand .icon-expand {
-    opacity: 0;
-    transform: translateX(-6px) scale(0.86);
+  .nav-count {
+    margin-left: auto;
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    opacity: 0.7;
   }
 
-  .rail-brand:hover .icon-glasses,
-  .rail-brand:focus-visible .icon-glasses {
-    opacity: 0;
-    transform: scale(0.9);
-  }
-
-  .rail-brand:hover .icon-expand,
-  .rail-brand:focus-visible .icon-expand {
-    opacity: 1;
-    transform: translateX(0) scale(1);
+  .sync-dot {
+    width: 7px;
+    height: 7px;
+    margin-left: auto;
+    border-radius: 50%;
+    background: var(--accent);
   }
 
   .rail-nav {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     width: 100%;
-    padding: 14px 0;
+    padding: 10px 0;
   }
 
   .rail-item {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 36px;
-    height: 36px;
+    width: 40px;
+    height: 40px;
     padding: 0;
     border: 0;
-    border-radius: 0;
+    border-radius: var(--r-m);
     background: transparent;
-    color: var(--ink);
+    color: var(--ink-2);
     cursor: pointer;
     transition:
-      background 120ms ease,
-      color 120ms ease,
-      transform 90ms ease;
+      background var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      transform var(--dur-fast) var(--ease-out);
   }
 
   .rail-item:hover {
-    background: color-mix(in srgb, var(--ink) 8%, transparent);
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+    color: var(--ink);
   }
 
   .rail-item.active {
-    background: var(--ink);
-    color: var(--paper);
+    background: var(--accent-soft);
+    color: var(--accent);
   }
 
   .rail-item:active {
     transform: scale(0.92);
   }
 
-  .brand {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 8px;
-    height: 82px;
-    padding: 18px 12px 16px 20px;
-    border-bottom: 1.5px solid var(--ink);
+  .sidebar-foot {
+    margin-top: auto;
+    padding: 14px;
+    border-top: 1px solid var(--line);
   }
 
-  .brand-text {
+  .theme-seg {
     display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-m);
+    background: var(--sunken);
   }
 
-  .brand-toggle {
+  .theme-seg button {
     display: inline-flex;
-    flex: none;
     align-items: center;
     justify-content: center;
-    width: 28px;
-    height: 28px;
-    padding: 0;
-    border: 1px solid transparent;
-    border-radius: 0;
-    background: transparent;
-    color: var(--muted);
-    cursor: pointer;
-    transition:
-      background 140ms ease,
-      color 140ms ease,
-      border-color 140ms ease,
-      transform 90ms ease;
-  }
-
-  .brand-toggle:hover {
-    border-color: var(--ink);
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .brand-toggle:active {
-    transform: scale(0.92);
-  }
-
-  .wordmark {
-    font-family: var(--f-display);
-    font-weight: 800;
-    font-size: 32px;
-    line-height: 0.82;
-    letter-spacing: 0.02em;
-    text-transform: uppercase;
-  }
-
-  .tagline {
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-
-  nav {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 14px 12px;
-    overflow-y: auto;
-  }
-
-  .nav-label {
-    margin: 12px 8px 6px;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-
-  .nav-label:first-child {
-    margin-top: 0;
-  }
-
-  .nav-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 8px;
+    gap: 5px;
+    flex: 1;
+    height: 32px;
+    padding: 0 6px;
     border: 0;
-    border-radius: 0;
+    border-radius: var(--r-s);
     background: transparent;
-    font-size: 13px;
-    text-align: left;
+    color: var(--ink-2);
+    font-size: 12px;
+    font-weight: 600;
     cursor: pointer;
     transition:
-      background 120ms ease,
-      color 120ms ease;
+      background var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      box-shadow var(--dur-fast) ease;
   }
 
-  .nav-item:hover {
-    background: color-mix(in srgb, var(--ink) 6%, transparent);
+  .theme-seg button:hover {
+    color: var(--ink);
   }
 
-  .nav-item.active {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .nav-format {
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
-  }
-
-  .nav-icon {
-    flex: none;
-  }
-
-  .nav-count {
-    font-family: var(--f-mono);
-    font-size: 11px;
-    opacity: 0.65;
+  .theme-seg button.active {
+    background: var(--raised);
+    color: var(--ink);
+    box-shadow: var(--shadow-1);
   }
 
   /* ---------- Main pane ---------- */
@@ -3558,18 +4314,10 @@
     align-items: center;
     justify-content: space-between;
     gap: 16px;
-    padding: 12px clamp(16px, 2.4vw, 28px);
-    border-bottom: 1.5px solid var(--ink);
+    padding: 16px clamp(16px, 2.4vw, 28px) 12px;
   }
 
   .topbar-left {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    min-width: 0;
-  }
-
-  .view-head {
     display: flex;
     align-items: baseline;
     gap: 12px;
@@ -3578,21 +4326,17 @@
 
   .view-title {
     margin: 0;
-    font-family: var(--f-display);
+    font-size: 24px;
     font-weight: 800;
-    font-size: 28px;
-    line-height: 0.85;
-    letter-spacing: 0.01em;
-    text-transform: uppercase;
+    letter-spacing: -0.02em;
     white-space: nowrap;
   }
 
   .view-count {
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
     white-space: nowrap;
   }
 
@@ -3601,13 +4345,73 @@
     align-items: center;
     justify-content: flex-end;
     gap: 8px;
-    flex-wrap: wrap;
+  }
+
+  .search {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 38px;
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-m);
+    background: var(--raised);
+    color: var(--ink-3);
+    transition:
+      border-color var(--dur-fast) ease,
+      box-shadow var(--dur-fast) ease;
+  }
+
+  .search:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--focus);
+  }
+
+  .search input {
+    width: 170px;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font-size: 13.5px;
+    outline: none;
+  }
+
+  .search input::placeholder {
+    color: var(--ink-3);
+  }
+
+  .search-toggle {
+    display: none;
+  }
+
+  .sort {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 38px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-m);
+    background: var(--raised);
+    color: var(--ink-2);
+  }
+
+  .sort select {
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    outline: none;
   }
 
   .view-switch {
     display: inline-flex;
-    border: 1px solid var(--line);
-    transition: border-color 120ms ease;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-m);
+    background: var(--sunken);
   }
 
   .view-button {
@@ -3615,382 +4419,94 @@
     align-items: center;
     justify-content: center;
     width: 32px;
-    height: 30px;
+    height: 32px;
     padding: 0;
     border: 0;
-    border-radius: 0;
+    border-radius: var(--r-s);
     background: transparent;
-    color: var(--muted);
+    color: var(--ink-3);
     cursor: pointer;
     transition:
-      background 120ms ease,
-      color 120ms ease,
-      transform 80ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      background var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      box-shadow var(--dur-fast) ease;
   }
 
   .view-button:hover {
-    background: color-mix(in srgb, var(--ink) 6%, transparent);
     color: var(--ink);
   }
 
   .view-button.active {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .view-button:active {
-    transform: scale(0.92);
-  }
-
-  .search input {
-    width: 180px;
-    height: 32px;
-    padding: 0 10px;
-    border: 1px solid var(--line);
-    border-radius: 0;
-    background: transparent;
+    background: var(--raised);
     color: var(--ink);
-    font-size: 13px;
-    transition:
-      border-color 140ms ease,
-      outline-color 140ms ease;
+    box-shadow: var(--shadow-1);
   }
 
-  .search input::placeholder {
-    color: var(--muted);
+  .sync-status {
+    position: relative;
   }
 
-  .search input:focus-visible {
-    border-color: var(--field);
-    box-shadow: none;
-    outline: 2px solid var(--field);
-    outline-offset: -1px;
+  .sync-status.on {
+    color: var(--accent);
   }
 
-  .sort select {
-    height: 32px;
-    padding: 0 8px;
-    border: 1px solid var(--line);
-    border-radius: 0;
-    background: transparent;
-    color: var(--ink);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    cursor: pointer;
-    transition: border-color 140ms ease;
+  .sync-status .count-badge {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    min-width: 15px;
+    height: 15px;
+    font-size: 9.5px;
   }
 
-  .sort select:hover {
-    border-color: var(--ink);
-  }
-
-  .action {
-    display: inline-flex;
-    align-items: center;
+  .filter-row {
+    display: none;
     gap: 8px;
-    height: 32px;
-    padding: 0 12px;
-    border: 1.5px solid var(--ink);
-    border-radius: 0;
-    background: var(--ink);
-    color: var(--paper);
-    font-family: var(--f-mono);
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    cursor: pointer;
-    transition:
-      background 150ms ease,
-      border-color 150ms ease,
-      color 150ms ease,
-      transform 90ms ease;
+    padding: 0 clamp(16px, 2.4vw, 28px) 12px;
+    overflow-x: auto;
+    scrollbar-width: none;
   }
 
-  .action:hover:not(:disabled) {
-    background: var(--field);
-    border-color: var(--field);
-    color: var(--on-field);
+  .filter-row::-webkit-scrollbar {
+    display: none;
   }
 
-  .action:active:not(:disabled) {
-    transform: scale(0.97);
-  }
-
-  .action:disabled {
-    opacity: 0.55;
-    cursor: default;
-  }
-
-  .arrow {
-    font-family: var(--f-body);
-    font-size: 15px;
-    line-height: 1;
-  }
-
-  .sync-button {
+  .chip {
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    height: 32px;
-    padding: 0 11px;
+    flex: none;
+    height: 34px;
+    padding: 0 14px;
     border: 1px solid var(--line);
-    border-radius: 0;
-    background: transparent;
-    color: var(--ink);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+    border-radius: var(--r-pill);
+    background: var(--raised);
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 600;
     white-space: nowrap;
     cursor: pointer;
     transition:
-      border-color 130ms ease,
-      background 130ms ease,
-      color 130ms ease;
+      background var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      border-color var(--dur-fast) ease;
   }
 
-  .sync-button:hover,
-  .sync-button.on {
-    border-color: var(--ink);
-  }
-
-  .sync-dot {
-    width: 7px;
-    height: 7px;
-    border: 1px solid var(--muted);
-  }
-
-  .sync-button.on .sync-dot {
-    border-color: var(--field);
-    background: var(--field);
-  }
-
-  .sync-scrim {
-    position: fixed;
-    inset: 0;
-    z-index: 30;
-    padding: 0;
-    border: 0;
-    background: color-mix(in srgb, var(--ink) 34%, transparent);
-    cursor: default;
-    animation: sync-scrim-in 140ms ease;
-  }
-
-  @keyframes sync-scrim-in {
-    from {
-      opacity: 0;
-    }
-    to {
-      opacity: 1;
-    }
-  }
-
-  .sync-dialog {
-    position: fixed;
-    top: 50%;
-    left: 50%;
-    z-index: 31;
-    width: min(440px, 92vw);
-    max-height: 86dvh;
-    overflow-y: auto;
-    padding: 20px 22px 22px;
-    border: 1.5px solid var(--ink);
-    background: var(--paper);
-    box-shadow: 0 32px 64px -36px color-mix(in srgb, var(--ink) 70%, transparent);
-    transform: translate(-50%, -50%);
-    animation: preview-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-
-  .sync-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 16px;
-  }
-
-  .sync-label {
-    margin: 0;
-    font-family: var(--f-mono);
-    font-size: 11px;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-  }
-
-  .sync-sub {
-    margin: 5px 0 0;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-
-  .sync-form {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .sync-field {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-
-  .sync-field input {
-    height: 36px;
-    padding: 0 10px;
-    border: 1px solid var(--line);
-    border-radius: 0;
-    background: var(--surface);
+  .chip:hover {
     color: var(--ink);
-    font-family: var(--f-body);
-    font-size: 14px;
-    letter-spacing: 0;
-    text-transform: none;
+    border-color: var(--line-strong);
   }
 
-  .sync-field input:focus-visible {
-    border-color: var(--field);
-    outline: 1.5px solid var(--field);
-    outline-offset: -1px;
-    box-shadow: none;
+  .chip.active {
+    border-color: transparent;
+    background: var(--accent);
+    color: var(--on-accent);
   }
 
-  .sync-facts {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    margin: 0 0 16px;
-  }
-
-  .sync-facts div {
-    display: grid;
-    grid-template-columns: 84px minmax(0, 1fr);
-    gap: 10px;
-    align-items: baseline;
-  }
-
-  .sync-facts dt {
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-
-  .sync-facts dd {
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.4;
-    overflow-wrap: anywhere;
-  }
-
-  .sync-facts dd.mono {
-    font-family: var(--f-mono);
-    font-size: 11px;
-    color: var(--muted);
-  }
-
-  .sync-hint {
-    margin: 0;
-    font-size: 12px;
-    line-height: 1.55;
-    color: var(--muted);
-  }
-
-  .sync-hint code {
-    font-family: var(--f-mono);
-    font-size: 11px;
-    color: var(--ink);
-  }
-
-  .sync-error,
-  .sync-message {
-    margin: 0 0 12px;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    line-height: 1.5;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-  }
-
-  .sync-error {
-    color: var(--danger);
-  }
-
-  .sync-message {
-    color: var(--muted);
-  }
-
-  .sync-form .sync-error,
-  .sync-form .sync-message {
-    margin: 0;
-  }
-
-  .sync-actions {
-    display: flex;
-    gap: 8px;
-    margin-top: 16px;
-  }
-
-  .sync-form .sync-actions {
-    margin-top: 4px;
-  }
-
-  .sync-actions button {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    height: 34px;
-    padding: 0 14px;
-    border: 1.5px solid var(--ink);
-    border-radius: 0;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    cursor: pointer;
-    transition:
-      background 130ms ease,
-      color 130ms ease,
-      border-color 130ms ease,
-      opacity 130ms ease;
-  }
-
-  .sync-primary {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .sync-primary:hover:not(:disabled) {
-    border-color: var(--field);
-    background: var(--field);
-    color: var(--on-field);
-  }
-
-  .sync-secondary {
-    background: transparent;
-    color: var(--ink);
-  }
-
-  .sync-secondary:hover:not(:disabled) {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .sync-actions button:disabled {
-    opacity: 0.5;
-    cursor: default;
+  .chip-count {
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    opacity: 0.7;
   }
 
   .workspace {
@@ -4000,7 +4516,6 @@
     min-height: 0;
   }
 
-  /* Indeterminate import bar */
   .progress {
     position: absolute;
     top: 0;
@@ -4016,7 +4531,7 @@
     display: block;
     width: 28%;
     height: 100%;
-    background: var(--field);
+    background: var(--accent);
     animation: progress-slide 1.05s cubic-bezier(0.65, 0, 0.35, 1) infinite;
   }
 
@@ -4032,238 +4547,223 @@
   /* ---------- Empty state ---------- */
 
   .empty {
-    display: grid;
+    display: flex;
     flex: 1;
-    grid-template-columns: minmax(0, 1.1fr) minmax(260px, 0.9fr);
-    gap: clamp(20px, 4vw, 48px);
-    align-items: stretch;
-    padding: clamp(20px, 4vw, 44px) clamp(16px, 2.4vw, 28px);
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    padding: 32px clamp(16px, 4vw, 48px);
+    text-align: center;
     overflow-y: auto;
   }
 
+  .empty-art {
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    height: 120px;
+    margin-bottom: 6px;
+  }
+
+  .empty-book {
+    width: 64px;
+    border-radius: 6px;
+    box-shadow: var(--cover-shadow);
+  }
+
+  .empty-book.b1 {
+    height: 96px;
+    background: linear-gradient(160deg, #2f6f5f, #1d4a3f);
+    transform: rotate(-4deg);
+  }
+
+  .empty-book.b2 {
+    height: 116px;
+    background: linear-gradient(160deg, #d9a83c, #b3801f);
+  }
+
+  .empty-book.b3 {
+    height: 88px;
+    background: linear-gradient(160deg, #5a6b7d, #3d4a59);
+    transform: rotate(4deg);
+  }
+
   .empty h2 {
-    margin: 0 0 16px;
-    font-family: var(--f-display);
+    margin: 0;
+    font-size: clamp(26px, 3.4vw, 34px);
     font-weight: 800;
-    font-size: clamp(44px, 6.5vw, 84px);
-    line-height: 0.84;
-    letter-spacing: -0.005em;
-    text-transform: uppercase;
+    letter-spacing: -0.02em;
   }
 
   .lede {
     margin: 0;
-    max-width: 36ch;
-    font-size: 16px;
-    line-height: 1.5;
-    color: var(--muted);
+    max-width: 44ch;
+    font-size: 15px;
+    line-height: 1.6;
+    color: var(--ink-2);
   }
 
-  .field-card {
+  /* ---------- Continue hero ---------- */
+
+  .continue-hero {
     display: flex;
-    flex-direction: column;
-    justify-content: space-between;
+    align-items: center;
     gap: 24px;
-    min-height: 280px;
-    padding: clamp(18px, 2.2vw, 28px);
-    background: var(--field);
-    color: var(--on-field);
+    margin: 0 0 28px;
+    padding: 22px;
+    border-radius: var(--r-l);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-1);
   }
 
-  .field-label {
-    margin: 0 0 12px;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
+  .hero-cover {
+    position: relative;
+    flex: none;
+    width: 108px;
+    aspect-ratio: 2 / 3;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-s);
+    overflow: hidden;
+    background: var(--sunken);
+    box-shadow: var(--cover-shadow);
+    cursor: pointer;
+    transition: transform var(--dur-med) var(--ease-out), box-shadow var(--dur-med) ease;
   }
 
-  .field-formats {
-    margin: 0;
-    font-family: var(--f-display);
-    font-weight: 800;
-    font-size: clamp(40px, 4.6vw, 64px);
-    line-height: 0.84;
-    text-transform: uppercase;
+  .hero-cover:hover {
+    transform: translateY(-3px);
+    box-shadow: var(--shadow-2);
   }
 
-  .field-foot {
+  .hero-info {
     display: flex;
+    flex: 1;
     flex-direction: column;
     align-items: flex-start;
-    gap: 16px;
-  }
-
-  .field-note {
-    margin: 0;
-    max-width: 30ch;
-    font-size: 13px;
-    line-height: 1.45;
-  }
-
-  .field-card .action {
-    background: var(--on-field);
-    border-color: var(--on-field);
-    color: var(--field);
-  }
-
-  .field-card .action:hover:not(:disabled) {
-    background: transparent;
-    color: var(--on-field);
-  }
-
-  /* ---------- List pane ---------- */
-
-  .list-pane {
-    flex: 1;
+    gap: 8px;
     min-width: 0;
-    padding: 0 clamp(16px, 2.4vw, 28px) 24px;
-    overflow-y: auto;
   }
 
-  .columns,
-  .row {
-    display: grid;
-    grid-template-columns: 44px minmax(0, 1fr) 92px 84px 112px;
-    align-items: baseline;
-    column-gap: 12px;
-  }
-
-  .columns {
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    padding: 12px 0 8px;
-    border-bottom: 1.5px solid var(--ink);
-    background: var(--paper);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-
-  .rows {
+  .hero-eyebrow {
     margin: 0;
-    padding: 0;
-    list-style: none;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--accent);
   }
 
-  .row {
-    width: 100%;
-    padding: 11px 0;
-    border: 0;
-    border-bottom: 1px solid var(--line);
-    border-radius: 0;
-    background: transparent;
+  .hero-title {
+    margin: 0;
+    font-family: var(--f-book);
+    font-size: clamp(20px, 2.4vw, 27px);
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: -0.01em;
+    overflow-wrap: anywhere;
+  }
+
+  .hero-meta {
+    margin: 0;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-2);
+  }
+
+  .hero-progress {
+    width: min(280px, 100%);
+    height: 4px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--ink) 10%, transparent);
+    overflow: hidden;
+  }
+
+  .hero-progress span {
+    display: block;
+    height: 100%;
+    border-radius: 4px;
+    background: var(--accent);
+    transition: width 200ms ease;
+  }
+
+  .hero-queue {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: none;
+    width: 220px;
+  }
+
+  .queue-card {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-m);
+    background: var(--raised);
     text-align: left;
     cursor: pointer;
-    transition: background 130ms ease;
+    transition:
+      border-color var(--dur-fast) ease,
+      box-shadow var(--dur-fast) ease,
+      transform var(--dur-fast) var(--ease-out);
   }
 
-  .row:hover {
-    background: color-mix(in srgb, var(--ink) 8%, transparent);
+  .queue-card:hover {
+    border-color: var(--line-strong);
+    box-shadow: var(--shadow-1);
+    transform: translateY(-1px);
   }
 
-  .row.selected {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .row .num {
-    font-family: var(--f-display);
-    font-weight: 700;
-    font-size: 22px;
-    line-height: 0.8;
-    color: var(--muted);
-    transition: color 130ms ease, opacity 130ms ease;
-  }
-
-  .row-title {
+  .queue-cover {
+    position: relative;
+    flex: none;
+    width: 36px;
+    aspect-ratio: 2 / 3;
+    border-radius: 4px;
     overflow: hidden;
-    font-size: 15px;
-    font-weight: 500;
-    line-height: 1.3;
+    background: var(--sunken);
+  }
+
+  .queue-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .queue-title {
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 600;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .row-format,
-  .row .size,
-  .row .added {
-    font-family: var(--f-mono);
-    font-size: 11px;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    white-space: nowrap;
+  .queue-meta {
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
   }
 
-  .row-format {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .row .size,
-  .row .added {
-    color: var(--muted);
-    transition: color 130ms ease, opacity 130ms ease;
-  }
-
-  .row.selected .num,
-  .row.selected .size,
-  .row.selected .added {
-    color: var(--paper);
-    opacity: 0.7;
-  }
-
-  .row.selected .swatch {
-    background: var(--paper);
-  }
-
-  .row.selected .swatch[data-format="markdown"],
-  .row.selected .swatch[data-format="txt"] {
-    background: transparent;
-    border-color: var(--paper);
-  }
-
-  .no-matches {
-    padding: 20px 0;
-    font-size: 14px;
-    color: var(--muted);
-  }
-
-  .no-matches p {
-    margin: 0 0 9px;
-  }
-
-  .text-action {
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--field);
-    font-family: var(--f-mono);
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    text-decoration: underline;
-    text-underline-offset: 3px;
-    cursor: pointer;
-  }
-
-  /* ---------- Gallery pane ---------- */
+  /* ---------- Gallery ---------- */
 
   .gallery-pane {
     flex: 1;
     min-width: 0;
-    padding: 20px clamp(16px, 2.4vw, 28px) 28px;
+    padding: 8px clamp(16px, 2.4vw, 28px) 32px;
     overflow-y: auto;
   }
 
   .gallery {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
-    gap: clamp(16px, 2vw, 26px) clamp(14px, 1.8vw, 24px);
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 26px 20px;
     margin: 0;
     padding: 0;
     list-style: none;
@@ -4273,11 +4773,10 @@
   .tile {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
     width: 100%;
     padding: 0;
     border: 0;
-    border-radius: 0;
     background: transparent;
     text-align: left;
     cursor: pointer;
@@ -4285,74 +4784,100 @@
 
   .tile-cover {
     position: relative;
-    display: flex;
-    align-items: flex-end;
+    display: block;
     aspect-ratio: 2 / 3;
     width: 100%;
     overflow: hidden;
-    border: 1px solid var(--line);
-    background: var(--surface);
+    border-radius: var(--r-s);
+    background: var(--sunken);
+    box-shadow: var(--cover-shadow);
     transition:
-      transform 170ms cubic-bezier(0.2, 0.8, 0.2, 1),
-      box-shadow 170ms ease,
-      border-color 130ms ease;
-  }
-
-  .tile-cover[data-format="epub"] {
-    border-color: transparent;
-    background: var(--field);
-    color: var(--on-field);
-  }
-
-  .tile-cover[data-format="pdf"] {
-    border-color: transparent;
-    background: var(--ink);
-    color: var(--paper);
+      transform var(--dur-med) var(--ease-out),
+      box-shadow var(--dur-med) ease;
   }
 
   .tile:hover .tile-cover {
-    transform: translateY(-3px);
-    border-color: color-mix(in srgb, var(--ink) 35%, transparent);
-    box-shadow: 0 16px 30px -24px color-mix(in srgb, var(--ink) 65%, transparent);
+    transform: translateY(-4px);
+    box-shadow: var(--shadow-2);
   }
 
   .tile:active .tile-cover {
-    transform: translateY(-1px) scale(0.995);
+    transform: translateY(-1px) scale(0.99);
   }
 
   .tile.selected .tile-cover {
-    border-color: var(--field);
-    box-shadow: 0 0 0 1.5px var(--field);
-  }
-
-  .tile:hover .tile-title {
-    color: var(--field);
-  }
-
-  .tile.selected .tile-title {
-    color: var(--field);
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .tile-cover img,
-  .plate img {
+  .hero-cover img,
+  .queue-cover img,
+  .detail-cover img,
+  .book-sheet-cover img {
     position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
-    background: var(--surface);
-    object-fit: contain;
-    animation: preview-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    object-fit: cover;
+    animation: preview-in 240ms var(--ease-out);
   }
 
   @keyframes preview-in {
     from {
       opacity: 0;
-      transform: scale(1.025);
+      transform: scale(1.03);
     }
     to {
       opacity: 1;
       transform: scale(1);
     }
+  }
+
+  .cover-fallback {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 12px;
+    color: #fff;
+  }
+
+  .cover-fallback[data-format="epub"] {
+    background: linear-gradient(160deg, #2f6f5f, #1d4a3f);
+  }
+
+  .cover-fallback[data-format="pdf"] {
+    background: linear-gradient(160deg, #5a6b7d, #3d4a59);
+  }
+
+  .cover-fallback[data-format="markdown"] {
+    background: linear-gradient(160deg, #d9a83c, #b3801f);
+  }
+
+  .cover-fallback[data-format="txt"] {
+    background: linear-gradient(160deg, #8a7a6a, #6a5c4e);
+  }
+
+  .cover-fallback-title {
+    font-family: var(--f-book);
+    font-weight: 600;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 5;
+    line-clamp: 5;
+    overflow: hidden;
+  }
+
+  .cover-fallback-format {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    opacity: 0.8;
   }
 
   .skeleton {
@@ -4377,61 +4902,159 @@
     }
   }
 
-  .tile-format {
-    position: relative;
-    padding: 10px 11px;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
+  .skeleton-line {
+    display: block;
+    width: 100%;
+    height: 12px;
+    border-radius: 6px;
+    background: linear-gradient(
+      100deg,
+      color-mix(in srgb, var(--ink) 5%, transparent) 30%,
+      color-mix(in srgb, var(--ink) 11%, transparent) 45%,
+      color-mix(in srgb, var(--ink) 5%, transparent) 60%
+    );
+    background-size: 220% 100%;
+    animation: shimmer 1.05s linear infinite;
   }
 
-  .tile-initial {
+  .skeleton-line.short {
+    width: 60%;
+  }
+
+  .tile-skeleton {
+    cursor: default;
+  }
+
+  .tile-progress {
     position: absolute;
-    top: -4px;
-    right: 6px;
-    font-family: var(--f-display);
-    font-weight: 800;
-    font-size: 84px;
-    line-height: 0.8;
-    opacity: 0.16;
-    user-select: none;
-  }
-
-  .tile-cover[data-format="pdf"] .tile-initial {
-    opacity: 0.22;
+    bottom: 0;
+    left: 0;
+    height: 3px;
+    background: var(--accent);
+    transition: width 200ms ease;
   }
 
   .tile-title {
     display: -webkit-box;
     overflow: hidden;
-    font-size: 13px;
-    font-weight: 500;
-    line-height: 1.3;
+    font-size: 13.5px;
+    font-weight: 600;
+    line-height: 1.35;
     line-clamp: 2;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow-wrap: anywhere;
-    transition: color 120ms ease;
+    transition: color var(--dur-fast) ease;
+  }
+
+  .tile:hover .tile-title {
+    color: var(--accent);
   }
 
   .tile-meta {
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--muted);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
   }
 
-  /* ---------- Right sidebar: overview ---------- */
+  .no-matches {
+    padding: 24px 0;
+    font-size: 14px;
+    color: var(--ink-2);
+  }
+
+  .no-matches p {
+    margin: 0 0 10px;
+  }
+
+  /* ---------- List ---------- */
+
+  .list-pane {
+    flex: 1;
+    min-width: 0;
+    padding: 0 clamp(16px, 2.4vw, 28px) 32px;
+    overflow-y: auto;
+  }
+
+  .columns,
+  .row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 110px 90px 120px;
+    align-items: center;
+    column-gap: 14px;
+  }
+
+  .columns {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 10px 12px;
+    background: var(--canvas);
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+  }
+
+  .rows {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .row {
+    width: 100%;
+    padding: 12px;
+    border: 0;
+    border-radius: var(--r-m);
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--dur-fast) ease;
+  }
+
+  .row:hover {
+    background: color-mix(in srgb, var(--ink) 5%, transparent);
+  }
+
+  .row.selected {
+    background: var(--accent-soft);
+  }
+
+  .row-title {
+    overflow: hidden;
+    font-size: 14.5px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .row-format {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink-2);
+  }
+
+  .row .size,
+  .row .added {
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+  }
+
+  /* ---------- Details panel ---------- */
 
   .overview {
     position: relative;
     flex: none;
-    width: 340px;
+    width: 320px;
     overflow: hidden;
-    border-left: 1.5px solid var(--ink);
-    /* Width snaps (see .sidebar); content transitions stay compositor-only. */
+    border-left: 1px solid var(--line);
+    background: var(--surface);
   }
 
   .overview.collapsed {
@@ -4441,12 +5064,12 @@
   .overview-expanded {
     display: flex;
     flex-direction: column;
-    width: 340px;
+    width: 320px;
     height: 100%;
     min-height: 0;
     transition:
-      opacity 110ms ease,
-      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      opacity 120ms ease,
+      transform 220ms var(--ease-spring);
   }
 
   .overview.collapsed .overview-expanded {
@@ -4459,44 +5082,7 @@
     display: flex;
     flex: none;
     justify-content: flex-end;
-    padding: 10px 14px 0;
-  }
-
-  .overview-collapse,
-  .overview-expand {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
-    padding: 0;
-    border: 1px solid transparent;
-    border-radius: 0;
-    background: transparent;
-    color: var(--muted);
-    cursor: pointer;
-    transition:
-      background 130ms ease,
-      color 130ms ease,
-      border-color 130ms ease,
-      transform 80ms ease;
-  }
-
-  .overview-expand {
-    width: 32px;
-    height: 32px;
-  }
-
-  .overview-collapse:hover,
-  .overview-expand:hover {
-    border-color: var(--ink);
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .overview-collapse:active,
-  .overview-expand:active {
-    transform: scale(0.92);
+    padding: 12px 14px 0;
   }
 
   .overview-body {
@@ -4504,7 +5090,7 @@
     flex: 1;
     flex-direction: column;
     min-height: 0;
-    padding: 4px 24px 28px;
+    padding: 8px 22px 28px;
     overflow-y: auto;
   }
 
@@ -4517,13 +5103,13 @@
     flex-direction: column;
     align-items: center;
     width: 48px;
-    padding-top: 10px;
+    padding-top: 12px;
     opacity: 0;
     pointer-events: none;
     transform: translateX(-10px);
     transition:
       opacity 120ms ease,
-      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      transform 220ms var(--ease-spring);
   }
 
   .overview.collapsed .overview-rail {
@@ -4532,75 +5118,74 @@
     transform: translateX(0);
     transition:
       opacity 140ms ease 50ms,
-      transform 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      transform 220ms var(--ease-spring);
   }
 
   .rail-label {
     margin: 12px 0 0;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.16em;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
     text-transform: uppercase;
-    color: var(--muted);
+    color: var(--ink-3);
     writing-mode: vertical-rl;
     user-select: none;
   }
 
   .overview-label {
-    margin: 0 0 6px;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.12em;
+    margin: 0 0 8px;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
     text-transform: uppercase;
-    color: var(--muted);
+    color: var(--ink-3);
   }
 
   .overview-count {
     margin: 0;
-    font-family: var(--f-display);
+    font-size: 48px;
     font-weight: 800;
-    font-size: 72px;
-    line-height: 0.8;
+    line-height: 1;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
   }
 
   .overview-count-label {
     margin: 8px 0 0;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
+    font-size: 13px;
+    color: var(--ink-2);
   }
 
   .overview-hint {
     margin: 18px 0 0;
-    padding-top: 14px;
+    padding-top: 16px;
     border-top: 1px solid var(--line);
     font-size: 13px;
-    line-height: 1.5;
-    color: var(--muted);
+    line-height: 1.55;
+    color: var(--ink-2);
   }
 
   .overview-section {
     margin-top: 22px;
-    padding-top: 14px;
+    padding-top: 16px;
     border-top: 1px solid var(--line);
   }
 
   .overview-format {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 9px;
     margin: 0;
-    padding: 5px 0;
-    font-size: 13px;
+    padding: 6px 0;
+    font-size: 13.5px;
+    color: var(--ink-2);
   }
 
   .overview-format-count {
     margin-left: auto;
-    font-family: var(--f-mono);
-    font-size: 11px;
-    color: var(--muted);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
   }
 
   .overview-progress {
@@ -4609,83 +5194,56 @@
     justify-content: space-between;
     gap: 10px;
     width: 100%;
-    padding: 7px 0;
+    padding: 8px 0;
     border: 0;
-    border-radius: 0;
     background: transparent;
     text-align: left;
     cursor: pointer;
-    transition: color 110ms ease;
+    transition: color var(--dur-fast) ease;
   }
 
   .overview-progress:hover {
-    color: var(--field);
+    color: var(--accent);
   }
 
   .overview-progress-title {
     overflow: hidden;
-    font-size: 13px;
-    font-weight: 500;
+    font-size: 13.5px;
+    font-weight: 600;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .overview-progress-value {
     flex: none;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
   }
 
-  .plate {
+  .detail-cover {
     position: relative;
-    display: flex;
-    align-items: flex-end;
-    aspect-ratio: 3 / 4;
-    margin-bottom: 16px;
-    padding: 12px;
+    aspect-ratio: 2 / 3;
+    width: 160px;
+    margin: 4px auto 18px;
+    border-radius: var(--r-s);
     overflow: hidden;
-    background: var(--field);
-    color: var(--on-field);
-  }
-
-  .plate[data-format="pdf"] {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .plate[data-format="markdown"],
-  .plate[data-format="txt"] {
-    border: 1.5px solid var(--ink);
-    background: transparent;
-    color: var(--ink);
-  }
-
-  .plate-format {
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-  }
-
-  .plate-initial {
-    position: absolute;
-    top: -8px;
-    right: 6px;
-    font-family: var(--f-display);
-    font-weight: 800;
-    font-size: 120px;
-    line-height: 0.8;
-    opacity: 0.22;
-    user-select: none;
+    background: var(--sunken);
+    box-shadow: var(--cover-shadow);
   }
 
   .detail-title {
-    margin: 0 0 16px;
+    margin: 0 0 14px;
+    font-family: var(--f-book);
     font-size: 19px;
     font-weight: 600;
-    line-height: 1.25;
+    line-height: 1.3;
     overflow-wrap: anywhere;
+  }
+
+  .read-button {
+    width: 100%;
+    margin: 0 0 18px;
   }
 
   .facts {
@@ -4697,30 +5255,30 @@
 
   .facts div {
     display: grid;
-    grid-template-columns: 56px minmax(0, 1fr);
+    grid-template-columns: 60px minmax(0, 1fr);
     gap: 10px;
     align-items: baseline;
   }
 
   .facts dt {
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.12em;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
     text-transform: uppercase;
-    color: var(--muted);
+    color: var(--ink-3);
   }
 
   .facts dd {
     margin: 0;
     font-size: 13px;
-    line-height: 1.4;
+    line-height: 1.45;
     overflow-wrap: anywhere;
   }
 
   .facts dd.mono {
     font-family: var(--f-mono);
-    font-size: 11px;
-    color: var(--muted);
+    font-size: 11.5px;
+    color: var(--ink-2);
   }
 
   .break {
@@ -4728,45 +5286,41 @@
   }
 
   .remove-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
     align-self: flex-start;
     margin-top: 20px;
-    padding: 0 0 2px;
+    padding: 6px 0;
     border: 0;
-    border-bottom: 1px solid color-mix(in srgb, var(--ink) 25%, transparent);
-    border-radius: 0;
     background: transparent;
-    color: var(--muted);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
+    color: var(--ink-3);
+    font-size: 13px;
+    font-weight: 600;
     cursor: pointer;
-    transition:
-      color 120ms ease,
-      border-color 120ms ease;
+    transition: color var(--dur-fast) ease;
   }
 
   .remove-button:hover {
-    border-color: var(--danger);
     color: var(--danger);
   }
 
   .remove-confirm {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
     margin-top: 20px;
-    padding: 12px;
+    padding: 14px;
     border: 1px solid var(--line);
+    border-radius: var(--r-m);
+    background: var(--raised);
   }
 
   .remove-confirm p {
     margin: 0;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    line-height: 1.6;
-    letter-spacing: 0.04em;
-    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--ink-2);
   }
 
   .remove-actions {
@@ -4774,86 +5328,292 @@
     gap: 8px;
   }
 
-  .remove-actions button {
-    height: 28px;
-    padding: 0 10px;
-    border: 1px solid var(--line);
-    border-radius: 0;
-    background: transparent;
-    color: var(--ink);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    cursor: pointer;
-    transition:
-      background 120ms ease,
-      border-color 120ms ease,
-      color 120ms ease;
+  /* ---------- Message bar ---------- */
+
+  .messagebar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px clamp(16px, 2.4vw, 28px);
+    border-top: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--ink-2);
+    font-size: 13px;
+    line-height: 1.45;
   }
 
-  .remove-actions button.danger {
-    border-color: var(--danger);
+  .messagebar.error {
     color: var(--danger);
   }
 
-  .remove-actions button.danger:hover:not(:disabled) {
-    background: var(--danger);
-    color: var(--paper);
+  .message-text {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
-  .remove-actions button.keep:hover:not(:disabled) {
-    border-color: var(--ink);
+  .message-close {
+    width: 28px;
+    height: 28px;
   }
 
-  .remove-actions button:disabled {
-    opacity: 0.5;
+  /* ---------- FAB + bottom nav (mobile) ---------- */
+
+  .fab {
+    display: none;
+    position: fixed;
+    right: 18px;
+    bottom: 84px;
+    z-index: 10;
+    align-items: center;
+    justify-content: center;
+    width: 54px;
+    height: 54px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-l);
+    background: var(--accent);
+    color: var(--on-accent);
+    cursor: pointer;
+    box-shadow: var(--shadow-2);
+    transition:
+      transform var(--dur-fast) var(--ease-out),
+      background var(--dur-fast) ease;
+  }
+
+  .fab:active:not(:disabled) {
+    transform: scale(0.92);
+  }
+
+  .fab:disabled {
+    opacity: 0.6;
     cursor: default;
   }
 
-  .tile-progress {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    height: 3px;
-    background: var(--field);
-    transition: width 180ms ease;
+  .bottom-nav {
+    display: none;
   }
 
-  .read-button {
+  /* ---------- Sheets & scrims ---------- */
+
+  .scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    padding: 0;
+    border: 0;
+    background: color-mix(in srgb, var(--ink) 40%, transparent);
+    cursor: default;
+    animation: scrim-in 160ms ease;
+  }
+
+  @keyframes scrim-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  .sheet {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    z-index: 31;
+    width: min(440px, 92vw);
+    max-height: 86dvh;
+    overflow-y: auto;
+    padding: 22px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-l);
+    background: var(--overlay);
+    box-shadow: var(--shadow-3);
+    transform: translate(-50%, -50%);
+    animation: sheet-pop 200ms var(--ease-out);
+  }
+
+  @keyframes sheet-pop {
+    from {
+      opacity: 0;
+      transform: translate(-50%, -48%) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: translate(-50%, -50%) scale(1);
+    }
+  }
+
+  .sheet-head {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
-    gap: 8px;
-    width: 100%;
-    height: 36px;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+
+  .sheet-head h2 {
+    margin: 0;
+    font-size: 19px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+  }
+
+  .sheet-sub {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    color: var(--ink-3);
+  }
+
+  .sheet-note {
+    margin: 16px 0 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--ink-3);
+  }
+
+  .book-sheet-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+
+  .book-sheet-cover {
+    position: relative;
+    flex: none;
+    width: 84px;
+    aspect-ratio: 2 / 3;
+    border-radius: var(--r-s);
+    overflow: hidden;
+    background: var(--sunken);
+    box-shadow: var(--cover-shadow);
+  }
+
+  .book-sheet-id {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .book-sheet .detail-title {
+    margin: 0 0 6px;
+    font-size: 18px;
+  }
+
+  .book-sheet-meta {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--ink-3);
+  }
+
+  .book-sheet .read-button {
     margin: 0 0 18px;
-    padding: 0 12px;
-    border: 1.5px solid var(--ink);
-    border-radius: 0;
-    background: var(--ink);
-    color: var(--paper);
-    font-family: var(--f-mono);
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    cursor: pointer;
+  }
+
+  /* ---------- Sync ---------- */
+
+  .sync-form {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--ink-2);
+  }
+
+  .field input {
+    height: 42px;
+    padding: 0 13px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-m);
+    background: var(--raised);
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 400;
     transition:
-      background 130ms ease,
-      border-color 130ms ease,
-      color 130ms ease,
-      transform 80ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      border-color var(--dur-fast) ease,
+      box-shadow var(--dur-fast) ease;
   }
 
-  .read-button:hover {
-    border-color: var(--field);
-    background: var(--field);
-    color: var(--on-field);
+  .field input:focus-visible {
+    border-color: var(--accent);
+    outline: none;
+    box-shadow: 0 0 0 3px var(--focus);
   }
 
-  .read-button:active {
-    transform: scale(0.98);
+  .sync-facts {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 0 0 18px;
+  }
+
+  .sync-facts div {
+    display: grid;
+    grid-template-columns: 84px minmax(0, 1fr);
+    gap: 10px;
+    align-items: baseline;
+  }
+
+  .sync-facts dt {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+  }
+
+  .sync-facts dd {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
+  .sync-facts dd.mono {
+    font-family: var(--f-mono);
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  .sync-hint {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--ink-3);
+  }
+
+  .sync-hint code {
+    font-family: var(--f-mono);
+    font-size: 11.5px;
+    color: var(--ink-2);
+  }
+
+  .sync-error,
+  .sync-message {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .sync-error {
+    color: var(--danger);
+  }
+
+  .sync-message {
+    color: var(--success);
+  }
+
+  .sync-actions {
+    display: flex;
+    gap: 10px;
+    margin-top: 4px;
   }
 
   /* ---------- Reader ---------- */
@@ -4865,7 +5625,113 @@
     height: 100vh;
     height: 100dvh;
     overflow: hidden;
-    background: var(--paper);
+    background: var(--canvas);
+  }
+
+  .reader-bar {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 10px;
+    padding: 10px clamp(14px, 2.4vw, 24px);
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    transition:
+      transform 260ms var(--ease-spring),
+      opacity 200ms ease;
+  }
+
+  .reader-title {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .reader-name {
+    overflow: hidden;
+    font-size: 14.5px;
+    font-weight: 700;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .reader-meta {
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+
+  .reader-percent {
+    flex: none;
+    font-size: 12.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+  }
+
+  .page-controls,
+  .zoom-controls {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .page-count {
+    min-width: 64px;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+    color: var(--ink-2);
+  }
+
+  .zoom-value {
+    min-width: 70px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+    white-space: nowrap;
+    color: var(--ink-3);
+  }
+
+  .reader-stage {
+    position: relative;
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .reader-scroll {
+    flex: 1;
+    min-height: 0;
+    padding: clamp(24px, 5vh, 56px) clamp(20px, 4vw, 48px) 96px;
+    overflow-y: auto;
+  }
+
+  .epub-host {
+    flex: 1;
+    min-height: 0;
+    padding: 10px clamp(16px, 3vw, 36px) 8px;
+  }
+
+  .reader-overlay {
+    position: absolute;
+    top: 38%;
+    left: 50%;
+    margin: 0;
+    padding: 10px 16px;
+    border-radius: var(--r-m);
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    box-shadow: var(--shadow-1);
+    font-size: 13px;
+    color: var(--ink-2);
+    transform: translate(-50%, -50%);
+  }
+
+  .reader-overlay.error {
+    color: var(--danger);
   }
 
   .settings-scrim {
@@ -4880,22 +5746,23 @@
 
   .settings-panel {
     position: absolute;
-    top: 54px;
-    right: clamp(16px, 3vw, 32px);
+    top: 58px;
+    right: clamp(14px, 2.4vw, 24px);
     z-index: 6;
-    width: 248px;
-    padding: 14px 16px;
-    border: 1.5px solid var(--ink);
-    background: var(--paper);
-    box-shadow: 0 24px 48px -34px color-mix(in srgb, var(--ink) 60%, transparent);
-    animation: preview-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    width: 264px;
+    padding: 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-l);
+    background: var(--overlay);
+    box-shadow: var(--shadow-3);
+    animation: sheet-pop 180ms var(--ease-out);
   }
 
   .option-row {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    margin-bottom: 14px;
+    gap: 7px;
+    margin-bottom: 16px;
   }
 
   .option-row:last-child {
@@ -4903,48 +5770,53 @@
   }
 
   .option-label {
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.12em;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
     text-transform: uppercase;
-    color: var(--muted);
+    color: var(--ink-3);
+  }
+
+  .option-hint {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--ink-2);
   }
 
   .option-group {
     display: flex;
-    align-items: stretch;
-    border: 1px solid var(--line);
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-m);
+    background: var(--sunken);
   }
 
   .option-group button {
     flex: 1;
-    height: 30px;
+    height: 34px;
     padding: 0 8px;
     border: 0;
-    border-radius: 0;
+    border-radius: var(--r-s);
     background: transparent;
-    color: var(--ink);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    color: var(--ink-2);
+    font-size: 12.5px;
+    font-weight: 600;
     cursor: pointer;
     transition:
-      background 120ms ease,
-      color 120ms ease;
-  }
-
-  .option-group button + button {
-    border-left: 1px solid var(--line);
+      background var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      box-shadow var(--dur-fast) ease;
   }
 
   .option-group button:hover:not(:disabled):not(.active) {
-    background: color-mix(in srgb, var(--ink) 6%, transparent);
+    color: var(--ink);
   }
 
   .option-group button.active {
-    background: var(--ink);
-    color: var(--paper);
+    background: var(--raised);
+    color: var(--ink);
+    box-shadow: var(--shadow-1);
   }
 
   .option-group button:disabled {
@@ -4958,129 +5830,17 @@
 
   .size-group .option-value {
     flex: 1;
-    font-family: var(--f-mono);
-    font-size: 11px;
-    text-align: center;
-    color: var(--muted);
-  }
-
-  .step-button.active {
-    border-color: var(--ink);
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .reader-bar {
-    display: flex;
-    flex: none;
-    align-items: center;
-    gap: 16px;
-    padding: 10px clamp(16px, 3vw, 32px);
-    border-bottom: 1.5px solid var(--ink);
-  }
-
-  .reader-back {
-    display: inline-flex;
-    flex: none;
-    align-items: center;
-    gap: 8px;
-    height: 32px;
-    padding: 0 12px;
-    border: 1.5px solid var(--ink);
-    border-radius: 0;
-    background: transparent;
-    color: var(--ink);
-    font-family: var(--f-mono);
-    font-size: 11px;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    cursor: pointer;
-    transition:
-      background 130ms ease,
-      border-color 130ms ease,
-      color 130ms ease,
-      transform 80ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-
-  .reader-back:hover {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .reader-back:active {
-    transform: scale(0.96);
-  }
-
-  .reader-title {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .reader-name {
-    overflow: hidden;
-    font-size: 14px;
+    font-size: 12.5px;
     font-weight: 600;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+    color: var(--ink-2);
   }
 
-  .reader-meta {
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
+  /* ---------- Notes ---------- */
 
-  .reader-percent {
-    flex: none;
-    font-family: var(--f-mono);
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    color: var(--muted);
-  }
-
-  .reader-scroll {
-    flex: 1;
-    min-height: 0;
-    padding: clamp(24px, 5vh, 56px) clamp(20px, 4vw, 48px) 96px;
-    overflow-y: auto;
-  }
-
-  .reader-stage {
-    position: relative;
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    min-height: 0;
-  }
-
-  .epub-host {
-    flex: 1;
-    min-height: 0;
-    padding: 10px clamp(16px, 3vw, 36px) 8px;
-  }
-
-  .reader-overlay {
-    position: absolute;
-    top: 38%;
-    left: 50%;
-    margin: 0;
-    padding: 8px 12px;
-    background: color-mix(in srgb, var(--paper) 86%, transparent);
-    font-family: var(--f-mono);
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
-    transform: translate(-50%, -50%);
-  }
-
-  .reader-overlay.error {
-    color: var(--danger);
+  .notes-scrim {
+    display: none;
   }
 
   .notes-panel {
@@ -5092,16 +5852,16 @@
     display: flex;
     flex-direction: column;
     width: min(340px, 88vw);
-    border-left: 1.5px solid var(--ink);
-    background: var(--paper);
-    box-shadow: -24px 0 48px -38px color-mix(in srgb, var(--ink) 70%, transparent);
-    animation: notes-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    border-left: 1px solid var(--line);
+    background: var(--surface);
+    box-shadow: var(--shadow-3);
+    animation: notes-in 220ms var(--ease-spring);
   }
 
   @keyframes notes-in {
     from {
       opacity: 0;
-      transform: translateX(18px);
+      transform: translateX(20px);
     }
     to {
       opacity: 1;
@@ -5121,32 +5881,27 @@
 
   .notes-title {
     margin: 0;
-    font-family: var(--f-mono);
-    font-size: 11px;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
+    font-size: 15px;
+    font-weight: 800;
   }
 
   .notes-sub {
-    margin: 5px 0 0;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: var(--ink-3);
   }
 
   .notes-empty {
     margin: 0;
     padding: 18px;
-    font-size: 13px;
-    line-height: 1.55;
-    color: var(--muted);
+    font-size: 13.5px;
+    line-height: 1.6;
+    color: var(--ink-2);
   }
 
   .notes-empty strong {
     color: var(--ink);
-    font-weight: 600;
+    font-weight: 700;
   }
 
   .notes-error {
@@ -5154,10 +5909,7 @@
     margin: 0;
     padding: 10px 18px;
     border-bottom: 1px solid var(--line);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: 12.5px;
     color: var(--danger);
   }
 
@@ -5183,20 +5935,19 @@
     width: 100%;
     padding: 2px 0 2px 12px;
     border: 0;
-    border-left: 3px solid var(--signal);
-    border-radius: 0;
+    border-left: 3px solid var(--highlight);
     background: transparent;
     color: var(--ink);
-    font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "DejaVu Serif", serif;
-    font-size: 13px;
-    line-height: 1.5;
+    font-family: var(--f-book);
+    font-size: 13.5px;
+    line-height: 1.55;
     text-align: left;
     cursor: pointer;
-    transition: border-color 120ms ease;
+    transition: border-color var(--dur-fast) ease;
   }
 
   .note-jump:hover {
-    border-left-color: var(--field);
+    border-left-color: var(--accent);
   }
 
   .note-quote {
@@ -5210,26 +5961,25 @@
   .note-input {
     width: 100%;
     min-height: 56px;
-    padding: 8px 10px;
+    padding: 9px 12px;
     border: 1px solid var(--line);
-    border-radius: 0;
-    background: var(--surface);
+    border-radius: var(--r-s);
+    background: var(--raised);
     color: var(--ink);
-    font-family: var(--f-body);
+    font-family: var(--f-ui);
     font-size: 13px;
-    line-height: 1.45;
+    line-height: 1.5;
     resize: vertical;
   }
 
   .note-input::placeholder {
-    color: var(--muted);
+    color: var(--ink-3);
   }
 
   .note-input:focus-visible {
-    border-color: var(--field);
-    outline: 1.5px solid var(--field);
-    outline-offset: -1px;
-    box-shadow: none;
+    border-color: var(--accent);
+    outline: none;
+    box-shadow: 0 0 0 3px var(--focus);
   }
 
   .note-foot {
@@ -5240,76 +5990,66 @@
   }
 
   .note-meta {
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    color: var(--muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
   }
 
   .note-delete {
-    padding: 0 0 1px;
+    padding: 4px 0;
     border: 0;
-    border-bottom: 1px solid transparent;
-    border-radius: 0;
     background: transparent;
-    color: var(--muted);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
+    color: var(--ink-3);
+    font-size: 12px;
+    font-weight: 600;
     cursor: pointer;
+    transition: color var(--dur-fast) ease;
   }
 
   .note-delete:hover {
-    border-color: var(--danger);
     color: var(--danger);
   }
+
+  /* ---------- Selection toolbar ---------- */
 
   .selection-toolbar {
     position: fixed;
     z-index: 20;
     display: flex;
-    border: 1.5px solid var(--ink);
+    gap: 2px;
+    padding: 4px;
+    border-radius: var(--r-m);
     background: var(--ink);
-    box-shadow: 0 14px 30px -20px color-mix(in srgb, var(--ink) 80%, transparent);
+    box-shadow: var(--shadow-3);
     transform: translate(-50%, -50%);
-    animation: preview-in 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: sheet-pop 140ms var(--ease-out);
   }
 
   .selection-toolbar button {
     display: inline-flex;
     align-items: center;
-    height: 32px;
-    padding: 0 12px;
+    height: 34px;
+    padding: 0 14px;
     border: 0;
-    border-radius: 0;
-    background: var(--ink);
-    color: var(--paper);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
+    border-radius: var(--r-s);
+    background: transparent;
+    color: var(--canvas);
+    font-size: 12.5px;
+    font-weight: 600;
     cursor: pointer;
-    transition:
-      background 120ms ease,
-      color 120ms ease,
-      opacity 120ms ease;
-  }
-
-  .selection-toolbar button + button {
-    border-left: 1px solid color-mix(in srgb, var(--paper) 25%, transparent);
+    transition: background var(--dur-fast) ease;
   }
 
   .selection-toolbar button:hover:not(:disabled) {
-    background: var(--field);
-    color: var(--on-field);
+    background: color-mix(in srgb, var(--canvas) 18%, transparent);
   }
 
   .selection-toolbar button:disabled {
     opacity: 0.5;
     cursor: default;
   }
+
+  /* ---------- PDF & prose ---------- */
 
   .pdf-stage {
     display: flex;
@@ -5328,9 +6068,9 @@
     box-sizing: content-box;
     margin: 0 auto 18px;
     overflow: hidden;
-    border: 1px solid var(--line);
-    background: var(--surface);
-    box-shadow: 0 18px 40px -32px color-mix(in srgb, var(--ink) 70%, transparent);
+    border-radius: 4px;
+    background: var(--raised);
+    box-shadow: var(--cover-shadow);
   }
 
   .pdf-scroll :global(.pdf-page-shell canvas) {
@@ -5340,98 +6080,38 @@
     background: #fff;
   }
 
-  .page-controls,
-  .zoom-controls {
-    display: flex;
-    flex: none;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .zoom-value {
-    min-width: 72px;
-    font-family: var(--f-mono);
-    font-size: 11px;
-    letter-spacing: 0.06em;
-    text-align: center;
-    white-space: nowrap;
-    color: var(--muted);
-  }
-
-  .step-button {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 30px;
-    height: 30px;
-    padding: 0;
-    border: 1px solid var(--line);
-    border-radius: 0;
-    background: transparent;
-    color: var(--ink);
-    font-size: 13px;
-    cursor: pointer;
-    transition:
-      background 120ms ease,
-      color 120ms ease,
-      border-color 120ms ease,
-      opacity 120ms ease,
-      transform 80ms ease;
-  }
-
-  .step-button:hover:not(:disabled) {
-    border-color: var(--ink);
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .step-button:active:not(:disabled) {
-    transform: scale(0.93);
-  }
-
-  .step-button:disabled {
-    opacity: 0.35;
-    cursor: default;
-  }
-
-  .page-count {
-    min-width: 64px;
-    font-family: var(--f-mono);
-    font-size: 11px;
-    text-align: center;
-    color: var(--muted);
-  }
-
   .prose {
     max-width: 680px;
     margin: 0 auto;
+    font-family: var(--f-book);
     font-size: 18px;
-    line-height: 1.72;
+    line-height: 1.75;
     overflow-wrap: break-word;
   }
 
   .prose :global(h1) {
     margin: 0 0 24px;
-    font-family: var(--f-display);
+    font-family: var(--f-ui);
     font-weight: 800;
-    font-size: clamp(38px, 5vw, 56px);
-    line-height: 0.9;
-    letter-spacing: 0.005em;
-    text-transform: uppercase;
+    font-size: clamp(30px, 4vw, 40px);
+    line-height: 1.15;
+    letter-spacing: -0.02em;
   }
 
   .prose :global(h2) {
     margin: 40px 0 12px;
-    font-size: 24px;
-    font-weight: 600;
-    line-height: 1.25;
+    font-family: var(--f-ui);
+    font-size: 23px;
+    font-weight: 700;
+    line-height: 1.3;
     letter-spacing: -0.01em;
   }
 
   .prose :global(h3) {
     margin: 28px 0 8px;
-    font-size: 19px;
-    font-weight: 600;
+    font-family: var(--f-ui);
+    font-size: 18px;
+    font-weight: 700;
   }
 
   .prose :global(p) {
@@ -5439,18 +6119,18 @@
   }
 
   .prose :global(a) {
-    color: var(--field);
+    color: var(--accent);
     text-underline-offset: 3px;
   }
 
   .prose :global(strong) {
-    font-weight: 600;
+    font-weight: 700;
   }
 
   .prose :global(code) {
-    padding: 1px 5px;
-    border: 1px solid var(--line);
-    background: var(--surface);
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--sunken);
     font-family: var(--f-mono);
     font-size: 0.82em;
   }
@@ -5460,6 +6140,7 @@
     padding: 14px 16px;
     overflow-x: auto;
     border: 1px solid var(--line);
+    border-radius: var(--r-m);
     background: var(--surface);
     font-family: var(--f-mono);
     font-size: 12.5px;
@@ -5468,7 +6149,6 @@
 
   .prose :global(pre code) {
     padding: 0;
-    border: 0;
     background: none;
     font-size: inherit;
   }
@@ -5476,8 +6156,9 @@
   .prose :global(blockquote) {
     margin: 1.4em 0;
     padding: 2px 0 2px 18px;
-    border-left: 3px solid var(--field);
-    color: var(--muted);
+    border-left: 3px solid var(--accent);
+    color: var(--ink-2);
+    font-style: italic;
   }
 
   .prose :global(ul),
@@ -5493,14 +6174,15 @@
   .prose :global(hr) {
     margin: 2.4em 0;
     border: 0;
-    border-top: 1.5px solid var(--ink);
+    border-top: 1px solid var(--line-strong);
   }
 
   .prose :global(table) {
     width: 100%;
     margin: 1.4em 0;
     border-collapse: collapse;
-    font-size: 15px;
+    font-family: var(--f-ui);
+    font-size: 14px;
   }
 
   .prose :global(th),
@@ -5512,18 +6194,17 @@
   }
 
   .prose :global(th) {
-    border-bottom: 1.5px solid var(--ink);
-    font-family: var(--f-mono);
-    font-size: 10px;
-    font-weight: 400;
-    letter-spacing: 0.1em;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
     text-transform: uppercase;
-    color: var(--muted);
+    color: var(--ink-3);
   }
 
   .prose :global(img) {
     max-width: 100%;
     height: auto;
+    border-radius: var(--r-s);
   }
 
   .plain-text {
@@ -5552,54 +6233,6 @@
     will-change: transform;
   }
 
-  .edit-button {
-    display: inline-flex;
-    flex: none;
-    align-items: center;
-    height: 32px;
-    padding: 0 12px;
-    border: 1.5px solid var(--ink);
-    border-radius: 0;
-    background: transparent;
-    color: var(--ink);
-    font-family: var(--f-mono);
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    cursor: pointer;
-    transition:
-      background 130ms ease,
-      color 130ms ease,
-      border-color 130ms ease,
-      transform 80ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-
-  .edit-button:hover:not(:disabled) {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .edit-button:active:not(:disabled) {
-    transform: scale(0.96);
-  }
-
-  .edit-button.primary {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .edit-button.primary:hover:not(:disabled) {
-    border-color: var(--field);
-    background: var(--field);
-    color: var(--on-field);
-  }
-
-  .edit-button:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
   .editor-wrap {
     display: flex;
     flex-direction: column;
@@ -5610,10 +6243,7 @@
 
   .editor-error {
     margin: 0;
-    font-family: var(--f-mono);
-    font-size: 11px;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: 13px;
     color: var(--danger);
   }
 
@@ -5621,8 +6251,8 @@
     width: 100%;
     min-height: calc(100dvh - 210px);
     padding: 18px 20px;
-    border: 1.5px solid var(--ink);
-    border-radius: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--r-m);
     background: var(--surface);
     color: var(--ink);
     font-family: var(--f-mono);
@@ -5633,87 +6263,99 @@
   }
 
   .md-editor:focus-visible {
-    outline: 2px solid var(--field);
-    outline-offset: -1px;
-    box-shadow: none;
+    border-color: var(--accent);
+    outline: none;
+    box-shadow: 0 0 0 3px var(--focus);
   }
 
+  /* ---------- Progress & scrubber ---------- */
+
   .reader-progress {
+    position: relative;
     flex: none;
-    height: 2px;
+    height: 3px;
     background: color-mix(in srgb, var(--ink) 10%, transparent);
   }
 
-  .reader-progress span {
+  .reader-progress > span {
     display: block;
     height: 100%;
-    background: var(--field);
+    background: var(--accent);
     transition: width 140ms linear;
   }
 
-  /* ---------- Transient message strip ---------- */
-
-  .messagebar {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 10px clamp(16px, 2.4vw, 28px);
-    border-top: 1.5px solid var(--ink);
-    font-family: var(--f-body);
-    font-size: 12px;
-    line-height: 1.45;
-  }
-
-  .messagebar.error {
-    border-top-color: var(--danger);
-    color: var(--danger);
-  }
-
-  .message-text {
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .dot {
-    flex: none;
-    width: 8px;
-    height: 8px;
-    margin-top: 5px;
-    background: var(--field);
-  }
-
-  .dot.error {
-    background: var(--danger);
-  }
-
-  .sr-only {
+  .progress-scrub {
     position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 20px;
+    display: flex;
+    align-items: flex-end;
+    opacity: 0;
+    transition: opacity var(--dur-fast) ease;
   }
 
-  .swatch {
-    display: inline-block;
-    flex: none;
-    width: 8px;
-    height: 8px;
-    background: var(--field);
+  .reader-progress:hover .progress-scrub,
+  .reader-progress:focus-within .progress-scrub {
+    opacity: 1;
   }
 
-  .swatch[data-format="pdf"] {
-    background: var(--ink);
-  }
-
-  .swatch[data-format="markdown"],
-  .swatch[data-format="txt"] {
-    border: 1px solid var(--ink);
+  .scrubber {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 20px;
+    margin: 0;
     background: transparent;
+    cursor: pointer;
+  }
+
+  .scrubber::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--ink) 16%, transparent);
+  }
+
+  .scrubber::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    margin-top: -5px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: var(--shadow-1);
+    transition: transform var(--dur-fast) var(--ease-out);
+  }
+
+  .scrubber:hover::-webkit-slider-thumb,
+  .scrubber:active::-webkit-slider-thumb {
+    transform: scale(1.2);
+  }
+
+  .scrubber::-moz-range-track {
+    height: 4px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--ink) 16%, transparent);
+  }
+
+  .scrubber::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: var(--shadow-1);
+  }
+
+  .scrubber:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .reader-dock {
+    display: none;
   }
 
   /* ---------- Responsive ---------- */
@@ -5724,18 +6366,22 @@
     }
 
     .search input {
-      width: 140px;
+      width: 130px;
+    }
+
+    .hero-queue {
+      display: none;
     }
   }
 
   @media (max-width: 820px) {
     .columns,
     .row {
-      grid-template-columns: 40px minmax(0, 1fr) 84px;
+      grid-template-columns: minmax(0, 1fr) 90px;
     }
 
+    .columns span:nth-child(3),
     .columns span:nth-child(4),
-    .columns span:nth-child(5),
     .row .size,
     .row .added {
       display: none;
@@ -5752,501 +6398,62 @@
     }
 
     .topbar {
-      flex-wrap: wrap;
-      gap: 10px;
-      padding: 10px 14px;
-    }
-
-    .topbar-left {
-      width: 100%;
+      padding: 14px 16px 8px;
     }
 
     .view-title {
-      font-size: 26px;
+      font-size: 22px;
     }
 
     .controls {
-      flex: 1 1 100%;
-      justify-content: flex-start;
-      gap: 8px;
-    }
-
-    .view-button {
-      width: 38px;
-      height: 36px;
+      gap: 4px;
     }
 
     .search {
-      flex: 1 1 120px;
-      min-width: 0;
-    }
-
-    .search input {
-      width: 100%;
-      height: 36px;
-    }
-
-    .sort select {
-      height: 36px;
-    }
-
-    .sync-button,
-    .action {
-      height: 36px;
-    }
-
-    .empty {
-      grid-template-columns: 1fr;
-      align-content: start;
-      gap: 18px;
-      padding: 18px 16px 36px;
-    }
-
-    .empty h2 {
-      margin-bottom: 12px;
-      font-size: 44px;
-      line-height: 0.9;
-    }
-
-    .lede {
-      font-size: 15px;
-    }
-
-    .field-card {
-      min-height: 0;
-      gap: 18px;
-      padding: 18px;
-    }
-
-    .field-formats {
-      font-size: 44px;
-    }
-
-    /* Reader controls need to wrap on a phone: title row, then controls. */
-    .reader-bar {
-      flex-wrap: wrap;
-      gap: 6px 8px;
-      padding: 8px 10px;
-    }
-
-    .reader-title {
-      flex: 1 1 120px;
-    }
-
-    .reader-meta {
       display: none;
     }
 
-    .reader-back,
-    .edit-button {
-      height: 34px;
-      padding: 0 10px;
+    .search.open {
+      display: flex;
+      position: absolute;
+      top: 10px;
+      left: 16px;
+      right: 16px;
+      z-index: 5;
+      box-shadow: var(--shadow-2);
     }
 
-    .step-button {
-      width: 34px;
-      height: 34px;
+    .search.open input {
+      width: 100%;
     }
 
-    .zoom-value {
-      min-width: 58px;
+    .search-toggle {
+      display: inline-flex;
     }
 
-    .reader-percent {
+    .sort {
       display: none;
     }
 
-    .notes-panel {
-      width: min(340px, 100vw);
+    .import-button {
+      display: none;
     }
 
-    .messagebar {
-      font-size: 9px;
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .progress span {
-      width: 100%;
-      animation: none;
-      opacity: 0.5;
+    .filter-row {
+      display: flex;
     }
 
-    .skeleton,
-    .tile-cover img,
-    .plate img {
-      animation: none;
-    }
-  }
-
-  /* ---------- Pass A: stage crossfade ---------- */
-
-  .stage {
-    display: grid;
-    height: 100vh;
-    height: 100dvh;
-  }
-
-  .stage > .reader,
-  .stage > .shell {
-    grid-area: 1 / 1;
-    min-height: 0;
-  }
-
-  /* ---------- Pass A: mobile filter chips ---------- */
-
-  .filter-chips {
-    display: none;
-  }
-
-  .chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    flex: none;
-    height: 36px;
-    padding: 0 12px;
-    border: 1px solid var(--ink);
-    border-radius: 0;
-    background: transparent;
-    color: var(--ink);
-    font-family: var(--f-mono);
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    white-space: nowrap;
-    cursor: pointer;
-    transition:
-      background 120ms ease,
-      color 120ms ease;
-  }
-
-  .chip.active {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .chip-count {
-    opacity: 0.6;
-  }
-
-  /* ---------- Pass A: continue-reading shelf ---------- */
-
-  .continue-shelf {
-    margin: 0 0 22px;
-  }
-
-  .continue-label {
-    margin: 0 0 10px;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-
-  .continue-row {
-    display: flex;
-    gap: 12px;
-    overflow-x: auto;
-    padding-bottom: 6px;
-    scrollbar-width: thin;
-  }
-
-  .continue-card {
-    display: flex;
-    align-items: stretch;
-    gap: 12px;
-    flex: 0 0 auto;
-    width: min(320px, 80vw);
-    padding: 10px;
-    border: 1.5px solid var(--ink);
-    border-radius: 0;
-    background: var(--surface);
-    text-align: left;
-    cursor: pointer;
-    transition:
-      border-color 130ms ease,
-      box-shadow 130ms ease,
-      transform 90ms ease;
-  }
-
-  .continue-card:hover {
-    border-color: var(--field);
-    box-shadow: 0 16px 30px -26px color-mix(in srgb, var(--ink) 65%, transparent);
-  }
-
-  .continue-card:active {
-    transform: scale(0.99);
-  }
-
-  .continue-cover {
-    position: relative;
-    flex: none;
-    width: 60px;
-    aspect-ratio: 2 / 3;
-    overflow: hidden;
-    border: 1px solid var(--line);
-    background: var(--surface);
-  }
-
-  .continue-cover[data-format="epub"] {
-    border-color: transparent;
-    background: var(--field);
-    color: var(--on-field);
-  }
-
-  .continue-cover[data-format="pdf"] {
-    border-color: transparent;
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .continue-cover img {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-  }
-
-  .continue-cover .tile-initial {
-    font-size: 40px;
-    top: -2px;
-    right: 2px;
-  }
-
-  .continue-info {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    justify-content: center;
-    gap: 7px;
-    min-width: 0;
-  }
-
-  .continue-title {
-    display: -webkit-box;
-    overflow: hidden;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    font-family: var(--f-display);
-    font-weight: 700;
-    font-size: 21px;
-    line-height: 0.95;
-    letter-spacing: 0.01em;
-    text-transform: uppercase;
-    overflow-wrap: anywhere;
-  }
-
-  .continue-progress {
-    height: 3px;
-    background: color-mix(in srgb, var(--ink) 12%, transparent);
-  }
-
-  .continue-progress span {
-    display: block;
-    height: 100%;
-    background: var(--field);
-  }
-
-  .continue-meta {
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-
-  /* ---------- Pass A: book-plate sheet ---------- */
-
-  .book-scrim {
-    position: fixed;
-    inset: 0;
-    z-index: 40;
-    padding: 0;
-    border: 0;
-    background: color-mix(in srgb, var(--ink) 34%, transparent);
-    cursor: default;
-    animation: sync-scrim-in 140ms ease;
-  }
-
-  .book-sheet {
-    position: fixed;
-    top: 50%;
-    left: 50%;
-    z-index: 41;
-    width: min(440px, 92vw);
-    max-height: 86dvh;
-    overflow-y: auto;
-    padding: 20px 22px 22px;
-    border: 1.5px solid var(--ink);
-    border-radius: 0;
-    background: var(--paper);
-    box-shadow: 0 32px 64px -36px color-mix(in srgb, var(--ink) 70%, transparent);
-    transform: translate(-50%, -50%);
-    animation: preview-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-
-  .book-sheet-head {
-    display: flex;
-    align-items: flex-start;
-    gap: 14px;
-    margin-bottom: 16px;
-  }
-
-  .book-sheet .plate {
-    flex: none;
-    width: 96px;
-    margin: 0;
-    padding: 8px;
-  }
-
-  .book-sheet .plate-initial {
-    font-size: 56px;
-    top: -4px;
-    right: 4px;
-  }
-
-  .book-sheet-id {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .book-sheet .detail-title {
-    margin: 0 0 6px;
-    font-size: 18px;
-  }
-
-  .book-sheet-meta {
-    margin: 0;
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-
-  .book-sheet .read-button {
-    margin: 0 0 16px;
-  }
-
-  .book-sheet .remove-button,
-  .book-sheet .remove-confirm {
-    margin-top: 16px;
-  }
-
-  /* ---------- Pass A: mobile import stamp ---------- */
-
-  .import-stamp {
-    display: none;
-    position: fixed;
-    right: 16px;
-    bottom: 16px;
-    z-index: 10;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 2px;
-    width: 56px;
-    height: 56px;
-    padding: 0;
-    border: 1.5px solid var(--ink);
-    border-radius: 0;
-    background: var(--field);
-    color: var(--on-field);
-    cursor: pointer;
-    box-shadow: 0 14px 30px -20px color-mix(in srgb, var(--ink) 80%, transparent);
-    transition:
-      transform 90ms ease,
-      background 130ms ease;
-  }
-
-  .import-stamp:active:not(:disabled) {
-    transform: scale(0.94);
-  }
-
-  .import-stamp:disabled {
-    opacity: 0.6;
-    cursor: default;
-  }
-
-  .stamp-plus {
-    font-size: 22px;
-    line-height: 1;
-  }
-
-  .stamp-label {
-    font-family: var(--f-mono);
-    font-size: 10px;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-  }
-
-  /* ---------- Pass A: notes scrim + loading skeleton lines ---------- */
-
-  .notes-scrim {
-    display: none;
-  }
-
-  .skeleton-line {
-    display: block;
-    width: 100%;
-    height: 12px;
-    background: linear-gradient(
-      100deg,
-      color-mix(in srgb, var(--ink) 5%, transparent) 30%,
-      color-mix(in srgb, var(--ink) 11%, transparent) 45%,
-      color-mix(in srgb, var(--ink) 5%, transparent) 60%
-    );
-    background-size: 220% 100%;
-    animation: shimmer 1.05s linear infinite;
-  }
-
-  .skeleton-line.short {
-    width: 60%;
-  }
-
-  .tile-skeleton {
-    cursor: default;
-  }
-
-  /* ---------- Pass A: tabular figures ---------- */
-
-  .nav-count,
-  .view-count,
-  .page-count,
-  .reader-percent,
-  .zoom-value,
-  .overview-count,
-  .overview-progress-value,
-  .overview-format-count,
-  .tile-meta,
-  .chip-count,
-  .continue-meta,
-  .facts dd,
-  .sync-facts dd {
-    font-variant-numeric: tabular-nums;
-  }
-
-  @keyframes sheet-up {
-    from {
-      opacity: 0;
-      transform: translateY(24px);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
-
-  /* ---------- Pass A: phone layout ---------- */
-
-  @media (max-width: 760px) {
     .gallery {
       grid-template-columns: repeat(3, 1fr);
-      gap: 16px 12px;
+      gap: 20px 12px;
+    }
+
+    .gallery-pane {
+      padding: 4px 16px 120px;
+    }
+
+    .list-pane {
+      padding: 0 16px 120px;
     }
 
     .tile-meta {
@@ -6254,99 +6461,118 @@
     }
 
     .tile-title {
-      font-size: 12px;
-    }
-
-    .gallery-pane {
-      padding: 14px 14px 96px;
-    }
-
-    .list-pane {
-      padding: 0 14px 96px;
+      font-size: 12.5px;
     }
 
     .row {
-      min-height: 56px;
-      padding: 14px 0;
+      min-height: 52px;
     }
 
-    .controls {
-      flex-wrap: nowrap;
-      overflow-x: auto;
-      justify-content: flex-start;
-      gap: 8px;
-      padding-bottom: 4px;
-      scrollbar-width: thin;
+    .continue-hero {
+      gap: 16px;
+      padding: 16px;
     }
 
-    .controls > * {
-      flex: 0 0 auto;
+    .hero-cover {
+      width: 84px;
     }
 
-    .filter-chips {
-      display: inline-flex;
-      gap: 6px;
-      order: 0;
+    .hero-title {
+      font-size: 19px;
     }
 
-    .search {
-      order: 1;
-      flex: 0 0 150px;
+    .empty-art {
+      height: 100px;
     }
 
-    .view-switch {
-      order: 2;
+    .empty-book {
+      width: 54px;
     }
 
-    .sort {
-      order: 3;
+    .empty-book.b1 {
+      height: 80px;
     }
 
-    .sync-button {
-      order: 4;
+    .empty-book.b2 {
+      height: 98px;
     }
 
-    .controls .action {
-      display: none;
+    .empty-book.b3 {
+      height: 74px;
     }
 
-    .import-stamp {
+    .fab {
       display: flex;
     }
 
-    .sync-dialog,
-    .settings-panel,
-    .notes-panel,
-    .book-sheet {
-      position: fixed;
+    .bottom-nav {
+      display: flex;
+      flex: none;
+      align-items: stretch;
+      justify-content: space-around;
+      padding: 6px 8px 10px;
+      border-top: 1px solid var(--line);
+      background: var(--surface);
+    }
+
+    .bottom-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      flex: 1;
+      padding: 6px 0;
+      border: 0;
+      border-radius: var(--r-m);
+      background: transparent;
+      color: var(--ink-3);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: color var(--dur-fast) ease;
+    }
+
+    .bottom-item.active {
+      color: var(--accent);
+    }
+
+    .sheet {
       top: auto;
       right: 0;
       bottom: 0;
       left: 0;
       width: 100%;
       max-height: 82dvh;
-      overflow-y: auto;
-      transform: none;
       border: 0;
-      border-top: 1.5px solid var(--ink);
-      border-radius: 0;
-      animation: sheet-up 220ms cubic-bezier(0.32, 0.72, 0, 1);
+      border-top: 1px solid var(--line);
+      border-radius: var(--r-sheet) var(--r-sheet) 0 0;
+      transform: none;
+      animation: sheet-up 260ms var(--ease-spring);
     }
 
-    .sync-dialog::before,
-    .settings-panel::before,
-    .notes-panel::before,
-    .book-sheet::before {
+    .sheet::before {
       content: "";
       display: block;
       width: 36px;
       height: 4px;
       margin: 0 auto 14px;
-      background: var(--ink);
+      border-radius: 4px;
+      background: var(--line-strong);
+    }
+
+    @keyframes sheet-up {
+      from {
+        opacity: 0;
+        transform: translateY(28px);
+      }
+      to {
+        opacity: 1;
+        transform: none;
+      }
     }
 
     .settings-scrim {
-      background: color-mix(in srgb, var(--ink) 34%, transparent);
+      background: color-mix(in srgb, var(--ink) 40%, transparent);
     }
 
     .notes-scrim {
@@ -6356,44 +6582,155 @@
       z-index: 3;
       padding: 0;
       border: 0;
-      background: color-mix(in srgb, var(--ink) 34%, transparent);
+      background: color-mix(in srgb, var(--ink) 40%, transparent);
       cursor: default;
-      animation: sync-scrim-in 140ms ease;
+      animation: scrim-in 160ms ease;
     }
 
-    .continue-card {
-      width: min(300px, 82vw);
+    /* Reader: single-row chrome, auto-hide, bottom dock */
+    .reader-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 7;
+      gap: 6px;
+      padding: 8px 10px;
+      box-shadow: var(--shadow-1);
     }
 
-    .tile-format,
-    .note-meta,
-    .note-delete,
-    .tagline,
-    .rail-label {
+    .reader-meta,
+    .reader-percent,
+    .page-controls,
+    .zoom-controls,
+    .notes-trigger-label,
+    .edit-trigger-label {
+      display: none;
+    }
+
+    .reader-name {
+      font-size: 13.5px;
+    }
+
+    .reader-dock {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 3px;
+      z-index: 7;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      background: var(--surface);
+      border-top: 1px solid var(--line);
+      box-shadow: var(--shadow-1);
+      transition:
+        transform 260ms var(--ease-spring),
+        opacity 200ms ease;
+    }
+
+    .dock-track {
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .dock-count {
       font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      text-align: center;
+      color: var(--ink-3);
+    }
+
+    .reader-progress {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 8;
+    }
+
+    .progress-scrub {
+      display: none;
+    }
+
+    .chrome-hidden .reader-bar {
+      transform: translateY(-110%);
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .chrome-hidden .reader-dock {
+      transform: translateY(110%);
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .notes-panel {
+      position: fixed;
+      top: auto;
+      right: 0;
+      bottom: 0;
+      left: 0;
+      width: 100%;
+      max-height: 82dvh;
+      border-left: 0;
+      border-top: 1px solid var(--line);
+      border-radius: var(--r-sheet) var(--r-sheet) 0 0;
+      animation: sheet-up 260ms var(--ease-spring);
+    }
+
+    .settings-panel {
+      position: fixed;
+      top: auto;
+      right: 0;
+      bottom: 0;
+      left: 0;
+      width: 100%;
+      max-height: 82dvh;
+      overflow-y: auto;
+      border: 0;
+      border-top: 1px solid var(--line);
+      border-radius: var(--r-sheet) var(--r-sheet) 0 0;
+      animation: sheet-up 260ms var(--ease-spring);
+    }
+
+    .settings-panel::before {
+      content: "";
+      display: block;
+      width: 36px;
+      height: 4px;
+      margin: 0 auto 14px;
+      border-radius: 4px;
+      background: var(--line-strong);
     }
   }
 
-  /* ---------- Pass A: touch targets ---------- */
-
   @media (pointer: coarse) {
-    .step-button {
+    .icon-button {
       width: 44px;
       height: 44px;
     }
 
-    .view-button {
-      width: 44px;
+    .icon-button.subtle {
+      width: 40px;
+      height: 40px;
+    }
+
+    .text-button,
+    .button {
       height: 44px;
     }
 
-    .option-group button {
-      height: 44px;
+    .button.large {
+      height: 50px;
     }
 
     .nav-item {
       min-height: 44px;
-      padding: 12px 8px;
     }
 
     .rail-item {
@@ -6401,36 +6738,33 @@
       height: 44px;
     }
 
-    .brand-toggle,
-    .overview-collapse,
-    .overview-expand {
-      width: 44px;
+    .view-button {
+      width: 40px;
+      height: 40px;
+    }
+
+    .option-group button {
       height: 44px;
     }
 
-    .action,
-    .read-button,
-    .reader-back,
-    .edit-button,
-    .sync-button {
-      height: 44px;
-    }
-
-    .sync-actions button,
-    .remove-actions button {
-      height: 44px;
-    }
-
-    .selection-toolbar button {
-      height: 44px;
-    }
-
-    .search input,
-    .sort select {
-      height: 44px;
+    .theme-seg button {
+      height: 40px;
     }
 
     .chip {
+      height: 40px;
+    }
+
+    .search,
+    .sort {
+      height: 44px;
+    }
+
+    .field input {
+      height: 48px;
+    }
+
+    .selection-toolbar button {
       height: 44px;
     }
 
@@ -6444,6 +6778,28 @@
       display: inline-flex;
       align-items: center;
       min-height: 44px;
+    }
+
+    .bottom-item {
+      min-height: 48px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .progress span {
+      width: 100%;
+      animation: none;
+      opacity: 0.5;
+    }
+
+    .skeleton,
+    .skeleton-line,
+    .tile-cover img,
+    .hero-cover img,
+    .queue-cover img,
+    .detail-cover img,
+    .book-sheet-cover img {
+      animation: none;
     }
   }
 </style>

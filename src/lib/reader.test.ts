@@ -140,3 +140,19 @@ describe("pdf zoom helpers", () => {
     expect(pdfSpreadPage(0, 10, 2)).toBe(1);
   });
 });
+
+describe("effectiveEpubColumns", () => {
+  it("forces a single column below phone width without touching the preference", async () => {
+    const { effectiveEpubColumns } = await import("./reader");
+    expect(effectiveEpubColumns(2, 360)).toBe(1);
+    expect(effectiveEpubColumns(2, 759)).toBe(1);
+    expect(effectiveEpubColumns(1, 360)).toBe(1);
+  });
+
+  it("honours the stored preference at tablet/desktop width", async () => {
+    const { effectiveEpubColumns } = await import("./reader");
+    expect(effectiveEpubColumns(2, 760)).toBe(2);
+    expect(effectiveEpubColumns(2, 1200)).toBe(2);
+    expect(effectiveEpubColumns(1, 1200)).toBe(1);
+  });
+});

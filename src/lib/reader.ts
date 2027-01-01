@@ -159,3 +159,8 @@ export function parseReaderOptions(raw: string | null | undefined): ReaderOption
 export function serializeReaderOptions(options: ReaderOptions): string {
   return JSON.stringify(options);
 }
+
+/** Phone-width viewports get a single EPUB column; the stored preference is kept. */
+export function effectiveEpubColumns(preference: 1 | 2, viewportWidth: number): 1 | 2 {
+  return viewportWidth < 760 ? 1 : preference;
+}
