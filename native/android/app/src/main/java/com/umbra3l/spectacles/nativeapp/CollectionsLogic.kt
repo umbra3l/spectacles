@@ -102,9 +102,9 @@ fun collectionBookHashes(
     collections: List<Collection>,
     collectionBooks: List<CollectionBook>,
     collectionId: String,
-): List<String> = collectionBookHashes(collectionBooks, buildCollectionTree(collections), collectionId)
+): List<String> = collectionBookHashesForTree(collectionBooks, buildCollectionTree(collections), collectionId)
 
-fun collectionBookHashes(
+private fun collectionBookHashesForTree(
     collectionBooks: List<CollectionBook>,
     tree: List<CollectionNode>,
     collectionId: String,
@@ -126,7 +126,7 @@ fun collectionBookCounts(
     collectionBooks: List<CollectionBook>,
 ): Map<String, Int> {
     val tree = buildCollectionTree(collections)
-    return collections.associate { it.id to collectionBookHashes(collectionBooks, tree, it.id).size }
+    return collections.associate { it.id to collectionBookHashesForTree(collectionBooks, tree, it.id).size }
 }
 
 /** Direct subfolders of [parentId], sorted by name; ignores self-parents. */
