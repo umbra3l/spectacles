@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { filterBooks, formatCounts, sortBooks, type LibraryBook } from "./library";
+import {
+  FINISHED_THRESHOLD,
+  filterBooks,
+  formatCounts,
+  sortBooks,
+  sortContinueReading,
+  type LibraryBook,
+  type ReadingProgress,
+} from "./library";
 
 const books: LibraryBook[] = [
   {
@@ -56,6 +64,47 @@ describe("sortBooks", () => {
   it("does not mutate the input", () => {
     const original = [...books];
     sortBooks(books, "title");
+    expect(books).toEqual(original);
+  });
+});
+
+describe("sortContinueReading", () => {
+  const entry = (percent: number, updatedAt: number): ReadingProgress => ({ percent, updatedAt });
+
+  it("keeps started, unfinished books and drops the rest", () => {
+    const progress: Record<string, ReadingProgress> = {
+      aaa: entry(0.5, 100), // in progress
+      bbb: entry(0, 100), // not started
+      ccc: entry(FINISHED_THRESHOLD, 100), // finished
+      ddd: entry(1, 100), // finished
+      // eee absent entirely
+    };
+    const extra: LibraryBook = { hash: "eee", path: "/x.epub", format: "epub", size: 1, addedAt: 0 };
+    expect(sortContinueReading([...books, extra], progress).map((b) => b.hash)).toEqual(["aaa"]);
+  });
+
+  it("orders by most recently read, not by percent", () => {
+    const progress: Record<string, ReadingProgress> = {
+      aaa: entry(0.9, 100),
+      bbb: entry(0.2, 300),
+      ccc: entry(0.5, 200),
+    };
+    expect(sortContinueReading(books, progress).map((b) => b.hash)).toEqual(["bbb", "ccc", "aaa"]);
+  });
+
+  it("breaks updatedAt ties by percent, then hash", () => {
+    const progress: Record<string, ReadingProgress> = {
+      aaa: entry(0.3, 100),
+      bbb: entry(0.7, 100),
+      ccc: entry(0.7, 100),
+    };
+    expect(sortContinueReading(books, progress).map((b) => b.hash)).toEqual(["bbb", "ccc", "aaa"]);
+  });
+
+  it("does not mutate the input array", () => {
+    const progress: Record<string, ReadingProgress> = { aaa: entry(0.5, 1), bbb: entry(0.5, 2) };
+    const original = [...books];
+    sortContinueReading(books, progress);
     expect(books).toEqual(original);
   });
 });

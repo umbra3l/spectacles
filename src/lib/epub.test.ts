@@ -111,4 +111,17 @@ describe("buildEpubStyles", () => {
     expect(vertical).toContain("font-size: 90%");
     expect(buildEpubStyles(999, false)).toContain("font-size: 160%");
   });
+
+  it("defaults to auto (media query) and applies explicit theme overrides", async () => {
+    const { buildEpubStyles } = await import("./epub");
+    const auto = buildEpubStyles(100, false);
+    expect(auto).toContain("prefers-color-scheme: dark");
+    expect(auto).not.toContain("color-scheme: light;");
+    const dark = buildEpubStyles(100, false, "dark");
+    expect(dark).toContain("color-scheme: dark;");
+    expect(dark).toContain("background: #1b1f23 !important");
+    const light = buildEpubStyles(100, false, "light");
+    expect(light).toContain("color-scheme: light;");
+    expect(light).toContain("background: #f8faf8 !important");
+  });
 });
