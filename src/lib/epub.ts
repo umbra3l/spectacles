@@ -131,15 +131,20 @@ img, svg { max-width: 100%; height: auto; }
 
 /** Explicit theme overrides for the iframe, appended after EPUB_STYLES. */
 const EPUB_THEME_OVERRIDES: Record<"light" | "dark", string> = {
+  // Publisher stylesheets often hard-code dark ink (or light backgrounds) on
+  // specific elements; override colour + background on every descendant so the
+  // reader theme stays legible instead of showing black-on-dark text.
   light: `
 html { color-scheme: light; }
 body { background: #f8faf8 !important; color: #1b211e !important; }
-a:link { color: #0e6f5c !important; }
+body * { color: #1b211e !important; background-color: transparent !important; }
+a:link, a:link * { color: #0e6f5c !important; }
 `,
   dark: `
 html { color-scheme: dark; }
 body { background: #1b1f23 !important; color: #e8ebe9 !important; }
-a:link { color: #4cc5a1 !important; }
+body * { color: #e8ebe9 !important; background-color: transparent !important; }
+a:link, a:link * { color: #4cc5a1 !important; }
 `,
 };
 
