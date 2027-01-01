@@ -1,4 +1,4 @@
-package com.umbra3l.spectacles.native
+package com.umbra3l.spectacles.nativeapp
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -39,8 +39,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.umbra3l.spectacles.core.Book
 import com.umbra3l.spectacles.core.Progress
-import com.umbra3l.spectacles.native.ui.theme.Stillwater
-import com.umbra3l.spectacles.native.ui.theme.StillwaterType
+import com.umbra3l.spectacles.nativeapp.ui.theme.Stillwater
+import com.umbra3l.spectacles.nativeapp.ui.theme.StillwaterType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch

@@ -1,4 +1,4 @@
-package com.umbra3l.spectacles.native.ui.theme
+package com.umbra3l.spectacles.nativeapp.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -17,7 +17,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
-import com.umbra3l.spectacles.native.R
+import com.umbra3l.spectacles.nativeapp.R
 
 /**
  * Stillwater design tokens, mirrored from `src/app.css` so the native app and the
