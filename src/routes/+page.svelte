@@ -44,6 +44,17 @@
   } from "$lib/collections";
   import { formatAdded, formatBytes, formatFormat, formatName, titleFromPath } from "$lib/format";
   import { ICONS, type IconName } from "$lib/icons";
+  import {
+    activeAncestors,
+    clampPage,
+    flattenEpubToc,
+    flattenPdfOutline,
+    percentToPage,
+    resolvePdfDestination,
+    textColumnPage,
+    type EpubTocItem,
+    type NavigationRow,
+  } from "$lib/navigation";
   import { canHavePreview, ensurePreview, previews } from "$lib/previews.svelte";
   import {
     DEFAULT_READER_OPTIONS,
@@ -120,12 +131,13 @@
     prev(): Promise<void>;
     next(): Promise<void>;
     close(): void;
-    goTo?(target: string): Promise<unknown>;
+    goTo?(target: string | { fraction: number }): Promise<unknown>;
     goToFraction?(fraction: number): Promise<void>;
     getCFI?(index: number, range: Range): string;
     addAnnotation?(annotation: { value: string }, remove?: boolean): Promise<unknown>;
     deleteAnnotation?(annotation: { value: string }): Promise<unknown>;
-    book?: { transformTarget?: EventTarget };
+    lastLocation?: { tocItem?: { id?: unknown } | null } | null;
+    book?: { transformTarget?: EventTarget; toc?: readonly EpubTocItem[] };
     renderer?: {
       setStyles(styles: string): void;
       setAttribute?(name: string, value: string): void;
@@ -226,6 +238,21 @@
   let bookmarkError = $state<string | null>(null);
   let bookmarkBusy = $state(false);
   let bookmarkErrorTimer: ReturnType<typeof setTimeout> | undefined;
+  let navigationOpen = $state(false);
+  let navigationLoading = $state(false);
+  let navigationBusy = $state(false);
+  let navigationError = $state<string | null>(null);
+  let navigationRows = $state<NavigationRow[]>([]);
+  let expandedNavigationIds = $state<Record<string, boolean>>({});
+  let activeEpubTocId = $state<number | null>(null);
+  let navPageInput = $state("");
+  let navPercentInput = $state("");
+  let navigationCloseEl = $state<HTMLButtonElement | undefined>();
+  let navigationGeneration = 0;
+  let navigationReturnFocus: HTMLElement | null = null;
+  // Raw pdf.js destinations and heading elements stay out of reactive state.
+  let pdfOutlineDestinations = new Map<string, unknown>();
+  let headingTargets: HTMLElement[] = [];
   let pendingSelection = $state<PendingSelection | null>(null);
   let readerText = $state("");
   const plainTextHtml = $derived(escapeTextHtml(readerText));
@@ -624,6 +651,7 @@
     }
     readerOptions = next;
     highlightMenu = null;
+    if (patch.mode !== undefined && patch.mode !== previous.mode) resetNavigation();
     persistReaderOptions();
     if (reading?.format === "epub") {
       scheduleEpubReload();
@@ -656,6 +684,7 @@
     pendingSelection = null;
     notesOpen = false;
     highlightMenu = null;
+    resetNavigation();
     editing = true;
     void tick().then(() => editorEl?.focus());
   }
@@ -702,6 +731,7 @@
       readerHtml = DOMPurify.sanitize(String(rendered));
       editing = false;
       draft = "";
+      resetNavigation();
       await tick();
       if (readerOptions.mode === "paged") {
         const ratio = readPercent;
@@ -838,6 +868,343 @@
     }
     bookmarksOpen = false;
     pokeChrome();
+  }
+
+  // ---------- Contents / navigation ----------
+
+  function resetNavigation() {
+    navigationGeneration += 1;
+    navigationOpen = false;
+    navigationLoading = false;
+    navigationBusy = false;
+    navigationError = null;
+    navigationRows = [];
+    expandedNavigationIds = {};
+    activeEpubTocId = null;
+    navPageInput = "";
+    navPercentInput = "";
+    navigationReturnFocus = null;
+    pdfOutlineDestinations = new Map();
+    headingTargets = [];
+  }
+
+  function closeNavigation(restoreFocus = true) {
+    if (!navigationOpen) return;
+    navigationGeneration += 1;
+    navigationOpen = false;
+    navigationLoading = false;
+    navigationError = null;
+    navigationBusy = false;
+    const target = navigationReturnFocus;
+    navigationReturnFocus = null;
+    if (restoreFocus && target) {
+      void tick().then(() => {
+        if (target.isConnected) target.focus();
+      });
+    }
+  }
+
+  function toggleNavigation(trigger: HTMLElement | null) {
+    if (navigationOpen) {
+      closeNavigation();
+      return;
+    }
+    openNavigation(trigger);
+  }
+
+  function expandEpubAncestors(rows: NavigationRow[], activeId: number) {
+    const active = rows.find((row) => row.kind === "epub" && row.epubId === activeId);
+    if (!active) return;
+    const next = { ...expandedNavigationIds };
+    let changed = false;
+    for (const key of activeAncestors(rows, active.key)) {
+      if (!next[key]) {
+        next[key] = true;
+        changed = true;
+      }
+    }
+    if (changed) expandedNavigationIds = next;
+  }
+
+  function loadMarkdownHeadings() {
+    const root = readerEl;
+    const elements = root
+      ? Array.from(
+          root.querySelectorAll<HTMLElement>(
+            ".prose h1, .prose h2, .prose h3, .prose h4, .prose h5, .prose h6",
+          ),
+        )
+      : [];
+    headingTargets = elements;
+    const rows: NavigationRow[] = [];
+    elements.forEach((element, index) => {
+      const label = (element.textContent ?? "").replace(/\s+/g, " ").trim();
+      if (!label) return;
+      const level = Number(element.tagName.slice(1));
+      rows.push({
+        kind: "heading",
+        key: `h${index}`,
+        label,
+        depth: Math.max(0, Math.min(5, (Number.isFinite(level) ? level : 1) - 1)),
+        parentKey: null,
+        hasChildren: false,
+        index,
+      });
+    });
+    navigationRows = rows;
+  }
+
+  async function loadPdfOutline(generation: number) {
+    const doc = pdfDoc;
+    const hash = reading?.hash;
+    if (!doc || !hash) return;
+    navigationRows = [];
+    pdfOutlineDestinations = new Map();
+    navigationLoading = true;
+    const stale = () =>
+      generation !== navigationGeneration ||
+      doc !== pdfDoc ||
+      reading?.hash !== hash ||
+      !navigationOpen;
+    try {
+      const outline = await doc.getOutline();
+      if (stale()) return;
+      const { rows, destinations } = flattenPdfOutline(outline);
+      pdfOutlineDestinations = destinations;
+      navigationRows = rows;
+    } catch {
+      if (stale()) return;
+      navigationRows = [];
+      navigationError = "Could not load this PDF's outline.";
+    } finally {
+      if (!stale()) navigationLoading = false;
+    }
+  }
+
+  function openNavigation(trigger: HTMLElement | null) {
+    if (!reading) return;
+    notesOpen = false;
+    bookmarksOpen = false;
+    settingsOpen = false;
+    highlightMenu = null;
+    readerMenu = null;
+    navigationReturnFocus = trigger;
+    navigationOpen = true;
+    navigationError = null;
+    navigationBusy = false;
+    navigationGeneration += 1;
+    const generation = navigationGeneration;
+    if (reading.format === "epub") {
+      navPageInput = "";
+      navPercentInput = String(Math.round(readPercent * 100));
+      const view = epubView;
+      const rows = flattenEpubToc(view?.book?.toc);
+      navigationRows = rows;
+      headingTargets = [];
+      pdfOutlineDestinations = new Map();
+      navigationLoading = false;
+      const fallback = view?.lastLocation?.tocItem?.id;
+      const activeId =
+        activeEpubTocId ??
+        (typeof fallback === "number" && Number.isFinite(fallback) ? fallback : null);
+      if (activeId !== null) {
+        activeEpubTocId = activeId;
+        expandEpubAncestors(rows, activeId);
+      }
+    } else if (reading.format === "pdf") {
+      navPageInput = String(pdfPage);
+      navPercentInput = String(Math.round(readPercent * 100));
+      headingTargets = [];
+      void loadPdfOutline(generation);
+    } else {
+      const paged = readerOptions.mode === "paged";
+      navPageInput = paged ? String(textPage) : "";
+      navPercentInput = String(Math.round(readPercent * 100));
+      pdfOutlineDestinations = new Map();
+      navigationLoading = false;
+      if (reading.format === "markdown") loadMarkdownHeadings();
+      else {
+        navigationRows = [];
+        headingTargets = [];
+      }
+    }
+    void tick().then(() => {
+      if (navigationOpen) navigationCloseEl?.focus();
+    });
+  }
+
+  function toggleNavigationExpanded(key: string) {
+    expandedNavigationIds = { ...expandedNavigationIds, [key]: !expandedNavigationIds[key] };
+  }
+
+  function isNavigationTarget(row: NavigationRow): boolean {
+    if (row.kind === "epub") return row.href !== null;
+    if (row.kind === "pdf") return row.navigable;
+    return true;
+  }
+
+  async function runNavigation(action: () => boolean | Promise<boolean>) {
+    if (navigationBusy || !reading) return;
+    const book = reading;
+    navigationError = null;
+    navigationBusy = true;
+    try {
+      const ok = await action();
+      if (reading?.hash !== book.hash) return;
+      if (!ok) {
+        navigationError = "Could not go to that location.";
+        return;
+      }
+      closeNavigation();
+    } catch {
+      if (reading?.hash === book.hash) navigationError = "Could not go to that location.";
+    } finally {
+      navigationBusy = false;
+    }
+  }
+
+  async function jumpToEpubHref(href: string): Promise<boolean> {
+    const view = epubView;
+    const book = reading;
+    if (!view || typeof view.goTo !== "function" || !book || book.format !== "epub") return false;
+    const resolved = await view.goTo(href);
+    if (!resolved) return false;
+    return epubView === view && reading?.hash === book.hash && reading?.format === "epub";
+  }
+
+  async function jumpToEpubFraction(ratio: number): Promise<boolean> {
+    const view = epubView;
+    const book = reading;
+    if (!view || !book || book.format !== "epub") return false;
+    if (typeof view.goToFraction === "function") await view.goToFraction(ratio);
+    else if (typeof view.goTo === "function") {
+      const resolved = await view.goTo({ fraction: ratio });
+      if (!resolved) return false;
+    } else return false;
+    return epubView === view && reading?.hash === book.hash && reading?.format === "epub";
+  }
+
+  async function jumpToPdfPage(page: number): Promise<boolean> {
+    const doc = pdfDoc;
+    const book = reading;
+    if (!doc || !book || book.format !== "pdf" || pdfPages === 0) return false;
+    const target = clampPage(page, pdfPages);
+    if (readerOptions.mode === "scroll") {
+      if (!readerEl || pdfScrollShells.length === 0) return false;
+      scrollToPdfPage(target, prefersReducedMotion.current ? "auto" : "smooth");
+      return pdfDoc === doc && reading?.hash === book.hash;
+    }
+    await goToPdfPage(target);
+    return pdfDoc === doc && reading?.hash === book.hash && reading?.format === "pdf";
+  }
+
+  async function jumpToPdfDestination(key: string): Promise<boolean> {
+    const doc = pdfDoc;
+    const book = reading;
+    if (!doc || !book || book.format !== "pdf" || !pdfOutlineDestinations.has(key)) return false;
+    const page = await resolvePdfDestination(doc, pdfOutlineDestinations.get(key), pdfPages);
+    if (reading?.hash !== book.hash || pdfDoc !== doc || reading?.format !== "pdf") return false;
+    if (page === null) return false;
+    return jumpToPdfPage(page);
+  }
+
+  function jumpToHeading(index: number): boolean {
+    const book = reading;
+    if (!book || book.format !== "markdown" || !readerEl) return false;
+    const target = headingTargets[index];
+    if (!target || !target.isConnected || !readerEl.contains(target)) return false;
+    if (readerOptions.mode === "paged") {
+      const host = pagedHost;
+      const content = pagedContent;
+      if (!host || !content || !content.contains(target)) return false;
+      const page = textColumnPage(
+        target.getBoundingClientRect().left - content.getBoundingClientRect().left,
+        textPage,
+        host.clientWidth,
+        textPages,
+      );
+      textPageTo(page);
+      return true;
+    }
+    target.scrollIntoView({
+      block: "start",
+      behavior: prefersReducedMotion.current ? "auto" : "smooth",
+    });
+    return true;
+  }
+
+  async function jumpToPercent(ratio: number): Promise<boolean> {
+    const book = reading;
+    if (!book) return false;
+    const clamped = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0;
+    if (book.format === "epub") return jumpToEpubFraction(clamped);
+    if (book.format === "pdf") {
+      if (!pdfDoc || pdfPages === 0) return false;
+      return jumpToPdfPage(percentToPage(clamped, pdfPages));
+    }
+    if (book.format === "markdown" || book.format === "txt") {
+      if (readerOptions.mode === "paged") {
+        if (!pagedHost || !pagedContent) return false;
+        textPageTo(percentToPage(clamped, textPages));
+        return reading?.hash === book.hash;
+      }
+      if (!readerEl) return false;
+      const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
+      readerEl.scrollTo({
+        top: max * clamped,
+        behavior: prefersReducedMotion.current ? "auto" : "smooth",
+      });
+      return reading?.hash === book.hash;
+    }
+    return false;
+  }
+
+  function onNavigationRow(row: NavigationRow) {
+    if (!isNavigationTarget(row)) {
+      if (row.hasChildren) toggleNavigationExpanded(row.key);
+      return;
+    }
+    if (row.kind === "epub" && row.href) {
+      const href = row.href;
+      void runNavigation(() => jumpToEpubHref(href));
+    } else if (row.kind === "pdf") {
+      void runNavigation(() => jumpToPdfDestination(row.key));
+    } else if (row.kind === "heading") {
+      const index = row.index;
+      void runNavigation(() => jumpToHeading(index));
+    }
+  }
+
+  function submitPageJump() {
+    const raw = navPageInput.trim();
+    if (!raw || !reading) return;
+    const page = Number(raw);
+    if (!Number.isFinite(page)) {
+      navigationError = "Enter a page number.";
+      return;
+    }
+    if (reading.format === "pdf") {
+      void runNavigation(() => jumpToPdfPage(page));
+    } else if (reading.format === "markdown" || reading.format === "txt") {
+      void runNavigation(() => {
+        if (readerOptions.mode !== "paged" || !pagedHost || !pagedContent) return false;
+        const book = reading;
+        if (!book) return false;
+        textPageTo(clampPage(page, textPages));
+        return reading?.hash === book.hash;
+      });
+    }
+  }
+
+  function submitPercentJump() {
+    const raw = navPercentInput.trim();
+    if (!raw) return;
+    const percent = Number(raw);
+    if (!Number.isFinite(percent)) {
+      navigationError = "Enter a percent between 0 and 100.";
+      return;
+    }
+    void runNavigation(() => jumpToPercent(percent / 100));
   }
 
   function selectionOwner(node: Node): Element | null {
@@ -1361,6 +1728,7 @@
   }
 
   function teardownEpub() {
+    resetNavigation();
     for (const cleanup of epubGestureCleanups) cleanup();
     epubGestureCleanups = [];
     if (epubView) {
@@ -1806,13 +2174,22 @@
     });
     view.addEventListener("relocate", (event) => {
       if (reading?.hash !== hash) return;
-      const detail = (event as CustomEvent).detail as { cfi?: string; fraction?: number };
+      const detail = (event as CustomEvent).detail as {
+        cfi?: string;
+        fraction?: number;
+        tocItem?: { id?: unknown } | null;
+      };
       const fraction =
         typeof detail.fraction === "number" && Number.isFinite(detail.fraction)
           ? Math.min(1, Math.max(0, detail.fraction))
           : readPercent;
       readPercent = fraction;
       if (typeof detail.cfi === "string" && detail.cfi.length > 0) lastCfi = detail.cfi;
+      const tocId = detail.tocItem?.id;
+      if (typeof tocId === "number" && Number.isFinite(tocId)) {
+        activeEpubTocId = tocId;
+        if (navigationOpen) expandEpubAncestors(navigationRows, tocId);
+      }
       scheduleSave(hash, fraction, makeCfiLocator(lastCfi, fraction));
     });
     const overlayerModule = await import("$lib/foliate-js/overlayer.js");
@@ -1890,7 +2267,9 @@
     clearTimeout(chromeTimer);
     if (readerOptions.mode === "paged" && !editing) {
       chromeTimer = setTimeout(() => {
-        if (reading && !settingsOpen && !notesOpen && !bookmarksOpen && !editing) chromeHidden = true;
+        if (reading && !settingsOpen && !notesOpen && !bookmarksOpen && !navigationOpen && !editing) {
+          chromeHidden = true;
+        }
       }, 3000);
     }
   }
@@ -1904,7 +2283,9 @@
   }
 
   function gestureBlocked(target: EventTarget | null, selection: Selection | null): boolean {
-    if (!reading || editing || settingsOpen || notesOpen || bookmarksOpen || pendingSelection) return true;
+    if (!reading || editing || settingsOpen || notesOpen || bookmarksOpen || navigationOpen || pendingSelection) {
+      return true;
+    }
     if (isInteractiveTarget(target)) return true;
     if (selection && !selection.isCollapsed) return true;
     return false;
@@ -1958,7 +2339,7 @@
     resolve: (event: PointerEvent) => { annotation: Annotation; x: number; y: number } | null,
   ) {
     highlightTap = null;
-    if (!reading || editing || settingsOpen || bookmarksOpen || pendingSelection) return;
+    if (!reading || editing || settingsOpen || bookmarksOpen || navigationOpen || pendingSelection) return;
     if (!event.isPrimary || isInteractiveTarget(event.target)) return;
     const active = selection();
     if (active && !active.isCollapsed) return;
@@ -1977,7 +2358,9 @@
     const tap = highlightTap;
     highlightTap = null;
     if (!tap || event.pointerId !== tap.pointerId) return false;
-    if (!reading || editing || settingsOpen || bookmarksOpen || pendingSelection) return false;
+    if (!reading || editing || settingsOpen || bookmarksOpen || navigationOpen || pendingSelection) {
+      return false;
+    }
     const active = tap.selection();
     if (active && !active.isCollapsed) return false;
     if (Math.hypot(event.clientX - tap.x, event.clientY - tap.y) > 10) return false;
@@ -2224,6 +2607,40 @@
     return formatPercent(scrubValue);
   });
 
+  const visibleNavigationRows = $derived.by(() => {
+    const hidden = new Set<string>();
+    const rows: NavigationRow[] = [];
+    for (const row of navigationRows) {
+      if (row.parentKey !== null && (hidden.has(row.parentKey) || !expandedNavigationIds[row.parentKey])) {
+        hidden.add(row.key);
+        continue;
+      }
+      rows.push(row);
+    }
+    return rows;
+  });
+
+  const pageJumpAvailable = $derived(
+    !!reading &&
+      (reading.format === "pdf" ||
+        ((reading.format === "markdown" || reading.format === "txt") &&
+          readerOptions.mode === "paged")),
+  );
+
+  const pageJumpMax = $derived(reading?.format === "pdf" ? pdfPages || 1 : textPages);
+
+  const navigationSubtitle = $derived.by(() => {
+    if (!reading) return "";
+    if (navigationLoading) return "Loading…";
+    const count = navigationRows.length;
+    if (reading.format === "txt") return "Plain text";
+    if (reading.format === "markdown") {
+      return count === 0 ? "No headings" : `${count} ${count === 1 ? "heading" : "headings"}`;
+    }
+    if (count === 0) return reading.format === "pdf" ? "No outline" : "No table of contents";
+    return `${count} ${count === 1 ? "entry" : "entries"}`;
+  });
+
   async function openBook(book: LibraryBook) {
     if (!canRead(book.format)) return;
     if (isCloudOnly(book)) {
@@ -2250,6 +2667,7 @@
     bookmarks = [];
     bookmarksOpen = false;
     bookmarksLoading = false;
+    resetNavigation();
     setBookmarkError(null);
     highlightMenu = null;
     highlightTap = null;
@@ -2335,6 +2753,7 @@
     notesOpen = false;
     bookmarksOpen = false;
     bookmarksLoading = false;
+    resetNavigation();
     setBookmarkError(null);
     bookmarks = [];
     highlightMenu = null;
@@ -2628,7 +3047,7 @@
     const pointerId = event.pointerId;
     const timer = setTimeout(() => {
       readerPress = null;
-      if (!reading || editing || highlightMenu || readerMenu) return;
+      if (!reading || editing || navigationOpen || highlightMenu || readerMenu) return;
       gesture = null;
       highlightTap = null;
       fire();
@@ -2718,7 +3137,7 @@
 
   /** Shared entry point for window-level right-clicks inside the reader. */
   function openReaderContext(x: number, y: number, touch: boolean, target: EventTarget | null) {
-    if (!reading) return;
+    if (!reading || navigationOpen) return;
     cancelReaderPress();
     const highlight = readerHighlightAt(x, y, target);
     if (highlight) {
@@ -2752,6 +3171,7 @@
 
   function onReaderMenuOpenBookmarks() {
     closeReaderMenu(false);
+    closeNavigation(false);
     bookmarksOpen = true;
     notesOpen = false;
     pokeChrome();
@@ -2759,12 +3179,14 @@
 
   function onReaderMenuOpenNotes() {
     closeReaderMenu(false);
+    closeNavigation(false);
     notesOpen = true;
     bookmarksOpen = false;
   }
 
   function onReaderMenuOpenSettings() {
     closeReaderMenu(false);
+    closeNavigation(false);
     settingsOpen = true;
   }
 
@@ -3368,6 +3790,10 @@
       settingsOpen = false;
       return true;
     }
+    if (navigationOpen) {
+      closeNavigation();
+      return true;
+    }
     if (notesOpen) {
       notesOpen = false;
       return true;
@@ -3445,6 +3871,7 @@
       handleBack();
       return;
     }
+    if (navigationOpen) return;
     if (isInteractiveTarget(event.target)) return;
     if (!reading && ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k")) {
       event.preventDefault();
@@ -3662,7 +4089,7 @@
   $effect(() => {
     const active = reading !== null;
     const mode = readerOptions.mode;
-    const layers = settingsOpen || notesOpen || bookmarksOpen || editing;
+    const layers = settingsOpen || notesOpen || bookmarksOpen || navigationOpen || editing;
     if (!active) return;
     void mode;
     void layers;
@@ -4000,7 +4427,10 @@
           type="button"
           onclick={() => {
             bookmarksOpen = !bookmarksOpen;
-            if (bookmarksOpen) notesOpen = false;
+            if (bookmarksOpen) {
+              notesOpen = false;
+              closeNavigation(false);
+            }
             pokeChrome();
           }}
           aria-expanded={bookmarksOpen}
@@ -4010,6 +4440,19 @@
           <span class="bookmarks-trigger-label">Bookmarks</span>
           {#if bookmarks.length}<span class="count-badge">{bookmarks.length}</span>{/if}
         </button>
+        <button
+          class="text-button navigation-trigger"
+          class:primary={navigationOpen}
+          type="button"
+          onclick={(event) => toggleNavigation(event.currentTarget)}
+          disabled={readerLoading}
+          aria-expanded={navigationOpen}
+          aria-haspopup="dialog"
+          title="Contents"
+        >
+          {@render icon("list", 18)}
+          <span class="navigation-trigger-label">Contents</span>
+        </button>
       {/if}
       {#if !editing}
         <button
@@ -4018,7 +4461,10 @@
           type="button"
           onclick={() => {
             notesOpen = !notesOpen;
-            if (notesOpen) bookmarksOpen = false;
+            if (notesOpen) {
+              bookmarksOpen = false;
+              closeNavigation(false);
+            }
           }}
           aria-expanded={notesOpen}
           title="Highlights and notes"
@@ -4033,7 +4479,10 @@
           class="icon-button"
           class:active={settingsOpen}
           type="button"
-          onclick={() => (settingsOpen = !settingsOpen)}
+          onclick={() => {
+            settingsOpen = !settingsOpen;
+            if (settingsOpen) closeNavigation(false);
+          }}
           aria-label="Reading options"
           aria-expanded={settingsOpen}
           title="Reading options"
@@ -4456,6 +4905,167 @@
           {/if}
         </aside>
       {/if}
+      {#if navigationOpen}
+        <button
+          class="notes-scrim"
+          type="button"
+          aria-label="Close contents"
+          onclick={() => closeNavigation()}
+        ></button>
+        <aside class="notes-panel navigation-panel" aria-label="Contents">
+          <header class="notes-head">
+            <div>
+              <p class="notes-title">Contents</p>
+              <p class="notes-sub">{navigationSubtitle}</p>
+            </div>
+            <button
+              class="icon-button"
+              type="button"
+              bind:this={navigationCloseEl}
+              onclick={() => closeNavigation()}
+              aria-label="Close contents"
+              title="Close"
+            >
+              {@render icon("close", 18)}
+            </button>
+          </header>
+          <div class="nav-jump">
+            {#if pageJumpAvailable}
+              <form
+                class="nav-jump-form"
+                onsubmit={(event) => {
+                  event.preventDefault();
+                  submitPageJump();
+                }}
+              >
+                <label class="nav-jump-label" for="nav-page-input">Page</label>
+                <input
+                  id="nav-page-input"
+                  class="nav-jump-input"
+                  type="text"
+                  inputmode="numeric"
+                  autocomplete="off"
+                  placeholder={`1–${pageJumpMax}`}
+                  bind:value={navPageInput}
+                />
+                <button
+                  class="nav-jump-go"
+                  type="submit"
+                  disabled={navigationBusy || navPageInput.trim() === ""}
+                >
+                  Go
+                </button>
+              </form>
+            {/if}
+            <form
+              class="nav-jump-form"
+              onsubmit={(event) => {
+                event.preventDefault();
+                submitPercentJump();
+              }}
+            >
+              <label class="nav-jump-label" for="nav-percent-input">Percent</label>
+              <input
+                id="nav-percent-input"
+                class="nav-jump-input"
+                type="text"
+                inputmode="numeric"
+                autocomplete="off"
+                placeholder="0–100"
+                bind:value={navPercentInput}
+              />
+              <button
+                class="nav-jump-go"
+                type="submit"
+                disabled={navigationBusy || navPercentInput.trim() === ""}
+              >
+                Go
+              </button>
+            </form>
+          </div>
+          {#if navigationError}
+            <p class="notes-error" role="alert">{navigationError}</p>
+          {/if}
+          {#if navigationLoading}
+            <p class="nav-loading" role="status">
+              <span class="nav-spinner" aria-hidden="true"></span>
+              Loading contents…
+            </p>
+          {:else if reading.format === "txt"}
+            <p class="notes-empty">
+              No table of contents for plain text. Use the jump controls above to move through the
+              book.
+            </p>
+          {:else if navigationRows.length === 0}
+            <p class="notes-empty">
+              {#if reading.format === "epub"}
+                This book has no table of contents. Use the percent jump above to move through it.
+              {:else if reading.format === "pdf"}
+                {navigationError
+                  ? "The outline could not be loaded. Use the jump controls above to go to a page or percent."
+                  : "This PDF has no outline. Use the jump controls above to go to a page or percent."}
+              {:else}
+                No headings found in this Markdown file. Use the jump controls above to move
+                through the document.
+              {/if}
+            </p>
+          {:else}
+            <ul class="notes-list nav-list">
+              {#each visibleNavigationRows as row (row.key)}
+                {@const active =
+                  reading.format === "epub" &&
+                  row.kind === "epub" &&
+                  row.epubId !== null &&
+                  row.epubId === activeEpubTocId}
+                {@const target = isNavigationTarget(row)}
+                <li
+                  class="nav-row"
+                  class:active
+                  style="--nav-depth: {Math.min(row.depth, 6)}"
+                >
+                  {#if row.hasChildren}
+                    <button
+                      class="nav-toggle"
+                      type="button"
+                      onclick={() => toggleNavigationExpanded(row.key)}
+                      aria-expanded={!!expandedNavigationIds[row.key]}
+                      aria-label={`${expandedNavigationIds[row.key] ? "Collapse" : "Expand"} ${row.label}`}
+                      title={expandedNavigationIds[row.key] ? "Collapse" : "Expand"}
+                    >
+                      {@render icon(expandedNavigationIds[row.key] ? "chevronDown" : "chevronRight", 16)}
+                    </button>
+                  {:else}
+                    <span class="nav-toggle-spacer" aria-hidden="true"></span>
+                  {/if}
+                  {#if target}
+                    <button
+                      class="nav-item-button"
+                      class:active
+                      type="button"
+                      onclick={() => onNavigationRow(row)}
+                      aria-current={active ? "location" : undefined}
+                      title={row.label}
+                    >
+                      {row.label}
+                    </button>
+                  {:else if row.hasChildren}
+                    <button
+                      class="nav-item-button group-label"
+                      type="button"
+                      onclick={() => toggleNavigationExpanded(row.key)}
+                      aria-expanded={!!expandedNavigationIds[row.key]}
+                    >
+                      {row.label}
+                    </button>
+                  {:else}
+                    <span class="nav-item-button disabled" aria-disabled="true">{row.label}</span>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </aside>
+      {/if}
     </div>
 
     <div class="reader-dock">
@@ -4487,7 +5097,10 @@
         type="button"
         onclick={() => {
           bookmarksOpen = !bookmarksOpen;
-          if (bookmarksOpen) notesOpen = false;
+          if (bookmarksOpen) {
+            notesOpen = false;
+            closeNavigation(false);
+          }
           pokeChrome();
         }}
         aria-label="Bookmarks"
@@ -4496,6 +5109,19 @@
       >
         {@render icon("bookmark")}
         {#if bookmarks.length}<span class="count-badge">{bookmarks.length}</span>{/if}
+      </button>
+      <button
+        class="icon-button dock-navigation"
+        class:active={navigationOpen}
+        type="button"
+        onclick={(event) => toggleNavigation(event.currentTarget)}
+        disabled={readerLoading}
+        aria-label="Contents"
+        aria-expanded={navigationOpen}
+        aria-haspopup="dialog"
+        title="Contents"
+      >
+        {@render icon("list")}
       </button>
     </div>
     <div class="reader-progress">
@@ -9182,6 +9808,186 @@
     font-size: 9.5px;
   }
 
+  /* ---------- Contents ---------- */
+
+  .navigation-trigger {
+    flex: none;
+  }
+
+  .nav-jump {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    padding: 10px 18px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .nav-jump-form {
+    display: flex;
+    flex: 1 1 128px;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .nav-jump-label {
+    flex: none;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+  }
+
+  .nav-jump-input {
+    flex: 1;
+    width: 100%;
+    min-width: 0;
+    height: 34px;
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-s);
+    background: var(--raised);
+    color: var(--ink);
+    font-family: var(--f-ui);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .nav-jump-input:focus-visible {
+    border-color: var(--accent);
+    outline: none;
+    box-shadow: 0 0 0 3px var(--focus);
+  }
+
+  .nav-jump-go {
+    flex: none;
+    height: 34px;
+    padding: 0 11px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-s);
+    background: transparent;
+    color: var(--ink);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--dur-fast) ease;
+  }
+
+  .nav-jump-go:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+  }
+
+  .nav-jump-go:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .nav-loading {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0;
+    padding: 18px;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+
+  .nav-spinner {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    border: 2px solid var(--line-strong);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: nav-spin 700ms linear infinite;
+  }
+
+  @keyframes nav-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .nav-list {
+    padding: 4px 0;
+  }
+
+  .nav-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 0 10px 0 calc(6px + var(--nav-depth, 0) * 14px);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .nav-row.active {
+    background: var(--accent-soft);
+  }
+
+  .nav-toggle {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    min-height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-s);
+    background: transparent;
+    color: var(--ink-3);
+    cursor: pointer;
+  }
+
+  .nav-toggle:hover {
+    color: var(--ink);
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+  }
+
+  .nav-toggle-spacer {
+    flex: none;
+    width: 30px;
+  }
+
+  .nav-item-button {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    min-width: 0;
+    min-height: 44px;
+    padding: 10px 4px;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--f-ui);
+    font-size: 13.5px;
+    font-weight: 500;
+    line-height: 1.4;
+    text-align: left;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+
+  .nav-item-button:hover:not(:disabled) {
+    color: var(--accent);
+  }
+
+  .nav-item-button.active {
+    color: var(--accent);
+    font-weight: 700;
+  }
+
+  .nav-item-button.group-label {
+    font-weight: 700;
+  }
+
+  .nav-item-button.disabled {
+    color: var(--ink-3);
+    cursor: default;
+  }
+
   /* ---------- Notes ---------- */
 
   .notes-scrim {
@@ -9435,6 +10241,10 @@
     font-size: 18px;
     line-height: 1.75;
     overflow-wrap: break-word;
+  }
+
+  .prose :global(:is(h1, h2, h3, h4, h5, h6)) {
+    scroll-margin-top: 24px;
   }
 
   .prose :global(h1) {
@@ -9969,6 +10779,7 @@
     .page-controls,
     .zoom-controls,
     .bookmarks-trigger,
+    .navigation-trigger,
     .notes-trigger-label,
     .edit-trigger-label {
       display: none;
@@ -10077,6 +10888,17 @@
       border-radius: 4px;
       background: var(--line-strong);
     }
+
+    .navigation-panel::before {
+      content: "";
+      flex: none;
+      display: block;
+      width: 36px;
+      height: 4px;
+      margin: 10px auto 0;
+      border-radius: 4px;
+      background: var(--line-strong);
+    }
   }
 
   @media (pointer: coarse) {
@@ -10102,6 +10924,16 @@
 
     .book-menu-item {
       min-height: 44px;
+    }
+
+    .nav-jump-input,
+    .nav-jump-go {
+      min-height: 44px;
+    }
+
+    .nav-toggle,
+    .nav-toggle-spacer {
+      width: 44px;
     }
 
     .folder-chip {
@@ -10217,6 +11049,10 @@
     .queue-cover img,
     .detail-cover img,
     .book-sheet-cover img {
+      animation: none;
+    }
+
+    .nav-spinner {
       animation: none;
     }
   }
