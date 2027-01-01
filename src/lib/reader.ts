@@ -164,3 +164,12 @@ export function serializeReaderOptions(options: ReaderOptions): string {
 export function effectiveEpubColumns(preference: 1 | 2, viewportWidth: number): 1 | 2 {
   return viewportWidth < 760 ? 1 : preference;
 }
+
+export type PagedGesture = "next" | "prev" | "tap" | null;
+
+/** Classify a completed paged-mode pointer gesture into swipe/tap intent. */
+export function classifyPagedGesture(dx: number, dy: number, elapsedMs: number): PagedGesture {
+  if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.5) return dx < 0 ? "next" : "prev";
+  if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && elapsedMs < 400) return "tap";
+  return null;
+}

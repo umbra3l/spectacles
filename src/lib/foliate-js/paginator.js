@@ -815,6 +815,8 @@ export class Paginator extends HTMLElement {
         })
     }
     #onTouchStart(e) {
+        // spectacles: the app drives paged swipes via pointer events and tap zones.
+        if (this.hasAttribute('no-touch-swipe')) return
         const touch = e.changedTouches[0]
         this.#touchState = {
             x: touch?.screenX, y: touch?.screenY,
@@ -823,6 +825,7 @@ export class Paginator extends HTMLElement {
         }
     }
     #onTouchMove(e) {
+        if (this.hasAttribute('no-touch-swipe')) return
         const state = this.#touchState
         if (state.pinched) return
         state.pinched = globalThis.visualViewport.scale > 1
@@ -845,6 +848,7 @@ export class Paginator extends HTMLElement {
         this.scrollBy(dx, dy)
     }
     #onTouchEnd() {
+        if (this.hasAttribute('no-touch-swipe')) return
         this.#touchScrolled = false
         if (this.scrolled) return
 
