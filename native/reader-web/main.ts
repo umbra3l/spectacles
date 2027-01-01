@@ -7,6 +7,7 @@ interface SpectaclesHost {
   onReady?: () => void;
   onRelocate?: (cfi: string, fraction: number) => void;
   onError?: (message: string) => void;
+  onStage?: (stage: string) => void;
 }
 
 interface FoliateRenderer extends Element {
@@ -33,12 +34,23 @@ declare global {
     SpectaclesReader?: {
       open: (configJson: string) => Promise<void>;
     };
+    __spectaclesReady?: boolean;
+    __spectaclesFailed?: boolean;
   }
 }
 
 const loadingEl = document.getElementById("loading");
 const errorEl = document.getElementById("error");
 let started = false;
+
+/** Native diagnostics (logcat tag SpectaclesEpub); best-effort only. */
+function stage(value: string): void {
+  try {
+    window.SpectaclesHost?.onStage?.(value);
+  } catch {
+    // The bridge can disappear while the screen is being torn down.
+  }
+}
 
 function clamp01(value: number): number {
   return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
@@ -77,12 +89,18 @@ function errorMessage(error: unknown): string {
 
 function showError(error: unknown): void {
   const message = errorMessage(error);
+  window.__spectaclesFailed = true;
+  console.error("[spectacles-reader]", error);
   if (errorEl) {
     errorEl.textContent = message;
     errorEl.hidden = false;
   }
   if (loadingEl) loadingEl.hidden = true;
-  window.SpectaclesHost?.onError?.(message);
+  try {
+    window.SpectaclesHost?.onError?.(message);
+  } catch {
+    // The bridge can disappear while the screen is being torn down.
+  }
 }
 
 async function open(configJson: string): Promise<void> {
@@ -99,9 +117,14 @@ async function open(configJson: string): Promise<void> {
     const restored = parseCfi(locator, percent);
 
     await customElements.whenDefined("foliate-view");
+    stage("fetch:start");
     const response = await fetch(bookUrl);
-    if (!response.ok) throw new Error("This EPUB is missing from this device.");
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).trim().slice(0, 200);
+      throw new Error(detail || "This EPUB is missing from this device.");
+    }
     const bytes = await response.arrayBuffer();
+    stage(`fetched:${bytes.byteLength}`);
 
     const view = document.createElement("foliate-view") as FoliateView;
     view.style.display = "block";
@@ -111,6 +134,7 @@ async function open(configJson: string): Promise<void> {
 
     const file = new File([bytes], "book.epub", { type: "application/epub+zip" });
     await view.open(file);
+    stage("opened");
 
     view.book?.transformTarget?.addEventListener("data", (event) => {
       const detail = (event as CustomEvent).detail as { type?: unknown; data?: unknown };
@@ -144,6 +168,8 @@ async function open(configJson: string): Promise<void> {
         ? { lastLocation: restored.cfi }
         : { lastLocation: { fraction: restored.fraction } },
     );
+    stage("init:done");
+    window.__spectaclesReady = true;
     if (loadingEl) loadingEl.hidden = true;
   } catch (error) {
     showError(error);
@@ -151,4 +177,9 @@ async function open(configJson: string): Promise<void> {
 }
 
 window.SpectaclesReader = { open };
-window.SpectaclesHost?.onReady?.();
+stage("ready");
+try {
+  window.SpectaclesHost?.onReady?.();
+} catch (error) {
+  showError(error);
+}

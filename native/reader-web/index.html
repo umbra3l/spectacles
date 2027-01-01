@@ -38,6 +38,43 @@
   <body>
     <div id="loading">Opening…</div>
     <div id="error" hidden></div>
+    <script>
+      // Runs before the module so script-load failures and early errors surface.
+      (function () {
+        window.__spectaclesReady = false;
+        window.__spectaclesFailed = false;
+        function report(message) {
+          if (window.__spectaclesReady || window.__spectaclesFailed) return;
+          window.__spectaclesFailed = true;
+          var text = message && String(message).trim() ? String(message) : "Couldn't open this EPUB.";
+          var errorEl = document.getElementById("error");
+          var loadingEl = document.getElementById("loading");
+          if (errorEl) {
+            errorEl.textContent = text;
+            errorEl.hidden = false;
+          }
+          if (loadingEl) loadingEl.hidden = true;
+          try {
+            window.SpectaclesHost && window.SpectaclesHost.onError && window.SpectaclesHost.onError(text);
+          } catch (_) {}
+        }
+        window.addEventListener(
+          "error",
+          function (event) {
+            if (event && event.target && event.target !== window && event.target.tagName === "SCRIPT") {
+              report("The reader script didn't load.");
+              return;
+            }
+            if (event && event.message) report(event.message);
+          },
+          true,
+        );
+        window.addEventListener("unhandledrejection", function (event) {
+          var reason = event && event.reason;
+          report(reason && reason.message ? reason.message : "Couldn't open this EPUB.");
+        });
+      })();
+    </script>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>
