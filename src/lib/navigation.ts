@@ -82,6 +82,33 @@ export function flattenEpubToc(toc: readonly EpubTocItem[] | null | undefined): 
   return rows;
 }
 
+export interface EpubTocNeighbors {
+  current: EpubTocRow | null;
+  prev: EpubTocRow | null;
+  next: EpubTocRow | null;
+}
+
+/**
+ * Prev/current/next chapter rows around the active TOC entry in flat TOC order.
+ * Falls back to the first row while no active entry is known yet.
+ */
+export function tocNeighbors(
+  rows: readonly EpubTocRow[],
+  activeId: number | null | undefined,
+): EpubTocNeighbors {
+  if (rows.length === 0) return { current: null, prev: null, next: null };
+  const match =
+    typeof activeId === "number" && Number.isFinite(activeId)
+      ? rows.findIndex((row) => row.epubId === activeId)
+      : -1;
+  const index = match >= 0 ? match : 0;
+  return {
+    current: rows[index] ?? null,
+    prev: index > 0 ? (rows[index - 1] ?? null) : null,
+    next: index < rows.length - 1 ? (rows[index + 1] ?? null) : null,
+  };
+}
+
 /**
  * Flatten a pdf.js outline. Raw destinations stay in a plain Map so pdf.js
  * objects never enter reactive state; `url` rows are never internal targets.
