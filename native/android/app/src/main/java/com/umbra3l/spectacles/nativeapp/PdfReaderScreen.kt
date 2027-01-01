@@ -73,9 +73,11 @@ fun PdfReaderScreen(book: Book, core: CoreHolder, onBack: () -> Unit) {
 
     LaunchedEffect(book.hash, reloadKey) {
         state = PdfReaderState.Loading
+        var opened: PdfBook? = null
         state = try {
             withContext(Dispatchers.IO) {
                 val document = PdfBook.open(File(book.path))
+                opened = document
                 try {
                     if (document.pageCount <= 0) throw IOException("empty document")
                     val entry = try {
@@ -88,11 +90,14 @@ fun PdfReaderScreen(book: Book, core: CoreHolder, onBack: () -> Unit) {
                     val page = parsePdfPage(entry?.locator, entry?.percent ?: 0.0, document.pageCount)
                     PdfReaderState.Ready(document, page)
                 } catch (e: Exception) {
+                    opened = null
                     document.dispose()
                     throw e
                 }
             }
         } catch (e: CancellationException) {
+            // The reader left while the document was opening; release it.
+            opened?.dispose()
             throw e
         } catch (e: Exception) {
             PdfReaderState.Failed(pdfErrorMessage(e))
