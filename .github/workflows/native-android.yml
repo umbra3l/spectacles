@@ -3,7 +3,7 @@ name: Native Android (preview)
 on:
   workflow_dispatch:
   push:
-    branches: [main, feat/native-android-scaffold]
+    branches: [main, feat/native-*]
 
 concurrency:
   group: native-android-${{ github.ref }}
