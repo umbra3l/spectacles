@@ -92,7 +92,7 @@ pub fn list_library(db_path: &Path) -> Result<Vec<StoredBook>, ImportError> {
 }
 
 /// Cloud-only rows listed by sync have no file on this device yet.
-pub(crate) fn ensure_downloaded(book: &StoredBook) -> Result<(), String> {
+pub fn ensure_downloaded(book: &StoredBook) -> Result<(), String> {
     if book.downloaded && !book.path.is_empty() {
         Ok(())
     } else {
@@ -102,7 +102,7 @@ pub(crate) fn ensure_downloaded(book: &StoredBook) -> Result<(), String> {
 
 /// Delete a downloaded copy that lives inside the app's own `books_dir`, plus its
 /// per-book folder when empty. Files outside `books_dir` belong to the user.
-pub(crate) fn remove_owned_copy(books_dir: &Path, book_path: &str) {
+pub fn remove_owned_copy(books_dir: &Path, book_path: &str) {
     let path = Path::new(book_path);
     let Ok(relative) = path.strip_prefix(books_dir) else {
         return;
@@ -413,7 +413,7 @@ pub fn remove_book_from_collection(
         .map_err(|error| error.to_string())
 }
 
-pub(crate) fn now_unix_ms() -> i64 {
+pub fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
