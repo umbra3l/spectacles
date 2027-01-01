@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { isInteractiveTarget, isNativeMenuTarget, isTouchLayout } from "./platform";
+import {
+  isAndroidUserAgent,
+  isInteractiveTarget,
+  isNativeMenuTarget,
+  isTouchLayout,
+} from "./platform";
 
 // vitest runs in node (no DOM); stub the bits of window the helper reads.
 function stubWindow(coarse: boolean, innerWidth: number) {
@@ -126,5 +131,24 @@ describe("isInteractiveTarget", () => {
     expect(isInteractiveTarget(undefined)).toBe(false);
     expect(isInteractiveTarget("textarea")).toBe(false);
     expect(isInteractiveTarget(42)).toBe(false);
+  });
+});
+
+describe("isAndroidUserAgent", () => {
+  it("matches Android WebView user agents", () => {
+    expect(
+      isAndroidUserAgent(
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
+      ),
+    ).toBe(true);
+  });
+
+  it("is false for desktop and missing user agents", () => {
+    expect(
+      isAndroidUserAgent(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+      ),
+    ).toBe(false);
+    expect(isAndroidUserAgent(undefined)).toBe(false);
   });
 });
