@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -280,7 +281,15 @@ fun LibraryApp(core: CoreHolder) {
                     onSyncNow = { runSync(manual = true) },
                     onSignOut = { scope.launch { sync.signOut() } },
                 )
-                currentBook != null -> ReaderScreen(book = currentBook, onBack = { openBook = null })
+                currentBook != null -> ReaderScreen(
+                    book = currentBook,
+                    core = core,
+                    onBack = {
+                        openBook = null
+                        reloadKey++
+                        runSync(manual = false, quiet = true)
+                    },
+                )
                 else -> Column(modifier = Modifier.fillMaxSize()) {
                     LibraryHeader(
                         count = (state as? LibraryState.Ready)?.books?.size,
@@ -364,6 +373,7 @@ private fun ImportPill(importing: Boolean, onClick: () -> Unit) {
             .border(1.dp, colors.lineStrong, shape)
             .clickable(enabled = !importing, role = Role.Button, onClick = onClick)
             .semantics(mergeDescendants = true) { contentDescription = "Import books" }
+            .heightIn(min = 44.dp)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -398,6 +408,7 @@ private fun SyncPill(sync: SyncState, onClick: () -> Unit) {
             .then(if (configured) Modifier else Modifier.border(1.dp, colors.lineStrong, shape))
             .clickable(role = Role.Button, onClick = onClick)
             .semantics(mergeDescendants = true) { contentDescription = "Sync & account" }
+            .heightIn(min = 44.dp)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
