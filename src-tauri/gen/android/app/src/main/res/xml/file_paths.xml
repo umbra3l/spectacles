@@ -2,4 +2,9 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
   <external-path name="my_images" path="." />
   <cache-path name="my_cache_images" path="." />
+  <!-- Tauri resolves app_data_dir() on Android to activity.dataDir (not filesDir),
+       so books live at <dataDir>/books/<uuid>/<name>, which no other root covers.
+       The provider is not exported and URIs are only handed out with per-intent
+       read grants, so the device root is safe here. -->
+  <root-path name="app_data_root" path="." />
 </paths>
