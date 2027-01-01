@@ -1,4 +1,4 @@
-package com.umbra3l.spectacles.native
+package com.umbra3l.spectacles.nativeapp
 
 import android.content.Context
 import com.umbra3l.spectacles.core.SpectaclesCore

@@ -1,4 +1,4 @@
-package com.umbra3l.spectacles.native
+package com.umbra3l.spectacles.nativeapp
 
 import android.graphics.BitmapFactory
 import android.util.Base64
@@ -35,8 +35,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.umbra3l.spectacles.core.Book
 import com.umbra3l.spectacles.core.Progress
-import com.umbra3l.spectacles.native.ui.theme.Stillwater
-import com.umbra3l.spectacles.native.ui.theme.StillwaterType
+import com.umbra3l.spectacles.nativeapp.ui.theme.Stillwater
+import com.umbra3l.spectacles.nativeapp.ui.theme.StillwaterType
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers

@@ -7,7 +7,9 @@ plugins {
 }
 
 android {
-    namespace = "com.umbra3l.spectacles.native"
+    // "native" is a Java keyword, so AGP rejects it as a namespace/R package.
+    // The install identity (applicationId) keeps the requested app id.
+    namespace = "com.umbra3l.spectacles.nativeapp"
     compileSdk = 37
 
     defaultConfig {
