@@ -8,8 +8,15 @@ export const EPUB_CSP =
  * Restrictive DOMPurify profile for untrusted EPUB markup: keep book content and
  * styles, drop anything that can run code, embed active content or submit data.
  */
+// Foliate rewrites chapter resources (images, stylesheets, internal links) to
+// blob: URLs before the sanitizer sees the HTML. DOMPurify's default URI regexp
+// only allows http(s)/mailto/tel/..., so without this it strips every src/href
+// and EPUB images/links silently vanish.
+const EPUB_ALLOWED_URI = /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|blob):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
+
 export const EPUB_SANITIZE_CONFIG: Config = {
   WHOLE_DOCUMENT: true,
+  ALLOWED_URI_REGEXP: EPUB_ALLOWED_URI,
   FORBID_TAGS: [
     "script",
     "iframe",
