@@ -32,6 +32,7 @@
     PDF_CSS_UNITS_PER_POINT,
     PDF_ZOOM_MAX,
     PDF_ZOOM_MIN,
+    classifyPagedGesture,
     effectiveEpubColumns,
     formatPercent,
     makePdfLocator,
@@ -108,7 +109,11 @@
     renderer?: {
       setStyles(styles: string): void;
       setAttribute?(name: string, value: string): void;
-      getContents?(): Array<{ doc?: Document; index?: number }>;
+      getContents?(): Array<{
+        doc?: Document;
+        index?: number;
+        overlayer?: { hitTest?: (point: { x: number; y: number }) => [] | [string, Range] };
+      }>;
     };
   }
 
@@ -147,6 +152,8 @@
   let sheetBook = $state<LibraryBook | null>(null);
   let bookMenu = $state<{ book: LibraryBook; x: number; y: number; touch: boolean } | null>(null);
   let bookMenuEl = $state<HTMLDivElement | null>(null);
+  let highlightMenu = $state<{ annotation: Annotation; x: number; y: number; touch: boolean } | null>(null);
+  let highlightMenuEl = $state<HTMLDivElement | null>(null);
   let sidebarCollapsed = $state(false);
   let overviewCollapsed = $state(false);
   let view = $state<ViewMode>("gallery");
@@ -245,6 +252,16 @@
     boundary: HTMLElement | null;
   }
   let gesture: ReaderGesture | null = null;
+  interface HighlightTap {
+    x: number;
+    y: number;
+    t: number;
+    pointerId: number;
+    pointerType: string;
+    selection: () => Selection | null;
+    resolve: (event: PointerEvent) => { annotation: Annotation; x: number; y: number } | null;
+  }
+  let highlightTap: HighlightTap | null = null;
   let epubGestureCleanups: Array<() => void> = [];
   let epubLastScroll = 0;
   let appliedEpubColumns: 1 | 2 = 2;
@@ -396,6 +413,7 @@
     window.addEventListener("resize", onWindowResize);
     window.addEventListener("focus", onWindowFocus);
     window.addEventListener("pagehide", flushPendingSave);
+    window.addEventListener("pointerup", onWindowPointerUp);
     document.addEventListener("visibilitychange", onVisibilityChange);
     viewportWidth = window.innerWidth;
     const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
@@ -460,6 +478,7 @@
     window.removeEventListener("resize", onWindowResize);
     window.removeEventListener("focus", onWindowFocus);
     window.removeEventListener("pagehide", flushPendingSave);
+    window.removeEventListener("pointerup", onWindowPointerUp);
     document.removeEventListener("visibilitychange", onVisibilityChange);
     window
       .matchMedia("(prefers-color-scheme: dark)")
@@ -513,6 +532,7 @@
       next.fontSize = Math.min(160, Math.max(80, Math.round(patch.fontSize / 10) * 10));
     }
     readerOptions = next;
+    highlightMenu = null;
     persistReaderOptions();
     if (reading?.format === "epub") {
       scheduleEpubReload();
@@ -544,6 +564,7 @@
     settingsOpen = false;
     pendingSelection = null;
     notesOpen = false;
+    highlightMenu = null;
     editing = true;
     void tick().then(() => editorEl?.focus());
   }
@@ -967,6 +988,7 @@
     try {
       await invoke<boolean>("delete_annotation", { id: annotation.id });
       annotations = annotations.filter((item) => item.id !== annotation.id);
+      if (highlightMenu?.annotation.id === annotation.id) closeHighlightMenu(false);
       scheduleSync(800);
     } catch (cause) {
       annotationError = `Could not delete highlight: ${String(cause)}`;
@@ -1629,7 +1651,7 @@
       const detail = (event as CustomEvent).detail as { doc?: Document; index?: number };
       if (detail?.doc && typeof detail.index === "number") {
         attachEpubSelection(view, detail.doc, detail.index, hash);
-        attachEpubGestures(detail.doc);
+        attachEpubGestures(view, detail.doc);
       }
       scheduleEpubAnnotationSync();
     });
@@ -1637,6 +1659,7 @@
       "flow",
       readerOptions.mode === "scroll" ? "scrolled" : "paginated",
     );
+    view.renderer?.setAttribute?.("no-touch-swipe", "");
     appliedEpubColumns = effectiveEpubColumns(readerOptions.columns, window.innerWidth);
     view.renderer?.setAttribute?.("max-column-count", String(appliedEpubColumns));
     view.renderer?.setStyles(
@@ -1669,6 +1692,7 @@
 
   function stepReader(delta: number) {
     if (!reading) return;
+    highlightMenu = null;
     if (reading.format === "pdf") pdfStep(delta);
     else if (reading.format === "epub") void epubStep(delta > 0);
     else textStep(delta);
@@ -1715,6 +1739,72 @@
     return false;
   }
 
+  function pdfAnnotationAt(x: number, y: number): Annotation | null {
+    if (!readerEl || reading?.format !== "pdf") return null;
+    const byId = new Map(annotations.map((annotation) => [String(annotation.id), annotation]));
+    let best: { annotation: Annotation; area: number } | null = null;
+    for (const mark of readerEl.querySelectorAll<HTMLElement>(".pdf-annotation-mark")) {
+      const rect = mark.getBoundingClientRect();
+      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) continue;
+      const annotation = byId.get(mark.dataset.annotationId ?? "");
+      if (!annotation) continue;
+      const area = rect.width * rect.height;
+      if (!best || area < best.area) best = { annotation, area };
+    }
+    return best?.annotation ?? null;
+  }
+
+  function markAnnotation(target: EventTarget | null): Annotation | null {
+    const mark = target instanceof Element ? target.closest<HTMLElement>("mark.annotation-mark-text") : null;
+    const id = mark?.dataset.annotationId;
+    if (!id) return null;
+    return annotations.find((annotation) => String(annotation.id) === id) ?? null;
+  }
+
+  function resolveStageHighlight(event: PointerEvent): { annotation: Annotation; x: number; y: number } | null {
+    if (!reading || editing) return null;
+    let annotation: Annotation | null = null;
+    if (reading.format === "pdf") annotation = pdfAnnotationAt(event.clientX, event.clientY);
+    else if (reading.format === "markdown" || reading.format === "txt") annotation = markAnnotation(event.target);
+    return annotation ? { annotation, x: event.clientX, y: event.clientY } : null;
+  }
+
+  function beginHighlightTap(
+    event: PointerEvent,
+    selection: () => Selection | null,
+    resolve: (event: PointerEvent) => { annotation: Annotation; x: number; y: number } | null,
+  ) {
+    highlightTap = null;
+    if (!reading || editing || settingsOpen || pendingSelection) return;
+    if (!event.isPrimary || isInteractiveTarget(event.target)) return;
+    const active = selection();
+    if (active && !active.isCollapsed) return;
+    highlightTap = {
+      x: event.clientX,
+      y: event.clientY,
+      t: Date.now(),
+      pointerId: event.pointerId,
+      pointerType: event.pointerType || "mouse",
+      selection,
+      resolve,
+    };
+  }
+
+  function endHighlightTap(event: PointerEvent): boolean {
+    const tap = highlightTap;
+    highlightTap = null;
+    if (!tap || event.pointerId !== tap.pointerId) return false;
+    if (!reading || editing || settingsOpen || pendingSelection) return false;
+    const active = tap.selection();
+    if (active && !active.isCollapsed) return false;
+    if (Math.hypot(event.clientX - tap.x, event.clientY - tap.y) > 10) return false;
+    if (tap.pointerType !== "mouse" && Date.now() - tap.t > 600) return false;
+    const hit = tap.resolve(event);
+    if (!hit) return false;
+    openHighlightMenu(hit.annotation, hit.x, hit.y, tap.pointerType !== "mouse");
+    return true;
+  }
+
   function onGestureDown(event: PointerEvent, g: Omit<ReaderGesture, "x" | "y" | "t" | "target">) {
     if (!isTouchLayout() || readerOptions.mode !== "paged") return;
     if (gestureBlocked(event.target, g.selection())) return;
@@ -1729,11 +1819,12 @@
     if (gestureBlocked(g.target, g.selection())) return;
     const dx = event.clientX - g.x;
     const dy = event.clientY - g.y;
-    if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-      stepReader(dx < 0 ? 1 : -1);
+    const action = classifyPagedGesture(dx, dy, Date.now() - g.t);
+    if (action === "next" || action === "prev") {
+      stepReader(action === "next" ? 1 : -1);
       return;
     }
-    if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && Date.now() - g.t < 400) {
+    if (action === "tap") {
       const rect = g.rect();
       const localX = event.clientX - rect.left;
       const zone = localX / Math.max(1, rect.width);
@@ -1743,27 +1834,88 @@
     }
   }
 
+  function pagedBoundary(): HTMLElement | null {
+    if (!reading) return null;
+    if (reading.format === "pdf") return pdfPagedHost ?? null;
+    if (reading.format === "markdown" || reading.format === "txt") return pagedHost ?? null;
+    return null;
+  }
+
   function onStagePointerDown(event: PointerEvent) {
     const stage = event.currentTarget as HTMLElement;
+    beginHighlightTap(event, () => window.getSelection(), resolveStageHighlight);
     onGestureDown(event, {
       rect: () => stage.getBoundingClientRect(),
       selection: () => window.getSelection(),
-      boundary: stage,
+      boundary: pagedBoundary() ?? stage,
     });
   }
 
-  function attachEpubGestures(doc: Document) {
+  function onStagePointerUp(event: PointerEvent) {
+    if (endHighlightTap(event)) {
+      gesture = null;
+      return;
+    }
+    onGestureUp(event);
+  }
+
+  function onWindowPointerUp(event: PointerEvent) {
+    if (!gesture) return;
+    onGestureUp(event);
+  }
+
+  function epubAnnotationAt(view: FoliateView, doc: Document, x: number, y: number): Annotation | null {
+    const content = view.renderer?.getContents?.().find((entry) => entry.doc === doc);
+    const hit = content?.overlayer?.hitTest?.({ x, y });
+    const value = hit?.[0];
+    if (typeof value !== "string" || value.startsWith("foliate-search:")) return null;
+    for (const annotation of annotations) {
+      const locator = parseAnnotationLocator(annotation.locator);
+      if (locator?.kind === "epub" && locator.cfi === value) return annotation;
+    }
+    return null;
+  }
+
+  function attachEpubGestures(view: FoliateView, doc: Document) {
     const frame = doc.defaultView?.frameElement as HTMLElement | null;
     const selection = () => doc.getSelection();
-    const down = (event: PointerEvent) =>
+    const touchAction = readerOptions.mode === "paged" ? "pan-y" : "";
+    for (const element of [doc.documentElement, doc.body]) {
+      if (!element) continue;
+      if (touchAction) element.style.setProperty("touch-action", touchAction, "important");
+      else element.style.removeProperty("touch-action");
+    }
+    const resolve = (event: PointerEvent) => {
+      const annotation = epubAnnotationAt(view, doc, event.clientX, event.clientY);
+      if (!annotation) return null;
+      const rect = frame?.getBoundingClientRect();
+      return { annotation, x: (rect?.left ?? 0) + event.clientX, y: (rect?.top ?? 0) + event.clientY };
+    };
+    const down = (event: PointerEvent) => {
+      if (!event.isPrimary) return;
+      const hadMenu = highlightMenu !== null;
+      if (hadMenu) {
+        closeHighlightMenu(false);
+        gesture = null;
+      }
+      beginHighlightTap(event, selection, resolve);
+      if (hadMenu) return;
       onGestureDown(event, {
         rect: () => frame?.getBoundingClientRect() ?? { left: 0, width: window.innerWidth },
         selection,
-        boundary: doc.documentElement,
+        boundary: doc.body,
       });
-    const up = (event: PointerEvent) => onGestureUp(event);
+    };
+    const up = (event: PointerEvent) => {
+      if (endHighlightTap(event)) {
+        gesture = null;
+        return;
+      }
+      onGestureUp(event);
+    };
     const cancel = () => {
       gesture = null;
+      highlightTap = null;
     };
     const scroll = () => {
       if (!isTouchLayout() || readerOptions.mode !== "scroll") return;
@@ -1849,6 +2001,9 @@
     pendingSelection = null;
     annotationError = null;
     notesOpen = false;
+    highlightMenu = null;
+    highlightTap = null;
+    gesture = null;
     epubBuffer = undefined;
     teardownPdf();
     teardownEpub();
@@ -1923,6 +2078,9 @@
     pendingSelection = null;
     annotationError = null;
     notesOpen = false;
+    highlightMenu = null;
+    highlightTap = null;
+    gesture = null;
     annotations = [];
     teardownPdf();
     teardownEpub();
@@ -2037,6 +2195,60 @@
 
   // ---------- In-app book menu (replaces the browser/WebView context menu) ----------
 
+  const HIGHLIGHT_MENU_MARGIN = 8;
+  let highlightMenuReturnFocus: HTMLElement | null = null;
+
+  function openHighlightMenu(annotation: Annotation, x: number, y: number, touch: boolean) {
+    highlightMenuReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    highlightMenu = { annotation, x, y, touch };
+    void tick().then(() => {
+      if (!highlightMenu) return;
+      if (!highlightMenu.touch && highlightMenuEl) {
+        const rect = highlightMenuEl.getBoundingClientRect();
+        const left = Math.max(
+          HIGHLIGHT_MENU_MARGIN,
+          Math.min(x - rect.width / 2, window.innerWidth - rect.width - HIGHLIGHT_MENU_MARGIN),
+        );
+        let top = y - rect.height - 12;
+        if (top < HIGHLIGHT_MENU_MARGIN) {
+          top = Math.min(window.innerHeight - rect.height - HIGHLIGHT_MENU_MARGIN, y + 12);
+        }
+        top = Math.max(HIGHLIGHT_MENU_MARGIN, top);
+        if (left !== highlightMenu.x || top !== highlightMenu.y) {
+          highlightMenu = { ...highlightMenu, x: left, y: top };
+        }
+      }
+      highlightMenuEl?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+    });
+  }
+
+  function closeHighlightMenu(restoreFocus = true) {
+    if (!highlightMenu) return;
+    highlightMenu = null;
+    const previous = highlightMenuReturnFocus;
+    highlightMenuReturnFocus = null;
+    if (restoreFocus && previous?.isConnected) void tick().then(() => previous.focus());
+  }
+
+  function removeHighlightFromMenu() {
+    const annotation = highlightMenu?.annotation;
+    closeHighlightMenu(false);
+    if (annotation) void deleteAnnotation(annotation);
+  }
+
+  function openNotesFromHighlight() {
+    const id = highlightMenu?.annotation.id;
+    closeHighlightMenu(false);
+    notesOpen = true;
+    if (!id) return;
+    void tick().then(() => {
+      const input = document.querySelector<HTMLTextAreaElement>(
+        `.notes-panel textarea[data-note-id="${id}"]`,
+      );
+      input?.closest(".note-card")?.scrollIntoView({ block: "nearest" });
+    });
+  }
+
   const LONG_PRESS_MS = 450;
   const BOOK_MENU_W = 204;
   const BOOK_MENU_H = 152;
@@ -2126,9 +2338,9 @@
     pressFired = false;
   }
 
-  function onBookMenuKeydown(event: KeyboardEvent) {
+  function onMenuKeydown(event: KeyboardEvent, menuEl: HTMLElement | null) {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
-    const items = [...(bookMenuEl?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])];
+    const items = [...(menuEl?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])];
     if (items.length === 0) return;
     event.preventDefault();
     const current = items.indexOf(document.activeElement as HTMLButtonElement);
@@ -2141,6 +2353,14 @@
             ? (current + 1) % items.length
             : (current - 1 + items.length) % items.length;
     items[next].focus();
+  }
+
+  function onBookMenuKeydown(event: KeyboardEvent) {
+    onMenuKeydown(event, bookMenuEl);
+  }
+
+  function onHighlightMenuKeydown(event: KeyboardEvent) {
+    onMenuKeydown(event, highlightMenuEl);
   }
 
   function readFromBookMenu(book: LibraryBook) {
@@ -2170,12 +2390,17 @@
 
   function onWindowPointerDown(event: PointerEvent) {
     lastPointerType = event.pointerType || "mouse";
-    if (!bookMenu) return;
     const target = event.target as Element | null;
-    if (target?.closest?.(".book-menu")) return;
-    closeBookMenu(false);
-    // This press only dismissed the menu; don't also trigger the book underneath.
-    suppressClickUntil = performance.now() + 250;
+    if (bookMenu && !target?.closest?.(".book-menu")) {
+      closeBookMenu(false);
+      // This press only dismissed the menu; don't also trigger the book underneath.
+      suppressClickUntil = performance.now() + 250;
+    }
+    if (highlightMenu && !target?.closest?.(".highlight-menu")) {
+      closeHighlightMenu(false);
+      // The dismissing press must not also turn a page or toggle chrome.
+      gesture = null;
+    }
   }
 
   function readFromSheet() {
@@ -2266,6 +2491,10 @@
       closeBookMenu();
       return true;
     }
+    if (highlightMenu) {
+      closeHighlightMenu();
+      return true;
+    }
     if (pendingSelection) {
       pendingSelection = null;
       clearSelectionEverywhere();
@@ -2316,6 +2545,10 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
+    if (highlightMenu && event.key !== "Escape") {
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target || !highlightMenuEl?.contains(target)) closeHighlightMenu(false);
+    }
     if (editing) {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -2867,17 +3100,22 @@
 
     <div
       class="reader-stage"
+      class:paged-stage={!editing && readerOptions.mode === "paged"}
       role="group"
       aria-label="Reading area"
       onpointerdown={onStagePointerDown}
-      onpointerup={onGestureUp}
-      onpointercancel={() => (gesture = null)}
+      onpointerup={onStagePointerUp}
+      onpointercancel={() => {
+        gesture = null;
+        highlightTap = null;
+      }}
     >
       {#if reading.format === "epub"}
         <div class="epub-host" bind:this={epubHost}></div>
       {:else}
         <div
           class="reader-scroll"
+          class:paged={!editing && readerOptions.mode === "paged"}
           class:paged-text={!editing &&
             readerOptions.mode === "paged" &&
             (reading.format === "markdown" || reading.format === "txt")}
@@ -3066,6 +3304,42 @@
           disabled={savingAnnotation}
         >
           Note
+        </button>
+      </div>
+    {/if}
+    {#if highlightMenu}
+      {@const highlight = highlightMenu.annotation}
+      <div
+        class="highlight-menu"
+        class:touch={highlightMenu.touch}
+        role="menu"
+        aria-label="Highlight actions"
+        tabindex="-1"
+        bind:this={highlightMenuEl}
+        style={highlightMenu.touch ? undefined : `left: ${highlightMenu.x}px; top: ${highlightMenu.y}px`}
+        onkeydown={onHighlightMenuKeydown}
+      >
+        <p class="highlight-quote">{highlight.quote}</p>
+        {#if highlight.note.trim()}
+          <p class="highlight-note">{highlight.note}</p>
+        {/if}
+        <button
+          class="book-menu-item danger"
+          role="menuitem"
+          type="button"
+          onclick={removeHighlightFromMenu}
+        >
+          {@render icon("trash", 16)}
+          <span>Remove highlight</span>
+        </button>
+        <button
+          class="book-menu-item"
+          role="menuitem"
+          type="button"
+          onclick={openNotesFromHighlight}
+        >
+          {@render icon("note", 16)}
+          <span>Open notes</span>
         </button>
       </div>
     {/if}
@@ -5758,6 +6032,66 @@
     color: var(--danger);
   }
 
+  .highlight-menu {
+    position: fixed;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 272px;
+    padding: 12px 8px 6px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-m);
+    background: var(--overlay);
+    box-shadow: var(--shadow-2);
+    font-family: var(--f-ui);
+    animation: menu-in 120ms var(--ease-out);
+  }
+
+  .highlight-menu.touch {
+    left: 50%;
+    bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+    width: min(340px, calc(100vw - 32px));
+    transform: translateX(-50%);
+    box-shadow: var(--shadow-3);
+    animation: menu-sheet-in 180ms var(--ease-out);
+  }
+
+  .highlight-quote,
+  .highlight-note {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    margin: 0 8px;
+  }
+
+  .highlight-quote {
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    font-family: var(--f-book);
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: var(--ink);
+  }
+
+  .highlight-note {
+    margin-top: 3px;
+    margin-bottom: 6px;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--ink-2);
+  }
+
+  .highlight-menu .highlight-quote + .book-menu-item {
+    margin-top: 8px;
+  }
+
+  .highlight-menu .book-menu-item {
+    min-height: 44px;
+  }
+
   .book-sheet-head {
     display: flex;
     align-items: flex-start;
@@ -5987,6 +6321,12 @@
     flex: 1;
     flex-direction: column;
     min-height: 0;
+  }
+
+  /* Paged reading owns horizontal drags via pointer events; vertical pan stays native. */
+  .reader-stage.paged-stage,
+  .reader-scroll.paged {
+    touch-action: pan-y;
   }
 
   .reader-scroll {

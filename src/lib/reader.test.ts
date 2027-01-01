@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyPagedGesture,
   formatPercent,
   makePdfLocator,
   makeScrollLocator,
@@ -154,5 +155,26 @@ describe("effectiveEpubColumns", () => {
     expect(effectiveEpubColumns(2, 760)).toBe(2);
     expect(effectiveEpubColumns(2, 1200)).toBe(2);
     expect(effectiveEpubColumns(1, 1200)).toBe(1);
+  });
+});
+
+describe("classifyPagedGesture", () => {
+  it("turns pages on horizontal swipes past the threshold", () => {
+    expect(classifyPagedGesture(-60, 5, 120)).toBe("next");
+    expect(classifyPagedGesture(60, 5, 120)).toBe("prev");
+    expect(classifyPagedGesture(-49, 30, 120)).toBe("next");
+  });
+
+  it("ignores diagonal, short and slow drags", () => {
+    expect(classifyPagedGesture(-60, 45, 120)).toBeNull();
+    expect(classifyPagedGesture(-48, 0, 120)).toBeNull();
+    expect(classifyPagedGesture(-30, 2, 120)).toBeNull();
+    expect(classifyPagedGesture(-30, 30, 120)).toBeNull();
+  });
+
+  it("treats quick small movements as taps only", () => {
+    expect(classifyPagedGesture(3, 4, 200)).toBe("tap");
+    expect(classifyPagedGesture(3, 4, 450)).toBeNull();
+    expect(classifyPagedGesture(12, 0, 100)).toBeNull();
   });
 });
