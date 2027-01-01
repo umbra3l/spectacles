@@ -24,6 +24,13 @@
     type Annotation,
     type TextAnnotationLocator,
   } from "$lib/annotations";
+  import {
+    bookmarkLabel,
+    bookmarkMatches,
+    bookmarkPercent,
+    parseBookmarkPosition,
+    type Bookmark,
+  } from "$lib/bookmarks";
   import { formatAdded, formatBytes, formatFormat, formatName, titleFromPath } from "$lib/format";
   import { ICONS, type IconName } from "$lib/icons";
   import { canHavePreview, ensurePreview, previews } from "$lib/previews.svelte";
@@ -171,6 +178,12 @@
   let notesOpen = $state(false);
   let annotationError = $state<string | null>(null);
   let savingAnnotation = $state(false);
+  let bookmarks = $state<Bookmark[]>([]);
+  let bookmarksLoading = $state(false);
+  let bookmarksOpen = $state(false);
+  let bookmarkError = $state<string | null>(null);
+  let bookmarkBusy = $state(false);
+  let bookmarkErrorTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingSelection = $state<PendingSelection | null>(null);
   let readerText = $state("");
   const plainTextHtml = $derived(escapeTextHtml(readerText));
@@ -200,7 +213,7 @@
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
   let epubHost: HTMLDivElement | undefined = $state();
   let epubView: FoliateView | undefined;
-  let lastCfi = "";
+  let lastCfi = $state("");
   let epubAnnotationTimer: ReturnType<typeof setTimeout> | undefined;
   const epubAppliedAnnotations = new Set<string>();
   let epubBuffer: ArrayBuffer | undefined;
@@ -293,7 +306,10 @@
   async function afterSync(summary: SyncSummary) {
     await refreshSyncInfo();
     await Promise.all([refresh(), loadProgress()]);
-    if (reading?.hash) void loadAnnotations(reading.hash);
+    if (reading?.hash) {
+      void loadAnnotations(reading.hash);
+      void loadBookmarks(reading.hash, false);
+    }
     if (syncOpen) {
       const parts: string[] = [];
       if (summary.pushed) parts.push(`${summary.pushed} sent`);
@@ -489,6 +505,7 @@
     clearTimeout(chromeTimer);
     clearTimeout(resizeTimer);
     clearTimeout(epubReloadTimer);
+    clearTimeout(bookmarkErrorTimer);
     clearTimeout(syncDebounce);
     clearInterval(syncInterval);
     cancelAnimationFrame(scrollFrame);
@@ -649,6 +666,101 @@
     } catch (cause) {
       if (reading?.hash === hash) annotationError = `Could not load annotations: ${String(cause)}`;
     }
+  }
+
+  function setBookmarkError(message: string | null) {
+    clearTimeout(bookmarkErrorTimer);
+    bookmarkError = message;
+    if (message) {
+      bookmarkErrorTimer = setTimeout(() => {
+        bookmarkError = null;
+      }, 6000);
+    }
+  }
+
+  async function loadBookmarks(hash: string, showLoading = true) {
+    if (showLoading) bookmarksLoading = true;
+    try {
+      const list = await invoke<Bookmark[]>("list_bookmarks", { hash });
+      if (reading?.hash === hash) bookmarks = list;
+    } catch (cause) {
+      if (reading?.hash === hash) setBookmarkError(`Could not load bookmarks: ${String(cause)}`);
+    } finally {
+      if (showLoading && reading?.hash === hash) bookmarksLoading = false;
+    }
+  }
+
+  async function toggleBookmark() {
+    if (!reading || readerLoading || editing || bookmarkBusy) return;
+    if (currentBookmark) {
+      await removeBookmark(currentBookmark);
+      return;
+    }
+    const book = reading;
+    bookmarkBusy = true;
+    setBookmarkError(null);
+    try {
+      const locator = currentLocator();
+      const created = await invoke<Bookmark>("add_bookmark", {
+        hash: book.hash,
+        locator,
+        label: bookmarkLabel(locator),
+      });
+      if (reading?.hash === book.hash) {
+        bookmarks = [created, ...bookmarks];
+        await loadBookmarks(book.hash, false);
+      }
+      scheduleSync(800);
+    } catch (cause) {
+      setBookmarkError(`Could not add bookmark: ${String(cause)}`);
+    } finally {
+      bookmarkBusy = false;
+    }
+  }
+
+  async function removeBookmark(bookmark: Bookmark) {
+    if (bookmarkBusy) return;
+    bookmarkBusy = true;
+    setBookmarkError(null);
+    try {
+      await invoke<boolean>("delete_bookmark", { id: bookmark.id });
+      bookmarks = bookmarks.filter((item) => item.id !== bookmark.id);
+      if (reading?.hash === bookmark.hash) await loadBookmarks(bookmark.hash, false);
+      scheduleSync(800);
+    } catch (cause) {
+      setBookmarkError(`Could not delete bookmark: ${String(cause)}`);
+    } finally {
+      bookmarkBusy = false;
+    }
+  }
+
+  async function jumpToBookmark(bookmark: Bookmark) {
+    if (!reading || reading.hash !== bookmark.hash) return;
+    const position = parseBookmarkPosition(bookmark.locator);
+    if (!position) return;
+    const behavior: ScrollBehavior = prefersReducedMotion.current ? "auto" : "smooth";
+    if (reading.format === "pdf") {
+      if (position.page === null) return;
+      if (readerOptions.mode === "scroll") scrollToPdfPage(position.page, behavior);
+      else await goToPdfPage(position.page);
+    } else if (reading.format === "epub") {
+      if (position.cfi && epubView?.goTo) await epubView.goTo(position.cfi);
+      else if (position.fraction !== null) await epubView?.goToFraction?.(position.fraction);
+      else return;
+    } else {
+      const ratio =
+        position.kind === "page" && position.page !== null && position.total
+          ? position.page / position.total
+          : (position.fraction ?? 0);
+      if (readerOptions.mode === "paged") {
+        textPageTo(Math.min(textPages, Math.max(1, Math.round(ratio * textPages))));
+      } else if (readerEl) {
+        const max = Math.max(0, readerEl.scrollHeight - readerEl.clientHeight);
+        readerEl.scrollTo({ top: max * ratio, behavior });
+      }
+    }
+    bookmarksOpen = false;
+    pokeChrome();
   }
 
   function selectionOwner(node: Node): Element | null {
@@ -1707,7 +1819,7 @@
     clearTimeout(chromeTimer);
     if (readerOptions.mode === "paged" && !editing) {
       chromeTimer = setTimeout(() => {
-        if (reading && !settingsOpen && !notesOpen && !editing) chromeHidden = true;
+        if (reading && !settingsOpen && !notesOpen && !bookmarksOpen && !editing) chromeHidden = true;
       }, 3000);
     }
   }
@@ -1721,7 +1833,7 @@
   }
 
   function gestureBlocked(target: EventTarget | null, selection: Selection | null): boolean {
-    if (!reading || editing || settingsOpen || notesOpen || pendingSelection) return true;
+    if (!reading || editing || settingsOpen || notesOpen || bookmarksOpen || pendingSelection) return true;
     if (isInteractiveTarget(target)) return true;
     if (selection && !selection.isCollapsed) return true;
     return false;
@@ -1775,7 +1887,7 @@
     resolve: (event: PointerEvent) => { annotation: Annotation; x: number; y: number } | null,
   ) {
     highlightTap = null;
-    if (!reading || editing || settingsOpen || pendingSelection) return;
+    if (!reading || editing || settingsOpen || bookmarksOpen || pendingSelection) return;
     if (!event.isPrimary || isInteractiveTarget(event.target)) return;
     const active = selection();
     if (active && !active.isCollapsed) return;
@@ -1794,7 +1906,7 @@
     const tap = highlightTap;
     highlightTap = null;
     if (!tap || event.pointerId !== tap.pointerId) return false;
-    if (!reading || editing || settingsOpen || pendingSelection) return false;
+    if (!reading || editing || settingsOpen || bookmarksOpen || pendingSelection) return false;
     const active = tap.selection();
     if (active && !active.isCollapsed) return false;
     if (Math.hypot(event.clientX - tap.x, event.clientY - tap.y) > 10) return false;
@@ -2001,6 +2113,10 @@
     pendingSelection = null;
     annotationError = null;
     notesOpen = false;
+    bookmarks = [];
+    bookmarksOpen = false;
+    bookmarksLoading = false;
+    setBookmarkError(null);
     highlightMenu = null;
     highlightTap = null;
     gesture = null;
@@ -2017,6 +2133,7 @@
     lastScrollTop = 0;
     epubLastScroll = 0;
     void loadAnnotations(book.hash);
+    void loadBookmarks(book.hash);
     try {
       const saved = await invoke<ProgressEntry | null>("get_progress", { hash: book.hash });
       if (reading?.hash !== book.hash) return;
@@ -2078,6 +2195,10 @@
     pendingSelection = null;
     annotationError = null;
     notesOpen = false;
+    bookmarksOpen = false;
+    bookmarksLoading = false;
+    setBookmarkError(null);
+    bookmarks = [];
     highlightMenu = null;
     highlightTap = null;
     gesture = null;
@@ -2508,6 +2629,10 @@
       notesOpen = false;
       return true;
     }
+    if (bookmarksOpen) {
+      bookmarksOpen = false;
+      return true;
+    }
     if (settingsSheetOpen) {
       settingsSheetOpen = false;
       return true;
@@ -2661,6 +2786,11 @@
         : `${visible.length} of ${plural(books.length, "book")}`,
   );
   const phoneReader = $derived(viewportWidth <= 760);
+  const currentBookmark = $derived.by(() => {
+    if (!reading || readerLoading || bookmarks.length === 0) return null;
+    const locator = currentLocator();
+    return bookmarks.find((bookmark) => bookmarkMatches(bookmark.locator, locator)) ?? null;
+  });
 
   $effect(() => {
     if (loading) return;
@@ -2712,7 +2842,7 @@
   $effect(() => {
     const active = reading !== null;
     const mode = readerOptions.mode;
-    const layers = settingsOpen || notesOpen || editing;
+    const layers = settingsOpen || notesOpen || bookmarksOpen || editing;
     if (!active) return;
     void mode;
     void layers;
@@ -2896,10 +3026,43 @@
       {/if}
       {#if !editing}
         <button
+          class="icon-button bookmark-toggle"
+          class:active={!!currentBookmark}
+          type="button"
+          onclick={() => void toggleBookmark()}
+          disabled={readerLoading || bookmarkBusy}
+          aria-pressed={!!currentBookmark}
+          aria-label={currentBookmark ? "Remove bookmark here" : "Bookmark this position"}
+          title={currentBookmark ? "Remove bookmark at this position" : "Bookmark this position"}
+        >
+          {@render icon(currentBookmark ? "bookmarkFilled" : "bookmark")}
+        </button>
+        <button
+          class="text-button bookmarks-trigger"
+          class:primary={bookmarksOpen}
+          type="button"
+          onclick={() => {
+            bookmarksOpen = !bookmarksOpen;
+            if (bookmarksOpen) notesOpen = false;
+            pokeChrome();
+          }}
+          aria-expanded={bookmarksOpen}
+          title="Bookmarks"
+        >
+          {@render icon("bookmark", 18)}
+          <span class="bookmarks-trigger-label">Bookmarks</span>
+          {#if bookmarks.length}<span class="count-badge">{bookmarks.length}</span>{/if}
+        </button>
+      {/if}
+      {#if !editing}
+        <button
           class="text-button notes-trigger"
           class:primary={notesOpen}
           type="button"
-          onclick={() => (notesOpen = !notesOpen)}
+          onclick={() => {
+            notesOpen = !notesOpen;
+            if (notesOpen) bookmarksOpen = false;
+          }}
           aria-expanded={notesOpen}
           title="Highlights and notes"
         >
@@ -3252,6 +3415,88 @@
           {/if}
         </aside>
       {/if}
+      {#if bookmarksOpen}
+        <button
+          class="notes-scrim"
+          type="button"
+          aria-label="Close bookmarks"
+          onclick={() => (bookmarksOpen = false)}
+        ></button>
+        <aside class="notes-panel bookmarks-panel" aria-label="Bookmarks">
+          <header class="notes-head">
+            <div>
+              <p class="notes-title">Bookmarks</p>
+              <p class="notes-sub">
+                {bookmarksLoading
+                  ? "Loading…"
+                  : bookmarks.length === 0
+                    ? "None yet"
+                    : `${bookmarks.length} ${bookmarks.length === 1 ? "bookmark" : "bookmarks"}`}
+              </p>
+            </div>
+            <button
+              class="icon-button"
+              type="button"
+              onclick={() => (bookmarksOpen = false)}
+              aria-label="Close bookmarks"
+              title="Close"
+            >
+              {@render icon("close", 18)}
+            </button>
+          </header>
+          {#if bookmarkError}
+            <p class="notes-error" role="alert">{bookmarkError}</p>
+          {/if}
+          {#if bookmarksLoading}
+            <p class="notes-empty">Loading bookmarks…</p>
+          {:else if bookmarks.length === 0}
+            <p class="notes-empty">
+              No bookmarks yet. Tap the bookmark button while reading to save your place.
+            </p>
+            {#if bookmarkError && reading}
+              <button
+                class="text-action bookmark-retry"
+                type="button"
+                onclick={() => {
+                  if (reading) void loadBookmarks(reading.hash);
+                }}
+              >
+                Try again
+              </button>
+            {/if}
+          {:else}
+            <ul class="notes-list">
+              {#each bookmarks as bookmark (bookmark.id)}
+                <li class="bookmark-row">
+                  <button
+                    class="bookmark-jump"
+                    type="button"
+                    onclick={() => void jumpToBookmark(bookmark)}
+                    title="Go to bookmark"
+                  >
+                    <span class="bookmark-label">
+                      {bookmark.label || bookmarkLabel(bookmark.locator)}
+                    </span>
+                    <span class="bookmark-meta">
+                      {formatPercent(bookmarkPercent(bookmark.locator))} · {formatAdded(bookmark.createdAt)}
+                    </span>
+                  </button>
+                  <button
+                    class="icon-button subtle bookmark-delete"
+                    type="button"
+                    onclick={() => void removeBookmark(bookmark)}
+                    disabled={bookmarkBusy}
+                    aria-label={`Delete bookmark ${bookmark.label || bookmarkLabel(bookmark.locator)}`}
+                    title="Delete bookmark"
+                  >
+                    {@render icon("trash", 16)}
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </aside>
+      {/if}
     </div>
 
     <div class="reader-dock">
@@ -3276,6 +3521,22 @@
         aria-label="Next page"
       >
         {@render icon("forward")}
+      </button>
+      <button
+        class="icon-button dock-bookmarks"
+        class:active={bookmarksOpen}
+        type="button"
+        onclick={() => {
+          bookmarksOpen = !bookmarksOpen;
+          if (bookmarksOpen) notesOpen = false;
+          pokeChrome();
+        }}
+        aria-label="Bookmarks"
+        aria-expanded={bookmarksOpen}
+        title="Bookmarks"
+      >
+        {@render icon("bookmark")}
+        {#if bookmarks.length}<span class="count-badge">{bookmarks.length}</span>{/if}
       </button>
     </div>
     <div class="reader-progress">
@@ -3342,6 +3603,9 @@
           <span>Open notes</span>
         </button>
       </div>
+    {/if}
+    {#if bookmarkError && !bookmarksOpen}
+      <p class="reader-toast" role="alert">{bookmarkError}</p>
     {/if}
   </section>
 {:else}
@@ -6463,6 +6727,95 @@
     color: var(--ink-2);
   }
 
+  /* ---------- Bookmarks ---------- */
+
+  .bookmarks-trigger {
+    flex: none;
+  }
+
+  .bookmark-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 8px 8px 18px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .bookmark-jump {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+    min-height: 44px;
+    padding: 2px 0;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .bookmark-jump:hover .bookmark-label {
+    color: var(--accent);
+  }
+
+  .bookmark-label {
+    font-size: 13.5px;
+    font-weight: 700;
+    overflow-wrap: anywhere;
+  }
+
+  .bookmark-meta {
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+  }
+
+  .bookmark-delete {
+    color: var(--ink-3);
+  }
+
+  .bookmark-delete:hover:not(:disabled) {
+    color: var(--danger);
+  }
+
+  .bookmark-retry {
+    margin: -4px 18px 16px;
+  }
+
+  .reader-toast {
+    position: absolute;
+    bottom: 24px;
+    left: 50%;
+    z-index: 6;
+    max-width: min(360px, calc(100vw - 32px));
+    margin: 0;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-m);
+    background: var(--overlay);
+    box-shadow: var(--shadow-2);
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--danger);
+    transform: translateX(-50%);
+  }
+
+  .dock-bookmarks {
+    position: relative;
+  }
+
+  .dock-bookmarks .count-badge {
+    position: absolute;
+    top: 2px;
+    right: 0;
+    min-width: 15px;
+    height: 15px;
+    font-size: 9.5px;
+  }
+
   /* ---------- Notes ---------- */
 
   .notes-scrim {
@@ -7232,9 +7585,14 @@
     .reader-percent,
     .page-controls,
     .zoom-controls,
+    .bookmarks-trigger,
     .notes-trigger-label,
     .edit-trigger-label {
       display: none;
+    }
+
+    .reader-toast {
+      bottom: 88px;
     }
 
     .reader-name {
