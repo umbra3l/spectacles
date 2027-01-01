@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   activeAncestors,
+  adjacentLinearSection,
   clampPage,
+  epubSectionLabel,
   flattenEpubToc,
   flattenPdfOutline,
   percentToPage,
@@ -272,5 +274,71 @@ describe("tocNeighbors", () => {
 
   it("returns nulls for an empty TOC", () => {
     expect(tocNeighbors([], 10)).toEqual({ current: null, prev: null, next: null });
+  });
+});
+
+describe("adjacentLinearSection", () => {
+  const sections = [
+    { id: "cover.xhtml", linear: "no" },
+    { id: "ch1.xhtml", linear: "yes" },
+    { id: "insert.xhtml", linear: "no" },
+    { id: "ch2.xhtml" },
+    { id: "ch3.xhtml", linear: "yes" },
+  ];
+
+  it("skips non-linear sections in both directions", () => {
+    expect(adjacentLinearSection(sections, 1, 1)).toBe(3);
+    expect(adjacentLinearSection(sections, 3, -1)).toBe(1);
+    expect(adjacentLinearSection(sections, 4, -1)).toBe(3);
+  });
+
+  it("returns null at both book ends and for an unknown index", () => {
+    expect(adjacentLinearSection(sections, 1, -1)).toBeNull();
+    expect(adjacentLinearSection(sections, 4, 1)).toBeNull();
+    expect(adjacentLinearSection(sections, Number.NaN, 1)).toBeNull();
+    expect(adjacentLinearSection([], 0, 1)).toBeNull();
+  });
+
+  it("does not enter a non-linear section at the edges", () => {
+    // Index -1 mimics foliate finding the first section at open.
+    expect(adjacentLinearSection(sections, -1, 1)).toBe(1);
+    expect(adjacentLinearSection(sections, 5, -1)).toBe(4);
+  });
+});
+
+describe("epubSectionLabel", () => {
+  const sections = [
+    { id: "cover.xhtml", linear: "no" },
+    { id: "OEBPS/ch1.xhtml" },
+    { id: "OEBPS/ch2.xhtml" },
+    { id: "OEBPS/ch3.xhtml" },
+  ];
+  const rows = flattenEpubToc([
+    { label: "Chapter One", href: "OEBPS/ch1.xhtml", id: 0 },
+    {
+      label: "Chapter Two",
+      href: "OEBPS/ch2.xhtml",
+      id: 1,
+      subitems: [{ label: "Two A", href: "OEBPS/ch2.xhtml#a", id: 2 }],
+    },
+  ]);
+
+  it("uses the first TOC row pointing into the section", () => {
+    expect(epubSectionLabel(rows, sections, 1)).toBe("Chapter One");
+    expect(epubSectionLabel(rows, sections, 2)).toBe("Chapter Two");
+  });
+
+  it("decodes hrefs and ignores fragments", () => {
+    const encoded = flattenEpubToc([{ label: "A B", href: "OEBPS/a%20b.xhtml#top", id: 0 }]);
+    expect(epubSectionLabel(encoded, [{ id: "OEBPS/a b.xhtml" }], 0)).toBe("A B");
+  });
+
+  it("falls back to the TOC neighbor hint, then a linear chapter number", () => {
+    const hint = rows[0] ?? null;
+    expect(epubSectionLabel(rows, sections, 3, hint)).toBe("Chapter One");
+    expect(epubSectionLabel(rows, sections, 3)).toBe("Chapter 3");
+    expect(epubSectionLabel([], sections, 1)).toBe("Chapter 1");
+    expect(epubSectionLabel([], sections, 0)).toBe("Section 1");
+    expect(epubSectionLabel(rows, [], 2)).toBe("Section 3");
   });
 });

@@ -88,6 +88,58 @@ export interface EpubTocNeighbors {
   next: EpubTocRow | null;
 }
 
+export interface EpubSpineSection {
+  id?: string | null;
+  linear?: string | null;
+}
+
+/** Nearest linear spine section in `dir`, skipping `linear="no"` like foliate's paginator. */
+export function adjacentLinearSection(
+  sections: readonly EpubSpineSection[],
+  index: number,
+  dir: 1 | -1,
+): number | null {
+  if (!Number.isFinite(index)) return null;
+  for (let i = index + dir; i >= 0 && i < sections.length; i += dir) {
+    if (sections[i]?.linear !== "no") return i;
+  }
+  return null;
+}
+
+function normalizeEpubHref(href: string | null | undefined): string {
+  if (!href) return "";
+  let path = href.split("#")[0] ?? "";
+  try {
+    path = decodeURI(path);
+  } catch {
+    // keep the raw path when it is not valid percent-encoding
+  }
+  return path.replace(/^\.?\//, "");
+}
+
+/**
+ * Readable label for a spine section: the first TOC row pointing at it, then
+ * the caller's TOC-neighbor hint, then `Chapter N` by linear position.
+ */
+export function epubSectionLabel(
+  rows: readonly EpubTocRow[],
+  sections: readonly EpubSpineSection[],
+  index: number,
+  hint?: EpubTocRow | null,
+): string {
+  const path = normalizeEpubHref(sections[index]?.id);
+  const match = path
+    ? rows.find((row) => normalizeEpubHref(row.href) === path)
+    : undefined;
+  if (match) return match.label;
+  if (hint?.label) return hint.label;
+  let chapter = 0;
+  for (let i = 0; i <= index && i < sections.length; i++) {
+    if (sections[i]?.linear !== "no") chapter++;
+  }
+  return chapter > 0 ? `Chapter ${chapter}` : `Section ${index + 1}`;
+}
+
 /**
  * Prev/current/next chapter rows around the active TOC entry in flat TOC order.
  * Falls back to the first row while no active entry is known yet.
