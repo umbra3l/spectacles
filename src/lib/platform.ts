@@ -9,6 +9,15 @@ export function isTouchLayout(): boolean {
   return window.matchMedia("(pointer: coarse)").matches || window.innerWidth <= 760;
 }
 
+/** Tauri's Android WebView user agent contains "Android"; desktop user agents do not. */
+export function isAndroidUserAgent(userAgent: string | undefined): boolean {
+  return /Android/i.test(userAgent ?? "");
+}
+
+export function isAndroid(): boolean {
+  return typeof navigator !== "undefined" && isAndroidUserAgent(navigator.userAgent);
+}
+
 const INTERACTIVE_SELECTOR =
   "input, textarea, select, [contenteditable], button, a[href], summary";
 

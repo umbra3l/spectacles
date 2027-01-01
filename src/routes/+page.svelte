@@ -87,7 +87,19 @@
     type ReadingProgress,
     type SortMode,
   } from "$lib/library";
-  import { isInteractiveTarget, isNativeMenuTarget, isTouchLayout } from "$lib/platform";
+  import {
+    isAndroid,
+    isInteractiveTarget,
+    isNativeMenuTarget,
+    isTouchLayout,
+  } from "$lib/platform";
+  import {
+    allSelected,
+    pruneHashes,
+    shareableHashes,
+    toggleAllHashes,
+    toggleHashed,
+  } from "$lib/selection";
   import {
     SEARCH_MIN_QUERY,
     SEARCH_RESULT_CAP,
@@ -202,12 +214,20 @@
   const OVERVIEW_KEY = "spectacles.overview-collapsed";
   const VIEW_KEY = "spectacles.view";
   const READER_OPTIONS_KEY = "spectacles.reader";
+  const isAndroidDevice = isAndroid();
 
   let books = $state<LibraryBook[]>([]);
   let loading = $state(true);
   let importing = $state(false);
   let removing = $state<string | null>(null);
   let confirmRemove = $state<string | null>(null);
+  let selecting = $state(false);
+  let selectedHashes = $state<string[]>([]);
+  let confirmBulkDelete = $state(false);
+  let bulkBusy = $state(false);
+  let sharingSelected = $state(false);
+  let sharingBook = $state<string | null>(null);
+  let shareError = $state<string | null>(null);
   let error = $state<string | null>(null);
   let status = $state<string | null>(null);
 
@@ -3171,6 +3191,7 @@
 
   async function openBook(book: LibraryBook) {
     if (!canRead(book.format)) return;
+    exitSelection();
     if (isCloudOnly(book)) {
       // Not on disk yet: fetch it first, then open once the bytes are local.
       void downloadBook(book, true);
@@ -3412,8 +3433,88 @@
     confirmRemove = null;
   }
 
+  // ---------- Multi-select ----------
+
+  function enterSelection(initial?: LibraryBook) {
+    if (navSection === "continue" || (navSection === "collections" && activeCollectionId === null)) {
+      navSection = "library";
+      activeCollectionId = null;
+      clearFilters();
+    }
+    closeBookMenu(false);
+    sheetBook = null;
+    addToCollection = null;
+    confirmRemove = null;
+    selectedHash = null;
+    selectedHashes = initial ? [initial.hash] : [];
+    selecting = true;
+  }
+
+  function exitSelection() {
+    selecting = false;
+    selectedHashes = [];
+    confirmBulkDelete = false;
+  }
+
+  function selectMultipleFromSheet(book: LibraryBook) {
+    enterSelection(book);
+  }
+
+  function selectMultipleFromMenu(book: LibraryBook) {
+    closeBookMenu(false);
+    enterSelection(book);
+  }
+
+  function toggleAllVisible() {
+    selectedHashes = toggleAllHashes(selectedHashes, visible);
+  }
+
+  async function shareSelected() {
+    if (sharingSelected) return;
+    const hashes = shareableHashes(books, selectedHashes);
+    if (hashes.length === 0) {
+      if (selectedHashes.length > 0) {
+        flashStatus("Download the selected books first to share them.");
+      }
+      return;
+    }
+    sharingSelected = true;
+    error = null;
+    try {
+      const count = await invoke<number>("share_books", { hashes });
+      exitSelection();
+      flashStatus(`Shared ${plural(count, "book")}.`);
+    } catch (cause) {
+      error = String(cause);
+    } finally {
+      sharingSelected = false;
+    }
+  }
+
+  async function shareBook(book: LibraryBook) {
+    if (sharingBook) return;
+    sharingBook = book.hash;
+    error = null;
+    shareError = null;
+    try {
+      await invoke<number>("share_books", { hashes: [book.hash] });
+      flashStatus(`Shared ${titleFromPath(book.path)}.`);
+    } catch (cause) {
+      shareError = String(cause);
+      error = String(cause);
+    } finally {
+      sharingBook = null;
+    }
+  }
+
+  function shareFromBookMenu(book: LibraryBook) {
+    closeBookMenu(false);
+    void shareBook(book);
+  }
+
   function openBookSheet(book: LibraryBook) {
     confirmRemove = null;
+    shareError = null;
     if (downloadError?.hash !== book.hash) downloadError = null;
     sheetBook = book;
     void tick().then(() => {
@@ -3425,6 +3526,10 @@
   // Touch / phone-width: one tap opens the book-plate sheet. Desktop keeps select.
   function onBookTap(book: LibraryBook) {
     if (performance.now() < suppressClickUntil) return;
+    if (selecting) {
+      selectedHashes = toggleHashed(selectedHashes, book.hash);
+      return;
+    }
     if (isTouchLayout()) {
       openBookSheet(book);
     } else {
@@ -3434,6 +3539,7 @@
 
   // Double-click reads on desktop only; on touch the sheet's Read button is the path.
   function onBookOpen(book: LibraryBook) {
+    if (selecting) return;
     if (!isTouchLayout()) void openBook(book);
   }
 
@@ -3740,7 +3846,7 @@
 
   const LONG_PRESS_MS = 450;
   const BOOK_MENU_W = 220;
-  const BOOK_MENU_H = 292;
+  const BOOK_MENU_H = 340;
   const BOOK_MENU_MARGIN = 8;
   let bookMenuReturnFocus: HTMLElement | null = null;
   let lastPointerType = "mouse";
@@ -3751,6 +3857,7 @@
   let pressFired = false;
 
   function openBookMenu(book: LibraryBook, x: number, y: number, touch: boolean) {
+    if (selecting) return;
     bookMenuReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (touch) {
       bookMenu = { book, x: 0, y: 0, touch: true };
@@ -3777,6 +3884,13 @@
 
   function onBookContextMenu(event: MouseEvent, book: LibraryBook) {
     event.preventDefault();
+    if (selecting) {
+      // Long-press already toggled on its timer; don't toggle twice for one gesture.
+      if (performance.now() >= suppressClickUntil) {
+        selectedHashes = toggleHashed(selectedHashes, book.hash);
+      }
+      return;
+    }
     if (lastPointerType !== "mouse") {
       openBookMenu(book, 0, 0, true);
       return;
@@ -3804,7 +3918,11 @@
       if (!target) return;
       pressFired = true;
       suppressClickUntil = performance.now() + 900;
-      openBookMenu(target, 0, 0, true);
+      if (selecting) {
+        selectedHashes = toggleHashed(selectedHashes, target.hash);
+      } else {
+        openBookMenu(target, 0, 0, true);
+      }
     }, LONG_PRESS_MS);
     // A scroll gesture means the finger is moving the page, not pressing a book.
     window.addEventListener("scroll", cancelBookPress, { capture: true, once: true, passive: true });
@@ -4000,6 +4118,59 @@
     }
   }
 
+  function closeBulkDelete() {
+    if (bulkBusy) return;
+    confirmBulkDelete = false;
+  }
+
+  async function confirmDeleteSelected() {
+    if (bulkBusy) return;
+    const hashes = [...selectedHashes];
+    if (hashes.length === 0) return;
+    bulkBusy = true;
+    error = null;
+    let removed = 0;
+    let failed = 0;
+    const removedHashes = new Set<string>();
+    for (const hash of hashes) {
+      try {
+        await invoke<boolean>("remove_book", { hash });
+        removedHashes.add(hash);
+        removed += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    if (removedHashes.size > 0) {
+      books = books.filter((entry) => !removedHashes.has(entry.hash));
+      collectionBooks = collectionBooks.filter((entry) => !removedHashes.has(entry.hash));
+      const nextProgress = { ...progress };
+      const nextStamps = { ...progressUpdatedAt };
+      for (const hash of removedHashes) {
+        delete nextProgress[hash];
+        delete nextStamps[hash];
+      }
+      progress = nextProgress;
+      progressUpdatedAt = nextStamps;
+      if (selectedHash && removedHashes.has(selectedHash)) selectedHash = null;
+      if (sheetBook && removedHashes.has(sheetBook.hash)) sheetBook = null;
+      if (confirmRemove && removedHashes.has(confirmRemove)) confirmRemove = null;
+      if (reading && removedHashes.has(reading.hash)) closeReader(false);
+      scheduleSync(600);
+    }
+    bulkBusy = false;
+    exitSelection();
+    if (failed > 0) {
+      status = null;
+      error =
+        removed > 0
+          ? `Deleted ${plural(removed, "book")}, but ${plural(failed, "book")} could not be deleted.`
+          : `Could not delete the selected books (${plural(failed, "book")} failed).`;
+    } else {
+      flashStatus(`Deleted ${plural(removed, "book")}.`);
+    }
+  }
+
   // ---------- Collections ----------
 
   const COLLECTION_MENU_W = 212;
@@ -4014,6 +4185,7 @@
     activeCollectionId = null;
     selectedHash = null;
     confirmRemove = null;
+    exitSelection();
   }
 
   function openCollections() {
@@ -4021,7 +4193,15 @@
     activeCollectionId = null;
     selectedHash = null;
     confirmRemove = null;
+    exitSelection();
     clearFilters();
+  }
+
+  function openContinue() {
+    navSection = "continue";
+    selectedHash = null;
+    confirmRemove = null;
+    exitSelection();
   }
 
   function selectCollection(id: string | null) {
@@ -4030,6 +4210,7 @@
     navSection = "collections";
     selectedHash = null;
     confirmRemove = null;
+    exitSelection();
     clearFilters();
   }
 
@@ -4299,6 +4480,10 @@
       deleteCollectionTarget = null;
       return true;
     }
+    if (confirmBulkDelete) {
+      closeBulkDelete();
+      return true;
+    }
     if (collectionMenu) {
       closeCollectionMenu();
       return true;
@@ -4359,6 +4544,10 @@
     }
     if (syncOpen) {
       closeSync();
+      return true;
+    }
+    if (selecting) {
+      exitSelection();
       return true;
     }
     if (reading) {
@@ -4556,6 +4745,13 @@
   const counts = $derived(formatCounts(scopedBooks));
   const visible = $derived(sortBooks(filterBooks(scopedBooks, query, formatFilter), sortMode));
   const selected = $derived(visible.find((book) => book.hash === selectedHash) ?? null);
+  const canSelectHere = $derived(
+    !loading &&
+      books.length > 0 &&
+      (navSection === "library" || (navSection === "collections" && activeCollectionId !== null)),
+  );
+  const allVisibleSelected = $derived(allSelected(visible, selectedHashes));
+  const shareableSelected = $derived(shareableHashes(books, selectedHashes));
   const totalSize = $derived(books.reduce((sum, book) => sum + book.size, 0));
   const scopedSize = $derived(scopedBooks.reduce((sum, book) => sum + book.size, 0));
   const readingProgress = $derived.by(() => {
@@ -4664,6 +4860,18 @@
     if (activeCollectionId && !collections.some((item) => item.id === activeCollectionId)) {
       activeCollectionId = null;
     }
+  });
+
+  // Keep the selection in step with the library after syncs and removals.
+  $effect(() => {
+    if (selectedHashes.length === 0) return;
+    const next = pruneHashes(selectedHashes, books);
+    if (next.length !== selectedHashes.length) selectedHashes = next;
+  });
+
+  // Selection only exists on the library or an open collection folder.
+  $effect(() => {
+    if (selecting && !canSelectHere) exitSelection();
   });
 </script>
 
@@ -6044,7 +6252,7 @@
           class:active={navSection === "continue"}
           type="button"
           aria-pressed={navSection === "continue"}
-          onclick={() => (navSection = "continue")}
+          onclick={openContinue}
         >
           {@render icon("clock", 18)}
           <span>Continue</span>
@@ -6155,7 +6363,7 @@
           aria-label="Continue reading ({inProgress.length})"
           aria-pressed={navSection === "continue"}
           title="Continue reading"
-          onclick={() => (navSection = "continue")}
+          onclick={openContinue}
         >
           {@render icon("clock", 18)}
         </button>
@@ -6278,6 +6486,18 @@
               {@render icon("list", 16)}
             </button>
           </div>
+        {/if}
+
+        {#if canSelectHere && !selecting && visible.length > 0}
+          <button
+            class="icon-button select-toggle"
+            type="button"
+            aria-label="Select books"
+            title="Select"
+            onclick={() => enterSelection()}
+          >
+            {@render icon("select", 18)}
+          </button>
         {/if}
 
         {#if navSection === "collections" && !activeCollectionId}
@@ -6489,7 +6709,7 @@
           {#if inProgress.length === 0}
             <div class="no-matches">
               <p>Nothing in progress yet. Open a book and it will show up here.</p>
-              <button class="text-action" type="button" onclick={() => (navSection = "library")}>
+              <button class="text-action" type="button" onclick={openLibrary}>
                 Browse library
               </button>
             </div>
@@ -6544,7 +6764,7 @@
             class="gallery-pane"
             in:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
           >
-            {#if heroBook && !activeCollectionId}
+            {#if heroBook && !activeCollectionId && !selecting}
               {@const heroPreview = previews[heroBook.hash]}
               {@const heroPercent = progress[heroBook.hash] ?? 0}
               <section class="continue-hero" aria-label="Continue reading">
@@ -6617,6 +6837,9 @@
                 {#each visible as book, index (book.hash)}
                   {@const preview = previews[book.hash]}
                   {@const readProgress = progress[book.hash] ?? 0}
+                  {@const isPicked = selecting
+                    ? selectedHashes.includes(book.hash)
+                    : selectedHash === book.hash}
                   <li
                     in:fly={{
                       y: prefersReducedMotion.current ? 0 : 10,
@@ -6627,9 +6850,10 @@
                   >
                     <button
                       class="tile"
-                      class:selected={selectedHash === book.hash}
+                      class:selecting={selecting}
+                      class:selected={isPicked}
                       type="button"
-                      aria-pressed={selectedHash === book.hash}
+                      aria-pressed={isPicked}
                       title={book.path}
                       onclick={() => onBookTap(book)}
                       ondblclick={() => onBookOpen(book)}
@@ -6641,6 +6865,11 @@
                     >
                       <span class="tile-cover">
                         {@render coverContent(book, preview, "15px")}
+                        {#if selecting}
+                          <span class="select-check" class:checked={isPicked} aria-hidden="true">
+                            {#if isPicked}{@render icon("check", 14)}{/if}
+                          </span>
+                        {/if}
                         {#if readProgress > 0.005}
                           <span
                             class="tile-progress"
@@ -6693,6 +6922,9 @@
             {:else}
               <ul class="rows">
                 {#each visible as book, index (book.hash)}
+                  {@const isPicked = selecting
+                    ? selectedHashes.includes(book.hash)
+                    : selectedHash === book.hash}
                   <li
                     in:fly={{
                       y: prefersReducedMotion.current ? 0 : 5,
@@ -6703,10 +6935,11 @@
                   >
                     <button
                       class="row"
-                      class:selected={selectedHash === book.hash}
+                      class:selecting={selecting}
+                      class:selected={isPicked}
                       class:has-download={isCloudOnly(book)}
                       type="button"
-                      aria-pressed={selectedHash === book.hash}
+                      aria-pressed={isPicked}
                       title={book.path}
                       onclick={() => onBookTap(book)}
                       ondblclick={() => onBookOpen(book)}
@@ -6716,6 +6949,11 @@
                       onpointerup={endBookPress}
                       onpointercancel={cancelBookPress}
                     >
+                      {#if selecting}
+                        <span class="select-check" class:checked={isPicked} aria-hidden="true">
+                          {#if isPicked}{@render icon("check", 14)}{/if}
+                        </span>
+                      {/if}
                       <span class="row-title">{titleFromPath(book.path)}</span>
                       <span class="row-format">
                         {@render formatIcon(book.format, 15)}
@@ -6784,6 +7022,17 @@
                 {/if}
                 {#if downloadError?.hash === selected.hash}
                   <p class="sync-error" role="alert">{downloadError.message}</p>
+                {/if}
+                {#if isAndroidDevice && !isCloudOnly(selected)}
+                  <button
+                    class="collection-action share-action"
+                    type="button"
+                    onclick={() => void shareBook(selected)}
+                    disabled={sharingBook === selected.hash}
+                  >
+                    {@render icon("share", 15)}
+                    {sharingBook === selected.hash ? "Sharing…" : "Share…"}
+                  </button>
                 {/if}
                 <dl class="facts">
                   <div><dt>Format</dt><dd>{formatName(selected.format)}</dd></div>
@@ -6911,6 +7160,7 @@
       <footer
         class="messagebar"
         class:error={!!error}
+        class:selection-lift={selecting && canSelectHere}
         role="status"
         aria-live="polite"
         in:fly={{ y: prefersReducedMotion.current ? 0 : 8, duration: prefersReducedMotion.current ? 0 : 180 }}
@@ -6951,7 +7201,7 @@
         class:active={navSection === "continue"}
         type="button"
         aria-pressed={navSection === "continue"}
-        onclick={() => (navSection = "continue")}
+        onclick={openContinue}
       >
         {@render icon("clock", 20)}
         <span>Continue</span>
@@ -6975,6 +7225,59 @@
         <span>Settings</span>
       </button>
     </nav>
+
+    {#if selecting && canSelectHere}
+      <div class="selection-bar" role="region" aria-label="Selection actions">
+        <span class="selection-count" aria-live="polite">{selectedHashes.length} selected</span>
+        <div class="selection-actions">
+          <button
+            class="selection-action"
+            type="button"
+            onclick={toggleAllVisible}
+            disabled={visible.length === 0}
+          >
+            {allVisibleSelected ? "Deselect all" : "Select all"}
+          </button>
+          {#if isAndroidDevice}
+            <button
+              class="selection-action"
+              type="button"
+              onclick={() => void shareSelected()}
+              disabled={selectedHashes.length === 0 ||
+                shareableSelected.length === 0 ||
+                sharingSelected}
+              title={selectedHashes.length > 0 && shareableSelected.length === 0
+                ? "Download the selected books first to share them."
+                : "Share selected books"}
+            >
+              {@render icon("share", 16)}
+              {sharingSelected ? "Sharing…" : "Share"}
+            </button>
+          {/if}
+          <button
+            class="selection-action danger"
+            type="button"
+            onclick={() => (confirmBulkDelete = true)}
+            disabled={selectedHashes.length === 0}
+          >
+            {@render icon("trash", 16)}
+            Delete
+          </button>
+        </div>
+        <button
+          class="icon-button selection-cancel"
+          type="button"
+          onclick={exitSelection}
+          aria-label="Cancel selection"
+          title="Cancel (Esc)"
+        >
+          {@render icon("close", 18)}
+        </button>
+        {#if isAndroidDevice && selectedHashes.length > 0 && shareableSelected.length === 0}
+          <span class="selection-hint">Download the selected books first to share them.</span>
+        {/if}
+      </div>
+    {/if}
   </section>
 </div>
 
@@ -7171,6 +7474,25 @@
     {/if}
     {#if downloadError?.hash === book.hash}
       <p class="sync-error" role="alert">{downloadError.message}</p>
+    {/if}
+    <div class="book-sheet-actions">
+      {#if isAndroidDevice && !isCloudOnly(book)}
+        <button
+          class="collection-action"
+          type="button"
+          onclick={() => void shareBook(book)}
+          disabled={sharingBook === book.hash}
+        >
+          {@render icon("share", 15)}
+          {sharingBook === book.hash ? "Sharing…" : "Share…"}
+        </button>
+      {/if}
+      <button class="collection-action" type="button" onclick={() => selectMultipleFromSheet(book)}>
+        {@render icon("select", 15)} Select multiple
+      </button>
+    </div>
+    {#if shareError}
+      <p class="sync-error book-sheet-error" role="alert">{shareError}</p>
     {/if}
     <dl class="facts">
       <div><dt>Added</dt><dd>{formatAdded(book.addedAt)}</dd></div>
@@ -7417,6 +7739,53 @@
   </div>
 {/if}
 
+{#if confirmBulkDelete}
+  {@const bulkCount = selectedHashes.length}
+  <button
+    class="scrim top"
+    type="button"
+    aria-label="Close delete confirmation"
+    onclick={closeBulkDelete}
+    disabled={bulkBusy}
+  ></button>
+  <div
+    class="sheet collection-dialog bulk-delete-sheet"
+    role="alertdialog"
+    aria-modal="true"
+    aria-label="Delete selected books"
+  >
+    <header class="sheet-head">
+      <h2>Delete {plural(bulkCount, "book")}?</h2>
+      <button
+        class="icon-button"
+        type="button"
+        onclick={closeBulkDelete}
+        aria-label="Close"
+        disabled={bulkBusy}
+      >
+        {@render icon("close", 18)}
+      </button>
+    </header>
+    <p class="sheet-note collection-delete-note">
+      {bulkCount === 1 ? "It" : "They"} will be removed from your library and synced devices. Original
+      files on your computer are not deleted — cloud-only items are just removed from the list.
+    </p>
+    <div class="sync-actions">
+      <button
+        class="button danger"
+        type="button"
+        onclick={() => void confirmDeleteSelected()}
+        disabled={bulkBusy || bulkCount === 0}
+      >
+        {bulkBusy ? "Deleting…" : bulkCount === 1 ? "Delete book" : `Delete ${bulkCount} books`}
+      </button>
+      <button class="button ghost" type="button" onclick={closeBulkDelete} disabled={bulkBusy}>
+        Cancel
+      </button>
+    </div>
+  </div>
+{/if}
+
 {/if}
 
 {#if reading && confirmRemove === reading.hash}
@@ -7503,6 +7872,27 @@
       >
         {@render icon("folder", 16)}
         <span>Remove from {activeCollection.name}</span>
+      </button>
+    {/if}
+    <button
+      class="book-menu-item"
+      role="menuitem"
+      type="button"
+      onclick={() => selectMultipleFromMenu(menuBook)}
+    >
+      {@render icon("select", 16)}
+      <span>Select multiple</span>
+    </button>
+    {#if isAndroidDevice && !isCloudOnly(menuBook)}
+      <button
+        class="book-menu-item"
+        role="menuitem"
+        type="button"
+        onclick={() => shareFromBookMenu(menuBook)}
+        disabled={sharingBook === menuBook.hash}
+      >
+        {@render icon("share", 16)}
+        <span>{sharingBook === menuBook.hash ? "Sharing…" : "Share…"}</span>
       </button>
     {/if}
     {#if isCloudOnly(menuBook)}
@@ -8694,6 +9084,35 @@
     outline-offset: 2px;
   }
 
+  /* ---------- Multi-select ---------- */
+
+  .select-check {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border: 1.5px solid var(--line-strong);
+    border-radius: 7px;
+    background: var(--overlay);
+    color: var(--on-accent);
+    box-shadow: var(--shadow-1);
+    pointer-events: none;
+    transition:
+      background var(--dur-fast) ease,
+      border-color var(--dur-fast) ease,
+      transform var(--dur-fast) var(--ease-out);
+  }
+
+  .select-check.checked {
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+
   .tile-cover img,
   .hero-cover img,
   .queue-cover img,
@@ -8910,6 +9329,21 @@
 
   .row.selected {
     background: var(--accent-soft);
+  }
+
+  .row.selecting {
+    position: relative;
+    padding-left: 46px;
+  }
+
+  .row.selecting.selected {
+    box-shadow: inset 0 0 0 1.5px var(--accent);
+  }
+
+  .row.selecting .select-check {
+    top: 50%;
+    left: 12px;
+    transform: translateY(-50%);
   }
 
   .row-title {
@@ -9682,8 +10116,18 @@
     transition: color var(--dur-fast) ease;
   }
 
-  .collection-action:hover {
+  .collection-action:hover:not(:disabled) {
     color: var(--accent-strong);
+  }
+
+  .collection-action:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .share-action {
+    display: flex;
+    margin: 0 0 16px;
   }
 
   .collection-checks {
@@ -9771,6 +10215,114 @@
   .message-close {
     width: 28px;
     height: 28px;
+  }
+
+  .messagebar.selection-lift {
+    margin-bottom: 68px;
+  }
+
+  /* ---------- Multi-select action bar ---------- */
+
+  .selection-bar {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px 8px;
+    max-width: calc(100vw - 32px);
+    padding: 8px 10px 8px 16px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-l);
+    background: var(--overlay);
+    box-shadow: var(--shadow-3);
+    font-family: var(--f-ui);
+    transform: translateX(-50%);
+    animation: selection-bar-in 180ms var(--ease-out);
+  }
+
+  @keyframes selection-bar-in {
+    from {
+      opacity: 0;
+      transform: translate(-50%, 10px);
+    }
+    to {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+  }
+
+  .selection-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .selection-count {
+    font-size: 13px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  .selection-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 36px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--r-s);
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--f-ui);
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background var(--dur-fast) ease,
+      color var(--dur-fast) ease;
+  }
+
+  .selection-action :global(svg) {
+    flex: none;
+  }
+
+  .selection-action:hover:not(:disabled) {
+    background: var(--sunken);
+  }
+
+  .selection-action:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .selection-action.danger {
+    color: var(--danger);
+  }
+
+  .selection-action.danger:hover:not(:disabled) {
+    background: var(--danger-soft);
+  }
+
+  .selection-cancel {
+    width: 36px;
+    height: 36px;
+  }
+
+  .selection-hint {
+    flex-basis: 100%;
+    padding: 0 4px 2px;
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--ink-3);
+    text-align: center;
   }
 
   /* ---------- FAB + bottom nav (mobile) ---------- */
@@ -10002,6 +10554,11 @@
     color: var(--danger);
   }
 
+  .book-menu-item:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
   .highlight-menu {
     position: fixed;
     z-index: 40;
@@ -10098,6 +10655,17 @@
 
   .book-sheet .read-button {
     margin: 0 0 18px;
+  }
+
+  .book-sheet-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 18px;
+    margin: -4px 0 14px;
+  }
+
+  .book-sheet-error {
+    margin: 0 0 14px;
   }
 
   /* ---------- Sync ---------- */
@@ -11402,6 +11970,42 @@
       display: none;
     }
 
+    .selection-bar {
+      right: 12px;
+      left: 12px;
+      bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+      max-width: none;
+      padding: 10px 12px;
+      transform: none;
+      animation: none;
+    }
+
+    .selection-count {
+      flex: 1;
+    }
+
+    .selection-cancel {
+      order: 2;
+    }
+
+    .selection-actions {
+      flex-basis: 100%;
+      order: 3;
+      gap: 8px;
+    }
+
+    .selection-actions .selection-action {
+      flex: 1;
+    }
+
+    .selection-hint {
+      order: 4;
+    }
+
+    .messagebar.selection-lift {
+      margin-bottom: 150px;
+    }
+
     .topbar {
       padding: 14px 16px 8px;
     }
@@ -11752,6 +12356,16 @@
 
   @media (pointer: coarse) {
     .icon-button {
+      width: 44px;
+      height: 44px;
+    }
+
+    .selection-action {
+      height: 44px;
+      padding: 0 12px;
+    }
+
+    .selection-cancel {
       width: 44px;
       height: 44px;
     }

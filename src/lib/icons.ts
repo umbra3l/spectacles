@@ -30,6 +30,10 @@ export const ICONS = {
   trash: '<path d="M4.5 6.5h15"/><path d="M9 6.5V4.5h6v2"/><path d="M6.5 6.5l1 13h9l1-13"/><path d="M10 10.5v5.5"/><path d="M14 10.5v5.5"/>',
   play: '<path d="M7 5.5v13l11-6.5z"/>',
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  select:
+    '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8.5 12.2l2.4 2.4 4.6-4.8"/>',
+  share:
+    '<circle cx="18" cy="5.5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="18.5" r="2.5"/><path d="M8.25 10.75l7.5-4"/><path d="M8.25 13.25l7.5 4"/>',
   alert: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V13"/><path d="M12 16.5h.01"/>',
   edit: '<path d="M14.5 5.5l4 4L8 20H4v-4z"/><path d="M12.5 7.5l4 4"/>',
   home: '<path d="M4.5 10.5L12 4l7.5 6.5"/><path d="M6.5 9v10.5h11V9"/>',
