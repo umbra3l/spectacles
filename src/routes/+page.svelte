@@ -2415,6 +2415,7 @@
       const updated = await invoke<LibraryBook>("download_book", { hash: book.hash });
       const merged: LibraryBook = { ...book, ...updated, downloaded: true };
       applyBookUpdate(merged);
+      scheduleSync(600);
       flashStatus(`Downloaded “${titleFromPath(merged.path)}” — available offline.`);
       if (openAfter) void openBook(merged);
       return true;
@@ -2991,6 +2992,7 @@
     try {
       const summary = await invoke<ImportSummary>("import_files", { paths });
       await refresh();
+      if (summary.imported > 0) scheduleSync(600);
       if (summary.imported === 0) {
         flashStatus(
           summary.alreadyPresent > 0
@@ -3029,6 +3031,7 @@
       if (sheetBook?.hash === book.hash) sheetBook = null;
       if (reading?.hash === book.hash) closeReader(false);
       confirmRemove = null;
+      scheduleSync(600);
       flashStatus(`Removed “${titleFromPath(book.path)}”. The file is still on disk.`);
     } catch (cause) {
       error = `Could not remove book: ${String(cause)}`;
