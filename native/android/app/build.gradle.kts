@@ -76,3 +76,15 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("net.java.dev.jna:jna:5.19.1@aar")
 }
+
+// The reader bundle is generated (gitignored) before Gradle runs; fail loudly
+// instead of packaging an APK whose WebView would have no reader assets.
+tasks.named("preBuild") {
+    val readerBundleIndex = project.layout.projectDirectory.file("src/main/assets/reader/index.html").asFile
+    doFirst {
+        check(readerBundleIndex.isFile) {
+            "Missing native/android/app/src/main/assets/reader/index.html. " +
+                "Run `pnpm exec vite build --config native/reader-web/vite.config.ts` from the repo root first."
+        }
+    }
+}

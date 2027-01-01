@@ -2,10 +2,14 @@ package com.umbra3l.spectacles.nativeapp
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -35,6 +39,7 @@ import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +56,9 @@ import org.json.JSONObject
 private const val EpubHost = "spectacles.local"
 private const val EpubReaderUrl = "https://spectacles.local/reader/index.html"
 private const val EpubBookUrl = "https://spectacles.local/book.epub"
+private const val EpubTag = "SpectaclesEpub"
+private const val EpubStartTimeoutMs = 10_000L
+private const val EpubOpenTimeoutMs = 20_000L
 
 private sealed interface EpubPhase {
     data object Loading : EpubPhase
@@ -141,6 +149,43 @@ private fun EpubReaderSession(
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val released = remember { AtomicBoolean(false) }
     val opened = remember { AtomicBoolean(false) }
+    val relocated = remember { AtomicBoolean(false) }
+    val lastStage = remember { AtomicReference("") }
+    val lastConsole = remember { AtomicReference("") }
+
+    // Appended to timeout/script failures so a screenshot tells us where it stopped.
+    val diagnostics: () -> String = {
+        val parts = listOfNotNull(
+            lastStage.get().takeIf { it.isNotBlank() }?.let { "stage: $it" },
+            lastConsole.get().takeIf { it.isNotBlank() }?.let { "console: $it" },
+        )
+        if (parts.isEmpty()) "" else " (" + parts.joinToString("; ").take(160) + ")"
+    }
+
+    // Bridge callbacks arrive on WebView's bridge thread; state changes hop to main.
+    val fail: (String) -> Unit = { message ->
+        mainHandler.post {
+            if (!released.get() && phase !is EpubPhase.Failed) {
+                Log.w(EpubTag, "failed: $message")
+                phase = EpubPhase.Failed(message)
+            }
+        }
+    }
+
+    val startTimeout = remember {
+        Runnable {
+            if (!released.get() && !opened.get() && phase !is EpubPhase.Failed) {
+                fail("The reader didn't start on this device.${diagnostics()}")
+            }
+        }
+    }
+    val openTimeout = remember {
+        Runnable {
+            if (!released.get() && !relocated.get() && phase is EpubPhase.Ready) {
+                fail("This EPUB took too long to open.${diagnostics()}")
+            }
+        }
+    }
 
     val webView = remember {
         WebView(context).apply {
@@ -148,14 +193,17 @@ private fun EpubReaderSession(
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
             settings.allowContentAccess = false
+            // A paged reader wants the CSS viewport to match the WebView exactly.
+            settings.setSupportZoom(false)
+            settings.builtInZoomControls = false
+            settings.displayZoomControls = false
+            settings.useWideViewPort = false
+            settings.loadWithOverviewMode = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                // The reader picks its own light/dark styles; don't let WebView recolor them.
+                settings.setAlgorithmicDarkeningAllowed(false)
+            }
             setBackgroundColor(colors.canvas.toArgb())
-        }
-    }
-
-    // Bridge callbacks arrive on WebView's bridge thread; state changes hop to main.
-    val fail: (String) -> Unit = { message ->
-        mainHandler.post {
-            if (!released.get()) phase = EpubPhase.Failed(message)
         }
     }
 
@@ -163,16 +211,37 @@ private fun EpubReaderSession(
         EpubBridge(
             ready = {
                 mainHandler.post {
-                    if (released.get() || !opened.compareAndSet(false, true)) return@post
+                    if (released.get() || phase is EpubPhase.Failed || !opened.compareAndSet(false, true)) {
+                        return@post
+                    }
                     phase = EpubPhase.Ready
-                    val call = "window.SpectaclesReader.open(" + JSONObject.quote(configJson) + ")"
-                    webView.evaluateJavascript(call, null)
+                    val openCall = "window.SpectaclesReader.open(" + JSONObject.quote(configJson) + ")"
+                    val call = "(function(){try{" +
+                        "if(window.SpectaclesReader&&typeof window.SpectaclesReader.open==='function'){" +
+                        openCall + ";return 'ok';}" +
+                        "return 'missing';}catch(e){return 'error:'+(e&&e.message||e);}})()"
+                    webView.evaluateJavascript(call) { result ->
+                        if (released.get() || phase is EpubPhase.Failed) return@evaluateJavascript
+                        if (result != "\"ok\"") {
+                            Log.w(EpubTag, "open() not invoked: $result")
+                            fail("The reader script didn't load.${diagnostics()}")
+                            return@evaluateJavascript
+                        }
+                        mainHandler.postDelayed(openTimeout, EpubOpenTimeoutMs)
+                    }
                 }
             },
             relocate = { cfi, fraction ->
+                relocated.set(true)
                 writer.submit(cfiLocator(cfi, clamp01(fraction)), clamp01(fraction))
             },
             error = { message -> fail(message) },
+            stage = { stage ->
+                if (!stage.isNullOrBlank()) {
+                    lastStage.set(stage)
+                    Log.d(EpubTag, "stage: $stage")
+                }
+            },
         )
     }
 
@@ -184,11 +253,29 @@ private fun EpubReaderSession(
     BackHandler(onBack = handleBack)
 
     DisposableEffect(webView) {
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
+                val text = message?.message() ?: return true
+                val where = "${message.sourceId()}:${message.lineNumber()}"
+                when (message.messageLevel()) {
+                    ConsoleMessage.MessageLevel.ERROR -> {
+                        lastConsole.set(text)
+                        Log.e(EpubTag, "console: $text ($where)")
+                    }
+                    ConsoleMessage.MessageLevel.WARNING -> Log.w(EpubTag, "console: $text ($where)")
+                    else -> Log.d(EpubTag, "console: $text ($where)")
+                }
+                return true
+            }
+        }
         webView.addJavascriptInterface(bridge, "SpectaclesHost")
         webView.webViewClient = EpubViewClient(context, core, book.hash, onError = fail)
         webView.loadUrl(EpubReaderUrl)
+        mainHandler.postDelayed(startTimeout, EpubStartTimeoutMs)
         onDispose {
             released.set(true)
+            mainHandler.removeCallbacks(startTimeout)
+            mainHandler.removeCallbacks(openTimeout)
             writer.close()
             webView.removeJavascriptInterface("SpectaclesHost")
             webView.stopLoading()
@@ -223,11 +310,15 @@ private fun EpubReaderSession(
     }
 }
 
-/** Methods exposed to the bundled JS as `window.SpectaclesHost`. */
-private class EpubBridge(
+/**
+ * Methods exposed to the bundled JS as `window.SpectaclesHost`. Non-private so
+ * the WebView Java bridge can always reach the annotated public methods.
+ */
+internal class EpubBridge(
     private val ready: () -> Unit,
     private val relocate: (String, Double) -> Unit,
     private val error: (String) -> Unit,
+    private val stage: (String?) -> Unit,
 ) {
     @JavascriptInterface
     fun onReady() = ready()
@@ -237,6 +328,9 @@ private class EpubBridge(
 
     @JavascriptInterface
     fun onError(message: String?) = error(message?.takeIf { it.isNotBlank() } ?: "Couldn't open this EPUB.")
+
+    @JavascriptInterface
+    fun onStage(stage: String?) = stage(stage)
 }
 
 /**
@@ -258,29 +352,47 @@ private class EpubViewClient(
         val path = url.path ?: return null
         return try {
             when {
-                path == "/book.epub" -> {
-                    val bytes = bookBytes ?: core.get().readBookBytes(hash).also { bookBytes = it }
-                    response("application/epub+zip", null, 200, "OK", ByteArrayInputStream(bytes))
-                }
+                path == "/book.epub" -> bookResponse()
+                path == "/reader" || path == "/reader/" -> asset("reader/index.html")
                 path.startsWith("/reader/") && !path.contains("..") -> asset(path.removePrefix("/"))
+                path == "/favicon.ico" -> response("image/x-icon", null, 204, "No Content", ByteArrayInputStream(ByteArray(0)))
                 else -> notFound()
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(EpubTag, "serving $path failed", e)
             response("text/plain", "utf-8", 500, "Error", ByteArrayInputStream(ByteArray(0)))
         }
+    }
+
+    private fun bookResponse(): WebResourceResponse {
+        val bytes = try {
+            bookBytes ?: core.get().readBookBytes(hash).also { bookBytes = it }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(EpubTag, "reading EPUB bytes failed", e)
+            val message = "Couldn't read this book from this device: ${e.message ?: e.javaClass.simpleName}"
+            return response("text/plain", "utf-8", 500, "Error", ByteArrayInputStream(message.toByteArray()))
+        }
+        return response("application/epub+zip", null, 200, "OK", ByteArrayInputStream(bytes))
     }
 
     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
         val url = request?.url ?: return true
         // Only real web navigation is blocked; blob:/about:/data: belong to foliate's iframe.
         if (url.scheme != "http" && url.scheme != "https") return false
-        return !(url.scheme == "https" && url.host == EpubHost)
+        val external = !(url.scheme == "https" && url.host == EpubHost)
+        if (external) Log.d(EpubTag, "blocked navigation: $url")
+        return external
     }
 
     override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-        if (request?.isForMainFrame == true) onError("The reader couldn't be loaded on this device.")
+        if (request?.isForMainFrame != true) return
+        val reason = error?.description?.toString()?.takeIf { it.isNotBlank() }
+        Log.e(EpubTag, "main frame error ${error?.errorCode}: $reason")
+        onError("The reader couldn't be loaded on this device" + (reason?.let { " ($it)" } ?: "") + ".")
     }
 
     override fun onReceivedHttpError(
@@ -288,7 +400,10 @@ private class EpubViewClient(
         request: WebResourceRequest?,
         errorResponse: WebResourceResponse?,
     ) {
-        if (request?.isForMainFrame == true) onError("The reader couldn't be loaded on this device.")
+        if (request?.isForMainFrame != true) return
+        val status = errorResponse?.statusCode
+        Log.e(EpubTag, "main frame HTTP error: $status")
+        onError("The reader couldn't be loaded on this device" + (status?.let { " (HTTP $it)" } ?: "") + ".")
     }
 
     override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
@@ -302,6 +417,7 @@ private class EpubViewClient(
         val stream = try {
             context.assets.open(path)
         } catch (_: Exception) {
+            Log.w(EpubTag, "missing asset: $path")
             return notFound()
         }
         val encoding = if (isTextMime(mime)) "utf-8" else null
@@ -317,8 +433,14 @@ private class EpubViewClient(
         status: Int,
         reason: String,
         stream: InputStream,
-    ): WebResourceResponse =
-        WebResourceResponse(mime, encoding, status, reason, mapOf("Cache-Control" to "no-cache"), stream)
+    ): WebResourceResponse = WebResourceResponse(
+        mime,
+        encoding,
+        status,
+        reason,
+        mapOf("Cache-Control" to "no-cache", "Access-Control-Allow-Origin" to "*"),
+        stream,
+    )
 }
 
 private val EpubMimeTypes = mapOf(
