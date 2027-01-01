@@ -253,7 +253,8 @@ fn sync_round_trip_cursor_and_last_write_wins() {
     assert!(body["progress"].as_array().unwrap().is_empty());
     assert!(body["annotations"].as_array().unwrap().is_empty());
 
-    // Older writes are ignored; newer ones win and appear in the pull.
+    // Older writes are ignored, and the authoritative stored rows come back so the
+    // stale pusher can settle instead of retrying forever.
     let (_, body) = sync(
         &server,
         &token,
@@ -265,8 +266,12 @@ fn sync_round_trip_cursor_and_last_write_wins() {
         }]),
     );
     assert_eq!(body["cursor"], cursor);
-    assert!(body["progress"].as_array().unwrap().is_empty());
-    assert!(body["annotations"].as_array().unwrap().is_empty());
+    assert_eq!(body["progress"].as_array().unwrap().len(), 1);
+    assert_eq!(body["progress"][0]["percent"], 0.25);
+    assert_eq!(body["progress"][0]["updatedAt"], 10);
+    assert_eq!(body["annotations"].as_array().unwrap().len(), 1);
+    assert_eq!(body["annotations"][0]["note"], "first");
+    assert_eq!(body["annotations"][0]["updatedAt"], 10);
 
     let (_, body) = sync(
         &server,
@@ -521,7 +526,13 @@ fn books_upload_download_list_are_isolated_and_tombstoned() {
     );
     assert_eq!(status, 200);
     let (_, body) = call("GET", &server.url("/api/v1/books"), Some(&alice), None);
-    assert!(body["books"][0]["deletedAt"].is_i64());
+    let deleted_at = body["books"][0]["deletedAt"]
+        .as_i64()
+        .expect("book tombstone timestamp");
+    assert!(
+        deleted_at > 1_000_000_000_000,
+        "book tombstones are millisecond timestamps, got {deleted_at}"
+    );
     let response = ureq::get(&server.url(&format!("/api/v1/books/{hash}")))
         .set("Authorization", &format!("Bearer {alice}"))
         .call();
@@ -608,7 +619,7 @@ fn bookmarks_collections_and_memberships_round_trip() {
     assert!(body["collections"].as_array().unwrap().is_empty());
     assert!(body["collectionBooks"].as_array().unwrap().is_empty());
 
-    // Older writes are ignored; newer writes win and are echoed in the pull.
+    // Older writes are ignored and the stored rows are echoed back instead.
     let (_, body) = sync_ext(
         &server,
         &token,
@@ -629,9 +640,14 @@ fn bookmarks_collections_and_memberships_round_trip() {
         }]),
     );
     assert_eq!(body["cursor"], cursor);
-    assert!(body["bookmarks"].as_array().unwrap().is_empty());
-    assert!(body["collections"].as_array().unwrap().is_empty());
-    assert!(body["collectionBooks"].as_array().unwrap().is_empty());
+    assert_eq!(body["bookmarks"].as_array().unwrap().len(), 1);
+    assert_eq!(body["bookmarks"][0]["label"], "Chapter 1");
+    assert_eq!(body["collections"].as_array().unwrap().len(), 1);
+    assert_eq!(body["collections"][0]["name"], "Space");
+    assert_eq!(body["collections"][0]["updatedAt"], 11);
+    assert_eq!(body["collectionBooks"].as_array().unwrap().len(), 1);
+    assert_eq!(body["collectionBooks"][0]["deletedAt"], Value::Null);
+    assert_eq!(body["collectionBooks"][0]["updatedAt"], 12);
 
     let (_, body) = sync_ext(
         &server,
@@ -871,4 +887,161 @@ fn new_sync_rows_are_validated_and_capped() {
         json!([]),
     );
     assert_eq!(status, 400, "{body}");
+}
+
+#[test]
+fn strict_newer_wins_and_rejected_pushes_echo_stored_rows() {
+    let server = TestServer::new();
+    let token = register(&server, "alice", "secret123");
+
+    // Device A's rows at t=200.
+    let (status, body) = sync_ext(
+        &server,
+        &token,
+        0,
+        json!([{ "hash": "book-a", "locator": "a", "percent": 0.8, "updatedAt": 200 }]),
+        json!([{
+            "id": "ann-1", "hash": "book-a", "locator": "{}", "quote": "q", "note": "A note",
+            "createdAt": 200, "updatedAt": 200
+        }]),
+        json!([{
+            "id": "bm-1", "hash": "book-a", "locator": "{}", "label": "A mark",
+            "createdAt": 200, "updatedAt": 200
+        }]),
+        json!([{ "id": "c1", "name": "A shelf", "createdAt": 200, "updatedAt": 200 }]),
+        json!([{
+            "collectionId": "c1", "hash": "book-a", "createdAt": 200, "updatedAt": 200
+        }]),
+    );
+    assert_eq!(status, 200, "{body}");
+    let cursor = body["cursor"].as_i64().unwrap();
+    assert_eq!(cursor, 5);
+
+    // Device B pushes older rows (t=100) and equal-timestamp differing rows (t=200):
+    // all are rejected and every stored row is echoed back.
+    for stale_at in [100, 200] {
+        let (status, body) = sync_ext(
+            &server,
+            &token,
+            0,
+            json!([{ "hash": "book-a", "locator": "b", "percent": 0.2, "updatedAt": stale_at }]),
+            json!([{
+                "id": "ann-1", "hash": "book-a", "locator": "{}", "quote": "q", "note": "B note",
+                "createdAt": 200, "updatedAt": stale_at
+            }]),
+            json!([{
+                "id": "bm-1", "hash": "book-a", "locator": "{}", "label": "B mark",
+                "createdAt": 200, "updatedAt": stale_at
+            }]),
+            json!([{ "id": "c1", "name": "B shelf", "createdAt": 200, "updatedAt": stale_at }]),
+            json!([{
+                "collectionId": "c1", "hash": "book-a", "createdAt": 200, "updatedAt": stale_at,
+                "deletedAt": stale_at
+            }]),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["cursor"], cursor,
+            "rejected rows do not advance the cursor"
+        );
+        assert_eq!(body["progress"].as_array().unwrap().len(), 1);
+        assert_eq!(body["progress"][0]["locator"], "a");
+        assert_eq!(body["progress"][0]["updatedAt"], 200);
+        assert_eq!(body["annotations"].as_array().unwrap().len(), 1);
+        assert_eq!(body["annotations"][0]["note"], "A note");
+        assert_eq!(body["bookmarks"].as_array().unwrap().len(), 1);
+        assert_eq!(body["bookmarks"][0]["label"], "A mark");
+        assert_eq!(body["collections"].as_array().unwrap().len(), 1);
+        assert_eq!(body["collections"][0]["name"], "A shelf");
+        assert_eq!(body["collectionBooks"].as_array().unwrap().len(), 1);
+        assert_eq!(body["collectionBooks"][0]["deletedAt"], Value::Null);
+        assert_eq!(body["collectionBooks"][0]["updatedAt"], 200);
+    }
+
+    // A cursor already past the rows still gets them echoed on rejection.
+    let (_, body) = sync_ext(
+        &server,
+        &token,
+        cursor,
+        json!([{ "hash": "book-a", "locator": "stale", "percent": 0.1, "updatedAt": 150 }]),
+        json!([]),
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    assert_eq!(body["cursor"], cursor);
+    assert_eq!(body["progress"].as_array().unwrap().len(), 1);
+    assert_eq!(body["progress"][0]["locator"], "a");
+
+    // A newer tombstone wins; a non-tombstone must be strictly newer to resurrect it.
+    let annotation_tombstone = json!([{
+        "id": "ann-1", "hash": "book-a", "locator": "{}", "quote": "q", "note": "A note",
+        "createdAt": 200, "updatedAt": 300, "deletedAt": 300
+    }]);
+    let (_, body) = sync_ext(
+        &server,
+        &token,
+        cursor,
+        json!([]),
+        annotation_tombstone.clone(),
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    let cursor = body["cursor"].as_i64().unwrap();
+    assert_eq!(cursor, 6);
+    assert_eq!(body["annotations"][0]["deletedAt"], 300);
+
+    let stale_resurrect = json!([{
+        "id": "ann-1", "hash": "book-a", "locator": "{}", "quote": "q", "note": "B back",
+        "createdAt": 200, "updatedAt": 250
+    }]);
+    let (_, body) = sync_ext(
+        &server,
+        &token,
+        cursor,
+        json!([]),
+        stale_resurrect,
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    assert_eq!(body["cursor"], cursor);
+    assert_eq!(body["annotations"].as_array().unwrap().len(), 1);
+    assert_eq!(body["annotations"][0]["deletedAt"], 300);
+    assert_eq!(body["annotations"][0]["note"], "A note");
+
+    let newer_resurrect = json!([{
+        "id": "ann-1", "hash": "book-a", "locator": "{}", "quote": "q", "note": "B back",
+        "createdAt": 200, "updatedAt": 400
+    }]);
+    let (_, body) = sync_ext(
+        &server,
+        &token,
+        cursor,
+        json!([]),
+        newer_resurrect,
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    assert_eq!(body["cursor"], 7);
+    assert_eq!(body["annotations"][0]["deletedAt"], Value::Null);
+    assert_eq!(body["annotations"][0]["note"], "B back");
+
+    // Rejected pushes left the stored rows untouched.
+    let (_, body) = sync_ext(
+        &server,
+        &token,
+        9999,
+        json!([]),
+        json!([]),
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    assert_eq!(body["progress"][0]["locator"], "a");
+    assert_eq!(body["bookmarks"][0]["label"], "A mark");
+    assert_eq!(body["collections"][0]["name"], "A shelf");
+    assert_eq!(body["collectionBooks"][0]["deletedAt"], Value::Null);
 }

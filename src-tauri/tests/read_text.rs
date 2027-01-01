@@ -214,3 +214,36 @@ fn saving_text_rejects_pdfs_and_content_collisions() {
     assert_eq!(fs::read_to_string(library.join("a.md")).unwrap(), "alpha");
     assert!(save_book_text(&db, &b.hash, "gamma").unwrap() != b.hash);
 }
+
+#[test]
+fn reading_a_cloud_book_before_download_gives_a_friendly_error() {
+    let dir = temp();
+    let db = dir.path().join("library.db");
+    let md_hash = blake3::hash(b"# cloud notes\n").to_hex().to_string();
+    let pdf_hash = blake3::hash(b"%PDF-cloud").to_hex().to_string();
+    {
+        let mut store = LibraryStore::open(&db).unwrap();
+        assert!(store.add_cloud_book(&md_hash, "markdown", 14, 1).unwrap());
+        assert!(store.add_cloud_book(&pdf_hash, "pdf", 11, 2).unwrap());
+    }
+
+    for (hash, read) in [
+        (
+            &md_hash,
+            read_book_text(&db, &md_hash) as Result<String, String>,
+        ),
+        (
+            &pdf_hash,
+            read_book_bytes(&db, &pdf_hash).map(|_| String::new()),
+        ),
+    ] {
+        let error = read.expect_err("cloud rows have no readable file");
+        assert_eq!(error, "This book is not downloaded yet.", "{hash}");
+    }
+    assert!(
+        save_book_text(&db, &md_hash, "# edited")
+            .unwrap_err()
+            .contains("not downloaded yet")
+    );
+    assert_eq!(list_library(&db).unwrap().len(), 2);
+}

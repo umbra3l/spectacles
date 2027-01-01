@@ -2,14 +2,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use spectacles_lib::import::{import_files, list_library, save_book_text};
+use spectacles_lib::import::{import_files, list_library, read_book_text, save_book_text};
+use spectacles_lib::library::BookFormat;
 use spectacles_lib::store::LibraryStore;
 use spectacles_lib::sync;
 use spectacles_sync::{Config, start};
 use tempfile::TempDir;
 
 struct TestServer {
-    _dir: TempDir,
+    dir: TempDir,
     url: String,
 }
 
@@ -20,7 +21,15 @@ impl TestServer {
         config.port = 0;
         let running = start(config).unwrap();
         let url = format!("http://{}", running.addr);
-        Self { _dir: dir, url }
+        Self { dir, url }
+    }
+
+    fn stored_book(&self, user_id: i64, hash: &str) -> PathBuf {
+        self.dir
+            .path()
+            .join("books")
+            .join(user_id.to_string())
+            .join(hash)
     }
 }
 
@@ -45,10 +54,10 @@ fn book_store(dir: &TempDir) -> PathBuf {
     dir.path().join("app-books")
 }
 
-fn now_unix() -> i64 {
+fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
+        .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or(0)
 }
 
@@ -303,9 +312,10 @@ fn accounts_are_isolated_on_the_same_server() {
 }
 
 #[test]
-fn empty_library_downloads_books_and_pulls_progress_and_annotations() {
+fn empty_library_lists_cloud_books_and_downloads_them_on_demand() {
     let server = TestServer::new();
-    let (dir_laptop, db_laptop, hash) = device(b"# Notes\nshared book\n");
+    let book_bytes = b"# Notes\nshared book\n";
+    let (dir_laptop, db_laptop, hash) = device(book_bytes);
     sync::register(&db_laptop, &server.url, "alice", "secret123").unwrap();
     {
         let mut store = LibraryStore::open(&db_laptop).unwrap();
@@ -319,36 +329,129 @@ fn empty_library_downloads_books_and_pulls_progress_and_annotations() {
     let summary = sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
     assert_eq!(summary.books_uploaded, 1);
 
-    // A fresh phone with no library signs in and syncs: the book is downloaded
-    // automatically, then progress and annotations are pulled for it.
+    // A fresh phone with no library signs in and syncs: the book is listed as a
+    // cloud row without downloading its file, and its progress/annotations are pulled.
+    let phone_dir = tempfile::tempdir().unwrap();
+    let db_phone = phone_dir.path().join("library.db");
+    let phone_books = book_store(&phone_dir);
+
+    // Before sign-in, downloading gives a readable error.
+    let not_signed_in = sync::download_remote_book(&db_phone, &phone_books, &hash).unwrap_err();
+    assert!(
+        not_signed_in.contains("Set up sync in Settings before downloading books."),
+        "{not_signed_in}"
+    );
+
+    sync::login(&db_phone, &server.url, "alice", "secret123").unwrap();
+    let summary = sync::sync_now(&db_phone, &phone_books).unwrap();
+    assert_eq!(summary.pushed, 0);
+    assert_eq!(summary.pulled, 2);
+    assert_eq!(summary.books_downloaded, 0, "sync never downloads files");
+    assert_eq!(summary.books_listed, 1);
+    assert_eq!(summary.pending, 0);
+
+    let phone_books_list = list_library(&db_phone).unwrap();
+    assert_eq!(phone_books_list.len(), 1);
+    let cloud = &phone_books_list[0];
+    assert_eq!(cloud.hash, hash);
+    assert!(!cloud.downloaded);
+    assert_eq!(cloud.path, "", "cloud rows have no local file");
+    assert_eq!(cloud.format, BookFormat::Markdown);
+    assert_eq!(cloud.size, book_bytes.len() as u64);
+    {
+        let store = LibraryStore::open(&db_phone).unwrap();
+        assert!((store.get_progress(&hash).unwrap().unwrap().percent - 0.6).abs() < 1e-9);
+        assert_eq!(store.list_annotations(&hash).unwrap().len(), 1);
+    }
+    let not_downloaded = read_book_text(&db_phone, &hash).unwrap_err();
+    assert!(
+        not_downloaded.contains("not downloaded yet"),
+        "{not_downloaded}"
+    );
+    assert!(
+        !phone_books.exists() || fs::read_dir(&phone_books).unwrap().next().is_none(),
+        "cloud listing creates no files"
+    );
+
+    // Syncing again neither re-lists the cloud row nor uploads anything for it.
+    let summary = sync::sync_now(&db_phone, &phone_books).unwrap();
+    assert_eq!(summary.books_listed, 0);
+    assert_eq!(summary.books_uploaded, 0);
+    assert_eq!(summary.pending, 0);
+
+    // Unknown hashes on the server are reported as gone.
+    let missing = sync::download_remote_book(&db_phone, &phone_books, &"a".repeat(64)).unwrap_err();
+    assert_eq!(missing, "Book is no longer available on the server.");
+
+    // Manual download fetches the file into books_dir and marks the row downloaded.
+    let book = sync::download_remote_book(&db_phone, &phone_books, &hash).unwrap();
+    assert_eq!(book.hash, hash);
+    assert!(book.downloaded);
+    let downloaded_path = PathBuf::from(&book.path);
+    assert!(downloaded_path.is_file(), "downloaded book file exists");
+    assert!(downloaded_path.starts_with(&phone_books));
+    assert_eq!(
+        downloaded_path.file_name().unwrap().to_string_lossy(),
+        "notes.md"
+    );
+    assert_eq!(fs::read(&downloaded_path).unwrap(), book_bytes);
+    assert_eq!(book.size, book_bytes.len() as u64);
+    let listed = list_library(&db_phone).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].downloaded);
+    assert_eq!(listed[0].path, book.path);
+    assert_eq!(
+        read_book_text(&db_phone, &hash).unwrap(),
+        "# Notes\nshared book\n"
+    );
+    assert_eq!(
+        LibraryStore::open(&db_phone)
+            .unwrap()
+            .list_annotations(&hash)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // The downloaded copy matches the server's, so a later sync uploads nothing.
+    let summary = sync::sync_now(&db_phone, &phone_books).unwrap();
+    assert_eq!(summary.books_uploaded, 0);
+    assert_eq!(summary.books_listed, 0);
+    assert_eq!(summary.books_downloaded, 0);
+    assert_eq!(summary.pending, 0);
+}
+
+#[test]
+fn download_rejects_a_file_that_fails_hash_verification() {
+    let server = TestServer::new();
+    let (dir_laptop, db_laptop, hash) = device(b"# Notes\nverified bytes\n");
+    sync::register(&db_laptop, &server.url, "alice", "secret123").unwrap();
+    sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+
     let phone_dir = tempfile::tempdir().unwrap();
     let db_phone = phone_dir.path().join("library.db");
     let phone_books = book_store(&phone_dir);
     sync::login(&db_phone, &server.url, "alice", "secret123").unwrap();
     let summary = sync::sync_now(&db_phone, &phone_books).unwrap();
-    assert_eq!(summary.pushed, 0);
-    assert_eq!(summary.pulled, 2);
-    assert_eq!(summary.books_downloaded, 1);
-    assert_eq!(summary.pending, 0);
+    assert_eq!(summary.books_listed, 1);
 
-    let phone_books_list = list_library(&db_phone).unwrap();
-    assert_eq!(phone_books_list.len(), 1);
-    assert_eq!(phone_books_list[0].hash, hash);
-    let downloaded_path = PathBuf::from(&phone_books_list[0].path);
-    assert!(downloaded_path.is_file(), "downloaded book file exists");
-    assert_eq!(
-        downloaded_path.file_name().unwrap().to_string_lossy(),
-        "notes.md"
-    );
-    assert_eq!(
-        fs::read(&downloaded_path).unwrap(),
-        b"# Notes\nshared book\n"
-    );
+    // Corrupt the stored copy on the server, keeping its length (alice is user 1).
+    let mut tampered = b"# Notes\nverified bytes\n".to_vec();
+    tampered[0] = b'!';
+    fs::write(server.stored_book(1, &hash), &tampered).unwrap();
+    let error = sync::download_remote_book(&db_phone, &phone_books, &hash).unwrap_err();
+    assert!(error.contains("checksum"), "{error}");
+
     let store = LibraryStore::open(&db_phone).unwrap();
-    assert!((store.get_progress(&hash).unwrap().unwrap().percent - 0.6).abs() < 1e-9);
-    assert_eq!(store.list_annotations(&hash).unwrap().len(), 1);
+    let book = store.get_book(&hash).unwrap().unwrap();
+    assert!(!book.downloaded);
+    assert_eq!(book.path, "");
+    assert_eq!(store.pending_sync_count().unwrap(), 0);
+    assert!(
+        !phone_books.exists() || fs::read_dir(&phone_books).unwrap().next().is_none(),
+        "failed downloads leave no files behind"
+    );
 }
-
 #[test]
 fn progress_for_a_book_the_device_does_not_have_is_skipped_without_fk_error() {
     let server = TestServer::new();
@@ -376,6 +479,7 @@ fn progress_for_a_book_the_device_does_not_have_is_skipped_without_fk_error() {
     let summary = sync::sync_now(&db_phone, &book_store(&phone_dir)).unwrap();
     assert_eq!(summary.pulled, 2);
     assert_eq!(summary.books_downloaded, 0);
+    assert_eq!(summary.books_listed, 0, "the server has no book to list");
     let store = LibraryStore::open(&db_phone).unwrap();
     assert!(store.list_progress().unwrap().is_empty());
     assert_eq!(store.list_annotations(&hash).unwrap().len(), 1);
@@ -397,7 +501,7 @@ fn removing_a_book_propagates_as_a_tombstone_and_does_not_reupload() {
     sync::sync_now(&db_phone, &book_store(&dir_phone)).unwrap();
 
     // Phone removes the book; the deletion syncs to the server and laptop.
-    let removed_at = now_unix() + 10;
+    let removed_at = now_unix_ms() + 10;
     assert!(
         LibraryStore::open(&db_phone)
             .unwrap()
@@ -460,28 +564,38 @@ fn editing_a_markdown_book_replaces_the_old_hash_on_other_devices() {
 
     let summary = sync::sync_now(&db_phone, &book_store(&dir_phone)).unwrap();
     assert_eq!(summary.books_removed, 1);
-    assert_eq!(summary.books_downloaded, 1);
+    assert_eq!(summary.books_downloaded, 0);
+    assert_eq!(summary.books_listed, 1, "new hash listed as a cloud row");
     assert_eq!(summary.pending, 0);
 
     let books = list_library(&db_phone).unwrap();
     assert_eq!(books.len(), 1, "old hash removed, new hash present");
     assert_eq!(books[0].hash, new_hash);
-    assert_eq!(fs::read_to_string(&books[0].path).unwrap(), edited);
-    let store = LibraryStore::open(&db_phone).unwrap();
-    assert!(store.get_book(&old_hash).unwrap().is_none());
-    assert!(store.get_progress(&old_hash).unwrap().is_none());
-    let progress = store
-        .get_progress(&new_hash)
-        .unwrap()
-        .expect("progress moved to the new hash");
-    assert!((progress.percent - 0.4).abs() < 1e-9);
-    assert_eq!(progress.locator, r#"{"kind":"scroll","ratio":0.4}"#);
-    assert!(store.list_annotations(&old_hash).unwrap().is_empty());
-    let annotations = store.list_annotations(&new_hash).unwrap();
-    assert_eq!(annotations.len(), 1);
-    assert_eq!(annotations[0].quote, "original text");
-    assert_eq!(annotations[0].note, "laptop note");
-    assert_eq!(store.pending_sync_count().unwrap(), 0);
+    assert!(!books[0].downloaded);
+    assert_eq!(books[0].path, "");
+    {
+        let store = LibraryStore::open(&db_phone).unwrap();
+        assert!(store.get_book(&old_hash).unwrap().is_none());
+        assert!(store.get_progress(&old_hash).unwrap().is_none());
+        let progress = store
+            .get_progress(&new_hash)
+            .unwrap()
+            .expect("progress moved to the new hash");
+        assert!((progress.percent - 0.4).abs() < 1e-9);
+        assert_eq!(progress.locator, r#"{"kind":"scroll","ratio":0.4}"#);
+        assert!(store.list_annotations(&old_hash).unwrap().is_empty());
+        let annotations = store.list_annotations(&new_hash).unwrap();
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].quote, "original text");
+        assert_eq!(annotations[0].note, "laptop note");
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+    }
+
+    let downloaded =
+        sync::download_remote_book(&db_phone, &book_store(&dir_phone), &new_hash).unwrap();
+    assert!(downloaded.downloaded);
+    assert_eq!(fs::read_to_string(&downloaded.path).unwrap(), edited);
+    assert_eq!(read_book_text(&db_phone, &new_hash).unwrap(), edited);
 }
 
 #[test]
@@ -501,10 +615,10 @@ fn rekeying_to_a_previously_removed_hash_resurrects_it_on_sync() {
     );
     LibraryStore::open(&db_seed)
         .unwrap()
-        .remove_book(&edited_hash, now_unix())
+        .remove_book(&edited_hash, now_unix_ms())
         .unwrap();
     sync::sync_now(&db_seed, &book_store(&dir_seed)).unwrap();
-    let seeded_at = now_unix();
+    let seeded_at = now_unix_ms();
 
     let original = "# Notes\noriginal text\n";
     let (dir_laptop, db_laptop, old_hash) = device(original.as_bytes());
@@ -542,9 +656,9 @@ fn rekeying_to_a_previously_removed_hash_resurrects_it_on_sync() {
     assert_eq!(summary.pulled, 2);
     assert_eq!(list_library(&db_phone).unwrap()[0].hash, old_hash);
 
-    // Re-key after the tombstone's second so the edited book counts as newly added.
-    while now_unix() <= seeded_at {
-        std::thread::sleep(Duration::from_millis(50));
+    // Re-key after the tombstone's millisecond so the edited book counts as newly added.
+    while now_unix_ms() <= seeded_at {
+        std::thread::sleep(Duration::from_millis(1));
     }
     let new_hash = save_book_text(&db_laptop, &old_hash, edited).unwrap();
     assert_eq!(new_hash, edited_hash);
@@ -562,12 +676,16 @@ fn rekeying_to_a_previously_removed_hash_resurrects_it_on_sync() {
 
     let summary = sync::sync_now(&db_phone, &book_store(&dir_phone)).unwrap();
     assert_eq!(summary.books_removed, 1);
-    assert_eq!(summary.books_downloaded, 1);
+    assert_eq!(summary.books_downloaded, 0);
+    assert_eq!(summary.books_listed, 1);
     assert_eq!(summary.pending, 0);
     let books = list_library(&db_phone).unwrap();
     assert_eq!(books.len(), 1);
     assert_eq!(books[0].hash, new_hash);
-    assert_eq!(fs::read_to_string(&books[0].path).unwrap(), edited);
+    assert!(!books[0].downloaded);
+    let downloaded =
+        sync::download_remote_book(&db_phone, &book_store(&dir_phone), &new_hash).unwrap();
+    assert_eq!(fs::read_to_string(&downloaded.path).unwrap(), edited);
     let store = LibraryStore::open(&db_phone).unwrap();
     assert!(store.get_book(&old_hash).unwrap().is_none());
     assert_eq!(
@@ -582,4 +700,156 @@ fn rekeying_to_a_previously_removed_hash_resurrects_it_on_sync() {
         store.list_annotations(&new_hash).unwrap()[0].note,
         "laptop note"
     );
+}
+
+#[test]
+fn cloud_row_is_removed_by_a_remote_tombstone_without_creating_a_local_one() {
+    let server = TestServer::new();
+    let (dir_laptop, db_laptop, hash) = device(b"# Notes\nremoved while cloud\n");
+    sync::register(&db_laptop, &server.url, "alice", "secret123").unwrap();
+    sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+
+    let phone_dir = tempfile::tempdir().unwrap();
+    let db_phone = phone_dir.path().join("library.db");
+    let phone_books = book_store(&phone_dir);
+    sync::login(&db_phone, &server.url, "alice", "secret123").unwrap();
+    let summary = sync::sync_now(&db_phone, &phone_books).unwrap();
+    assert_eq!(summary.books_listed, 1);
+    assert!(!list_library(&db_phone).unwrap()[0].downloaded);
+
+    // The laptop removes its copy and pushes the tombstone.
+    assert!(
+        LibraryStore::open(&db_laptop)
+            .unwrap()
+            .remove_book(&hash, now_unix_ms())
+            .unwrap()
+    );
+    sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+
+    // The phone drops its cloud row without queueing a local tombstone.
+    let summary = sync::sync_now(&db_phone, &phone_books).unwrap();
+    assert_eq!(summary.books_removed, 1);
+    assert_eq!(summary.books_listed, 0);
+    assert_eq!(summary.pending, 0);
+    assert!(list_library(&db_phone).unwrap().is_empty());
+    let summary = sync::sync_now(&db_phone, &phone_books).unwrap();
+    assert_eq!(summary.books_removed, 0);
+    assert_eq!(summary.books_listed, 0);
+    assert!(list_library(&db_phone).unwrap().is_empty());
+}
+
+#[test]
+fn older_offline_edits_lose_to_the_last_used_device_when_syncing_later() {
+    let server = TestServer::new();
+    let (dir_laptop, db_laptop, hash) = device(b"# Notes\nlast write wins\n");
+    let (dir_phone, db_phone, _) = device(b"# Notes\nlast write wins\n");
+
+    let now = now_unix_ms();
+    let (t0, t1, t2) = (now - 120_000, now - 60_000, now - 1_000);
+    let (bookmark_id, collection_id) = {
+        let mut store = LibraryStore::open(&db_laptop).unwrap();
+        store.save_progress(&hash, "initial", 0.1, t0).unwrap();
+        store
+            .add_annotation(&hash, "{}", "quote", "initial", t0)
+            .unwrap();
+        let bookmark = store.add_bookmark(&hash, "{}", "Saved", t0).unwrap();
+        let collection = store.create_collection("Shared", None, t0).unwrap();
+        store
+            .add_book_to_collection(&collection.id, &hash, t0)
+            .unwrap();
+        (bookmark.id, collection.id)
+    };
+    sync::register(&db_laptop, &server.url, "alice", "secret123").unwrap();
+    let summary = sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+    assert_eq!(summary.pushed, 5);
+    assert_eq!(summary.books_uploaded, 1);
+
+    sync::login(&db_phone, &server.url, "alice", "secret123").unwrap();
+    let summary = sync::sync_now(&db_phone, &book_store(&dir_phone)).unwrap();
+    assert_eq!(summary.pulled, 5);
+    assert_eq!(summary.pending, 0);
+    let annotation_id = LibraryStore::open(&db_phone)
+        .unwrap()
+        .list_annotations(&hash)
+        .unwrap()[0]
+        .id
+        .clone();
+
+    // The phone edits everything offline at t1 (earlier than the laptop's t2).
+    {
+        let mut store = LibraryStore::open(&db_phone).unwrap();
+        store.save_progress(&hash, "phone", 0.2, t1).unwrap();
+        store
+            .update_annotation(&annotation_id, "phone", t1)
+            .unwrap();
+        assert!(store.delete_bookmark(&bookmark_id, t1).unwrap());
+        assert!(
+            store
+                .rename_collection(&collection_id, "Phone", t1)
+                .unwrap()
+        );
+        assert!(
+            store
+                .remove_book_from_collection(&collection_id, &hash, t1)
+                .unwrap()
+        );
+        assert_eq!(store.pending_sync_count().unwrap(), 5);
+    }
+    // Meanwhile the laptop makes its later edits at t2 and syncs first.
+    {
+        let mut store = LibraryStore::open(&db_laptop).unwrap();
+        store.save_progress(&hash, "laptop", 0.9, t2).unwrap();
+        store
+            .update_annotation(&annotation_id, "laptop", t2)
+            .unwrap();
+        assert!(store.delete_bookmark(&bookmark_id, t2).unwrap());
+        assert!(
+            store
+                .rename_collection(&collection_id, "Laptop", t2)
+                .unwrap()
+        );
+        // Re-saving a live membership is a no-op, so toggle it to make it newer.
+        assert!(
+            store
+                .remove_book_from_collection(&collection_id, &hash, t2)
+                .unwrap()
+        );
+        store
+            .add_book_to_collection(&collection_id, &hash, t2 + 1)
+            .unwrap();
+    }
+    let summary = sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+    assert_eq!(summary.pushed, 5);
+    assert_eq!(summary.pending, 0);
+
+    // The phone syncs afterwards: its older pushes are rejected, the server's newer
+    // rows come back, and nothing stays pending.
+    let summary = sync::sync_now(&db_phone, &book_store(&dir_phone)).unwrap();
+    assert_eq!(summary.pushed, 5);
+    assert_eq!(summary.pulled, 5);
+    assert_eq!(summary.pending, 0);
+    {
+        let store = LibraryStore::open(&db_phone).unwrap();
+        let progress = store.get_progress(&hash).unwrap().unwrap();
+        assert_eq!(progress.locator, "laptop");
+        assert!((progress.percent - 0.9).abs() < 1e-9);
+        assert_eq!(store.list_annotations(&hash).unwrap()[0].note, "laptop");
+        assert!(store.list_bookmarks(&hash).unwrap().is_empty());
+        assert_eq!(store.list_collections().unwrap()[0].name, "Laptop");
+        let memberships = store.list_collection_books().unwrap();
+        assert_eq!(memberships.len(), 1, "laptop re-added the membership last");
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+    }
+
+    // The laptop is unchanged and has nothing more to push.
+    let summary = sync::sync_now(&db_laptop, &book_store(&dir_laptop)).unwrap();
+    assert_eq!(summary.pushed, 0);
+    assert_eq!(summary.pulled, 0);
+    assert_eq!(summary.pending, 0);
+    let store = LibraryStore::open(&db_laptop).unwrap();
+    assert_eq!(
+        store.get_progress(&hash).unwrap().unwrap().locator,
+        "laptop"
+    );
+    assert_eq!(store.list_collections().unwrap()[0].name, "Laptop");
 }
