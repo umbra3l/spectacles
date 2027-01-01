@@ -65,6 +65,20 @@ jobs:
           export ANDROID_NDK_HOME="$NDK_HOME"
           cargo ndk -t arm64-v8a -o ../../native/android/app/src/main/jniLibs build --release
 
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.29.0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Bundle EPUB web reader into app assets
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec vite build --config native/reader-web/vite.config.ts
+
       - uses: gradle/actions/setup-gradle@v6
 
       - name: Build release APK (test-signed)

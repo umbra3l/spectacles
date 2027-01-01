@@ -40,13 +40,14 @@ import com.umbra3l.spectacles.nativeapp.ui.theme.StillwaterType
 fun ReaderScreen(book: Book, core: CoreHolder, onBack: () -> Unit) {
     when (book.format) {
         "pdf" -> PdfReaderScreen(book = book, core = core, onBack = onBack)
+        "epub" -> EpubReaderScreen(book = book, core = core, onBack = onBack)
         "markdown" -> TextReaderScreen(book = book, core = core, markdown = true, onBack = onBack)
         "txt" -> TextReaderScreen(book = book, core = core, markdown = false, onBack = onBack)
         else -> ComingSoonReaderScreen(book = book, onBack = onBack)
     }
 }
 
-/** EPUB (and unknown formats) wait for the next native pass. */
+/** Unknown formats wait for a later native pass. */
 @Composable
 private fun ComingSoonReaderScreen(book: Book, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
@@ -92,11 +93,7 @@ private fun ComingSoonReaderScreen(book: Book, onBack: () -> Unit) {
             )
             Spacer(Modifier.height(16.dp))
             Text(
-                text = if (book.format == "epub") {
-                    "EPUB reading is coming in the next native pass."
-                } else {
-                    "This format isn't supported in the native reader yet."
-                },
+                text = "This format isn't supported in the native reader yet.",
                 style = StillwaterType.body,
                 color = colors.ink2,
                 textAlign = TextAlign.Center,
