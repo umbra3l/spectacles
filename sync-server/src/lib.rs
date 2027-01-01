@@ -39,6 +39,8 @@ const MAX_SYNC_ROWS: usize = 5_000;
 const MAX_LOCATOR_BYTES: usize = 10_000;
 const MAX_QUOTE_BYTES: usize = 4_000;
 const MAX_NOTE_BYTES: usize = 20_000;
+const MAX_LABEL_BYTES: usize = 500;
+const MAX_COLLECTION_NAME_CHARS: usize = 200;
 const MAX_BOOK_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BOOK_NAME_BYTES: usize = 240;
 const AUTH_WINDOW: Duration = Duration::from_secs(300);
@@ -114,6 +116,42 @@ pub struct SyncAnnotationRow {
     pub deleted_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBookmarkRow {
+    pub id: String,
+    pub hash: String,
+    pub locator: String,
+    pub label: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCollectionRow {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCollectionBookRow {
+    pub collection_id: String,
+    pub hash: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SyncRequest {
@@ -123,6 +161,12 @@ struct SyncRequest {
     progress: Vec<SyncProgressRow>,
     #[serde(default)]
     annotations: Vec<SyncAnnotationRow>,
+    #[serde(default)]
+    bookmarks: Vec<SyncBookmarkRow>,
+    #[serde(default)]
+    collections: Vec<SyncCollectionRow>,
+    #[serde(default)]
+    collection_books: Vec<SyncCollectionBookRow>,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,6 +175,9 @@ struct SyncResponseBody {
     cursor: i64,
     progress: Vec<SyncProgressRow>,
     annotations: Vec<SyncAnnotationRow>,
+    bookmarks: Vec<SyncBookmarkRow>,
+    collections: Vec<SyncCollectionRow>,
+    collection_books: Vec<SyncCollectionBookRow>,
 }
 
 /// Bind and start serving. Returns once the listener is ready.
@@ -431,7 +478,12 @@ async fn handle_sync(State(state): State<AppState>, headers: HeaderMap, body: By
     if body.cursor < 0 {
         return api_error(StatusCode::BAD_REQUEST, "cursor must not be negative");
     }
-    if body.progress.len() > MAX_SYNC_ROWS || body.annotations.len() > MAX_SYNC_ROWS {
+    let total_rows = body.progress.len()
+        + body.annotations.len()
+        + body.bookmarks.len()
+        + body.collections.len()
+        + body.collection_books.len();
+    if total_rows > MAX_SYNC_ROWS {
         return api_error(StatusCode::BAD_REQUEST, "too many rows in one sync request");
     }
     for row in &body.progress {
@@ -441,6 +493,21 @@ async fn handle_sync(State(state): State<AppState>, headers: HeaderMap, body: By
     }
     for row in &body.annotations {
         if let Err(message) = validate_annotation_row(row) {
+            return api_error(StatusCode::BAD_REQUEST, message);
+        }
+    }
+    for row in &body.bookmarks {
+        if let Err(message) = validate_bookmark_row(row) {
+            return api_error(StatusCode::BAD_REQUEST, message);
+        }
+    }
+    for row in &body.collections {
+        if let Err(message) = validate_collection_row(row) {
+            return api_error(StatusCode::BAD_REQUEST, message);
+        }
+    }
+    for row in &body.collection_books {
+        if let Err(message) = validate_collection_book_row(row) {
             return api_error(StatusCode::BAD_REQUEST, message);
         }
     }
@@ -861,6 +928,111 @@ fn apply_sync(
         }
     }
 
+    for row in &body.bookmarks {
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT updated_at FROM bookmarks WHERE user_id = ?1 AND id = ?2",
+                params![user_id, row.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_none_or(|updated_at| row.updated_at >= updated_at) {
+            tx.execute(
+                "INSERT INTO bookmarks
+                     (user_id, id, hash, locator, label, created_at, updated_at, deleted_at, server_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(user_id, id) DO UPDATE SET
+                     hash = excluded.hash,
+                     locator = excluded.locator,
+                     label = excluded.label,
+                     created_at = excluded.created_at,
+                     updated_at = excluded.updated_at,
+                     deleted_at = excluded.deleted_at,
+                     server_seq = excluded.server_seq",
+                params![
+                    user_id,
+                    row.id,
+                    row.hash,
+                    row.locator,
+                    row.label,
+                    row.created_at,
+                    row.updated_at,
+                    row.deleted_at,
+                    next_seq
+                ],
+            )?;
+            next_seq += 1;
+        }
+    }
+
+    for row in &body.collections {
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT updated_at FROM collections WHERE user_id = ?1 AND id = ?2",
+                params![user_id, row.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_none_or(|updated_at| row.updated_at >= updated_at) {
+            tx.execute(
+                "INSERT INTO collections
+                     (user_id, id, name, parent_id, created_at, updated_at, deleted_at, server_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(user_id, id) DO UPDATE SET
+                     name = excluded.name,
+                     parent_id = excluded.parent_id,
+                     created_at = excluded.created_at,
+                     updated_at = excluded.updated_at,
+                     deleted_at = excluded.deleted_at,
+                     server_seq = excluded.server_seq",
+                params![
+                    user_id,
+                    row.id,
+                    row.name,
+                    row.parent_id,
+                    row.created_at,
+                    row.updated_at,
+                    row.deleted_at,
+                    next_seq
+                ],
+            )?;
+            next_seq += 1;
+        }
+    }
+
+    for row in &body.collection_books {
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT updated_at FROM collection_books
+                 WHERE user_id = ?1 AND collection_id = ?2 AND hash = ?3",
+                params![user_id, row.collection_id, row.hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_none_or(|updated_at| row.updated_at >= updated_at) {
+            tx.execute(
+                "INSERT INTO collection_books
+                     (user_id, collection_id, hash, created_at, updated_at, deleted_at, server_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(user_id, collection_id, hash) DO UPDATE SET
+                     created_at = excluded.created_at,
+                     updated_at = excluded.updated_at,
+                     deleted_at = excluded.deleted_at,
+                     server_seq = excluded.server_seq",
+                params![
+                    user_id,
+                    row.collection_id,
+                    row.hash,
+                    row.created_at,
+                    row.updated_at,
+                    row.deleted_at,
+                    next_seq
+                ],
+            )?;
+            next_seq += 1;
+        }
+    }
+
     tx.execute(
         "UPDATE user_sync SET next_seq = ?1 WHERE user_id = ?2",
         params![next_seq, user_id],
@@ -918,11 +1090,80 @@ fn apply_sync(
         out
     };
 
+    let bookmarks = {
+        let mut statement = tx.prepare(
+            "SELECT id, hash, locator, label, created_at, updated_at, deleted_at
+             FROM bookmarks WHERE user_id = ?1 AND server_seq > ?2 ORDER BY server_seq ASC",
+        )?;
+        let rows = statement.query_map(params![user_id, since], |row| {
+            Ok(SyncBookmarkRow {
+                id: row.get(0)?,
+                hash: row.get(1)?,
+                locator: row.get(2)?,
+                label: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+                deleted_at: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
+    let collections = {
+        let mut statement = tx.prepare(
+            "SELECT id, name, parent_id, created_at, updated_at, deleted_at
+             FROM collections WHERE user_id = ?1 AND server_seq > ?2 ORDER BY server_seq ASC",
+        )?;
+        let rows = statement.query_map(params![user_id, since], |row| {
+            Ok(SyncCollectionRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                parent_id: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+                deleted_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
+    let collection_books = {
+        let mut statement = tx.prepare(
+            "SELECT collection_id, hash, created_at, updated_at, deleted_at
+             FROM collection_books WHERE user_id = ?1 AND server_seq > ?2 ORDER BY server_seq ASC",
+        )?;
+        let rows = statement.query_map(params![user_id, since], |row| {
+            Ok(SyncCollectionBookRow {
+                collection_id: row.get(0)?,
+                hash: row.get(1)?,
+                created_at: row.get(2)?,
+                updated_at: row.get(3)?,
+                deleted_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
     tx.commit()?;
     Ok(SyncResponseBody {
         cursor: last_seq,
         progress,
         annotations,
+        bookmarks,
+        collections,
+        collection_books,
     })
 }
 
@@ -1046,6 +1287,62 @@ fn validate_annotation_row(row: &SyncAnnotationRow) -> Result<(), &'static str> 
     Ok(())
 }
 
+fn validate_bookmark_row(row: &SyncBookmarkRow) -> Result<(), &'static str> {
+    if row.id.is_empty() || row.id.len() > 64 {
+        return Err("invalid bookmark id");
+    }
+    if row.hash.is_empty() || row.hash.len() > 128 {
+        return Err("invalid book hash");
+    }
+    if row.locator.is_empty() || row.locator.len() > MAX_LOCATOR_BYTES {
+        return Err("invalid bookmark locator");
+    }
+    if row.label.len() > MAX_LABEL_BYTES {
+        return Err("bookmark label is too long");
+    }
+    if row.created_at < 0 || row.updated_at < 0 || row.deleted_at.is_some_and(|v| v < 0) {
+        return Err("timestamps must not be negative");
+    }
+    Ok(())
+}
+
+fn validate_collection_row(row: &SyncCollectionRow) -> Result<(), &'static str> {
+    if row.id.is_empty() || row.id.len() > 64 {
+        return Err("invalid collection id");
+    }
+    let name = row.name.trim();
+    if name.is_empty() {
+        return Err("invalid collection name");
+    }
+    if name.chars().count() > MAX_COLLECTION_NAME_CHARS {
+        return Err("collection name is too long");
+    }
+    if row
+        .parent_id
+        .as_deref()
+        .is_some_and(|parent| parent.is_empty() || parent.len() > 64 || parent == row.id.as_str())
+    {
+        return Err("invalid parent collection id");
+    }
+    if row.created_at < 0 || row.updated_at < 0 || row.deleted_at.is_some_and(|v| v < 0) {
+        return Err("timestamps must not be negative");
+    }
+    Ok(())
+}
+
+fn validate_collection_book_row(row: &SyncCollectionBookRow) -> Result<(), &'static str> {
+    if row.collection_id.is_empty() || row.collection_id.len() > 64 {
+        return Err("invalid collection id");
+    }
+    if row.hash.is_empty() || row.hash.len() > 128 {
+        return Err("invalid book hash");
+    }
+    if row.created_at < 0 || row.updated_at < 0 || row.deleted_at.is_some_and(|v| v < 0) {
+        return Err("timestamps must not be negative");
+    }
+    Ok(())
+}
+
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::AUTHORIZATION)?
@@ -1142,6 +1439,42 @@ fn init_db(path: &Path) -> Result<(), String> {
          );
          CREATE INDEX IF NOT EXISTS sync_progress_seq ON progress (user_id, server_seq);
          CREATE INDEX IF NOT EXISTS sync_annotations_seq ON annotations (user_id, server_seq);
+         CREATE TABLE IF NOT EXISTS bookmarks (
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             id TEXT NOT NULL,
+             hash TEXT NOT NULL,
+             locator TEXT NOT NULL,
+             label TEXT NOT NULL DEFAULT '',
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL,
+             deleted_at INTEGER,
+             server_seq INTEGER NOT NULL,
+             PRIMARY KEY (user_id, id)
+         );
+         CREATE TABLE IF NOT EXISTS collections (
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             id TEXT NOT NULL,
+             name TEXT NOT NULL,
+             parent_id TEXT,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL,
+             deleted_at INTEGER,
+             server_seq INTEGER NOT NULL,
+             PRIMARY KEY (user_id, id)
+         );
+         CREATE TABLE IF NOT EXISTS collection_books (
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             collection_id TEXT NOT NULL,
+             hash TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL,
+             deleted_at INTEGER,
+             server_seq INTEGER NOT NULL,
+             PRIMARY KEY (user_id, collection_id, hash)
+         );
+         CREATE INDEX IF NOT EXISTS sync_bookmarks_seq ON bookmarks (user_id, server_seq);
+         CREATE INDEX IF NOT EXISTS sync_collections_seq ON collections (user_id, server_seq);
+         CREATE INDEX IF NOT EXISTS sync_collection_books_seq ON collection_books (user_id, server_seq);
          CREATE TABLE IF NOT EXISTS books (
              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
              hash TEXT NOT NULL,

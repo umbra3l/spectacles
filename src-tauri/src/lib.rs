@@ -190,6 +190,92 @@ async fn delete_annotation(state: State<'_, AppState>, id: String) -> Result<boo
 }
 
 #[tauri::command]
+async fn list_bookmarks(
+    state: State<'_, AppState>,
+    hash: String,
+) -> Result<Vec<store::Bookmark>, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::list_bookmarks(&db_path, &hash)).await
+}
+
+#[tauri::command]
+async fn add_bookmark(
+    state: State<'_, AppState>,
+    hash: String,
+    locator: String,
+    label: String,
+) -> Result<store::Bookmark, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::add_bookmark(&db_path, &hash, &locator, &label)).await
+}
+
+#[tauri::command]
+async fn delete_bookmark(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::delete_bookmark(&db_path, &id)).await
+}
+
+#[tauri::command]
+async fn list_collections(state: State<'_, AppState>) -> Result<Vec<store::Collection>, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::list_collections(&db_path)).await
+}
+
+#[tauri::command]
+async fn list_collection_books(
+    state: State<'_, AppState>,
+) -> Result<Vec<store::CollectionBook>, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::list_collection_books(&db_path)).await
+}
+
+#[tauri::command]
+async fn create_collection(
+    state: State<'_, AppState>,
+    name: String,
+    parent_id: Option<String>,
+) -> Result<store::Collection, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::create_collection(&db_path, &name, parent_id)).await
+}
+
+#[tauri::command]
+async fn rename_collection(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<bool, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::rename_collection(&db_path, &id, &name)).await
+}
+
+#[tauri::command]
+async fn delete_collection(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::delete_collection(&db_path, &id)).await
+}
+
+#[tauri::command]
+async fn add_book_to_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+    hash: String,
+) -> Result<(), String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::add_book_to_collection(&db_path, &collection_id, &hash)).await
+}
+
+#[tauri::command]
+async fn remove_book_from_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+    hash: String,
+) -> Result<bool, String> {
+    let db_path = state.db_path.clone();
+    run_blocking(move || import::remove_book_from_collection(&db_path, &collection_id, &hash)).await
+}
+
+#[tauri::command]
 async fn sync_status(state: State<'_, AppState>) -> Result<sync::SyncInfo, String> {
     let db_path = state.db_path.clone();
     run_blocking(move || sync::status(&db_path)).await
@@ -304,6 +390,16 @@ pub fn run() {
             add_annotation,
             update_annotation,
             delete_annotation,
+            list_bookmarks,
+            add_bookmark,
+            delete_bookmark,
+            list_collections,
+            list_collection_books,
+            create_collection,
+            rename_collection,
+            delete_collection,
+            add_book_to_collection,
+            remove_book_from_collection,
             sync_status,
             sync_register,
             sync_login,

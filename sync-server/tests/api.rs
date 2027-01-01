@@ -74,11 +74,41 @@ fn sync(
     progress: Value,
     annotations: Value,
 ) -> (u16, Value) {
+    sync_ext(
+        server,
+        token,
+        cursor,
+        progress,
+        annotations,
+        json!([]),
+        json!([]),
+        json!([]),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_ext(
+    server: &TestServer,
+    token: &str,
+    cursor: i64,
+    progress: Value,
+    annotations: Value,
+    bookmarks: Value,
+    collections: Value,
+    collection_books: Value,
+) -> (u16, Value) {
     call(
         "POST",
         &server.url("/api/v1/sync"),
         Some(token),
-        Some(json!({ "cursor": cursor, "progress": progress, "annotations": annotations })),
+        Some(json!({
+            "cursor": cursor,
+            "progress": progress,
+            "annotations": annotations,
+            "bookmarks": bookmarks,
+            "collections": collections,
+            "collectionBooks": collection_books,
+        })),
     )
 }
 
@@ -513,4 +543,332 @@ fn books_upload_download_list_are_isolated_and_tombstoned() {
     assert_eq!(status, 400);
     let (status, _) = put_book(&server, &alice, &hash, "", "epub", bytes);
     assert_eq!(status, 400);
+}
+
+#[test]
+fn bookmarks_collections_and_memberships_round_trip() {
+    let server = TestServer::new();
+    let token = register(&server, "alice", "secret123");
+
+    let bookmark = json!([{
+        "id": "bookmark-1",
+        "hash": "book-a",
+        "locator": "{\"kind\":\"epub\",\"cfi\":\"x\"}",
+        "label": "Chapter 1",
+        "createdAt": 10,
+        "updatedAt": 10
+    }]);
+    let collections = json!([
+        { "id": "folder-1", "name": "Fiction", "createdAt": 10, "updatedAt": 10 },
+        {
+            "id": "folder-2", "name": "Space", "parentId": "folder-1",
+            "createdAt": 11, "updatedAt": 11
+        }
+    ]);
+    let collection_books = json!([{
+        "collectionId": "folder-2",
+        "hash": "book-a",
+        "createdAt": 12,
+        "updatedAt": 12
+    }]);
+
+    let (status, body) = sync_ext(
+        &server,
+        &token,
+        0,
+        json!([]),
+        json!([]),
+        bookmark.clone(),
+        collections.clone(),
+        collection_books.clone(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let cursor = body["cursor"].as_i64().unwrap();
+    assert_eq!(cursor, 4);
+    assert_eq!(body["bookmarks"][0]["label"], "Chapter 1");
+    assert_eq!(body["bookmarks"][0]["deletedAt"], Value::Null);
+    assert_eq!(body["collections"].as_array().unwrap().len(), 2);
+    assert_eq!(body["collections"][1]["parentId"], "folder-1");
+    assert_eq!(body["collectionBooks"][0]["collectionId"], "folder-2");
+    assert_eq!(body["collectionBooks"][0]["hash"], "book-a");
+
+    // Nothing new since the cursor.
+    let (_, body) = sync_ext(
+        &server,
+        &token,
+        cursor,
+        json!([]),
+        json!([]),
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    assert_eq!(body["cursor"], cursor);
+    assert!(body["bookmarks"].as_array().unwrap().is_empty());
+    assert!(body["collections"].as_array().unwrap().is_empty());
+    assert!(body["collectionBooks"].as_array().unwrap().is_empty());
+
+    // Older writes are ignored; newer writes win and are echoed in the pull.
+    let (_, body) = sync_ext(
+        &server,
+        &token,
+        cursor,
+        json!([]),
+        json!([]),
+        json!([{
+            "id": "bookmark-1", "hash": "book-a", "locator": "{}", "label": "stale",
+            "createdAt": 10, "updatedAt": 5
+        }]),
+        json!([{
+            "id": "folder-2", "name": "Stale", "parentId": "folder-1",
+            "createdAt": 11, "updatedAt": 5
+        }]),
+        json!([{
+            "collectionId": "folder-2", "hash": "book-a",
+            "createdAt": 12, "updatedAt": 5, "deletedAt": 5
+        }]),
+    );
+    assert_eq!(body["cursor"], cursor);
+    assert!(body["bookmarks"].as_array().unwrap().is_empty());
+    assert!(body["collections"].as_array().unwrap().is_empty());
+    assert!(body["collectionBooks"].as_array().unwrap().is_empty());
+
+    let (_, body) = sync_ext(
+        &server,
+        &token,
+        cursor,
+        json!([]),
+        json!([]),
+        json!([{
+            "id": "bookmark-1", "hash": "book-a", "locator": "{}", "label": "Edited",
+            "createdAt": 10, "updatedAt": 20
+        }]),
+        json!([{
+            "id": "folder-2", "name": "Renamed", "parentId": "folder-1",
+            "createdAt": 11, "updatedAt": 20
+        }]),
+        json!([{
+            "collectionId": "folder-2", "hash": "book-a",
+            "createdAt": 12, "updatedAt": 20
+        }]),
+    );
+    let cursor2 = body["cursor"].as_i64().unwrap();
+    assert_eq!(cursor2, 7);
+    assert_eq!(body["bookmarks"][0]["label"], "Edited");
+    assert_eq!(body["collections"][0]["name"], "Renamed");
+    assert_eq!(body["collectionBooks"][0]["deletedAt"], Value::Null);
+
+    // Tombstones propagate for all three tables.
+    let (_, body) = sync_ext(
+        &server,
+        &token,
+        cursor2,
+        json!([]),
+        json!([]),
+        json!([{
+            "id": "bookmark-1", "hash": "book-a", "locator": "{}", "label": "Edited",
+            "createdAt": 10, "updatedAt": 30, "deletedAt": 30
+        }]),
+        json!([{
+            "id": "folder-2", "name": "Renamed", "parentId": "folder-1",
+            "createdAt": 11, "updatedAt": 30, "deletedAt": 30
+        }]),
+        json!([{
+            "collectionId": "folder-2", "hash": "book-a",
+            "createdAt": 12, "updatedAt": 30, "deletedAt": 30
+        }]),
+    );
+    assert_eq!(body["cursor"], 10);
+    assert_eq!(body["bookmarks"][0]["deletedAt"], 30);
+    assert_eq!(body["collections"][0]["deletedAt"], 30);
+    assert_eq!(body["collectionBooks"][0]["deletedAt"], 30);
+
+    // A cursor ahead of the server re-pulls everything.
+    let (_, body) = sync_ext(
+        &server,
+        &token,
+        9999,
+        json!([]),
+        json!([]),
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    assert_eq!(body["cursor"], 10);
+    assert_eq!(body["bookmarks"].as_array().unwrap().len(), 1);
+    assert_eq!(body["collections"].as_array().unwrap().len(), 2);
+    assert_eq!(body["collectionBooks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn new_sync_tables_are_isolated_per_account() {
+    let server = TestServer::new();
+    let alice = register(&server, "alice", "secret123");
+    let bob = register(&server, "bob", "secret123");
+    let bookmarks = json!([{
+        "id": "same-id", "hash": "shared-book", "locator": "{}", "label": "alice label",
+        "createdAt": 10, "updatedAt": 10
+    }]);
+    let collections = json!([{
+        "id": "same-collection", "name": "Alice shelf", "createdAt": 10, "updatedAt": 10
+    }]);
+    let collection_books = json!([{
+        "collectionId": "same-collection", "hash": "shared-book",
+        "createdAt": 10, "updatedAt": 10
+    }]);
+    let (status, _) = sync_ext(
+        &server,
+        &alice,
+        0,
+        json!([]),
+        json!([]),
+        bookmarks,
+        collections,
+        collection_books,
+    );
+    assert_eq!(status, 200);
+
+    let (status, body) = sync_ext(
+        &server,
+        &bob,
+        0,
+        json!([]),
+        json!([]),
+        json!([{
+            "id": "same-id", "hash": "shared-book", "locator": "{}", "label": "bob label",
+            "createdAt": 11, "updatedAt": 11
+        }]),
+        json!([{
+            "id": "same-collection", "name": "Bob shelf", "createdAt": 11, "updatedAt": 11
+        }]),
+        json!([{
+            "collectionId": "same-collection", "hash": "shared-book",
+            "createdAt": 11, "updatedAt": 11
+        }]),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["bookmarks"][0]["label"], "bob label");
+    assert_eq!(body["collections"][0]["name"], "Bob shelf");
+
+    let (_, alice_view) = sync_ext(
+        &server,
+        &alice,
+        0,
+        json!([]),
+        json!([]),
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    assert_eq!(alice_view["bookmarks"][0]["label"], "alice label");
+    assert_eq!(alice_view["collections"][0]["name"], "Alice shelf");
+
+    let (_, bob_view) = sync_ext(
+        &server,
+        &bob,
+        0,
+        json!([]),
+        json!([]),
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    assert_eq!(bob_view["bookmarks"][0]["label"], "bob label");
+    assert_eq!(bob_view["collections"][0]["name"], "Bob shelf");
+}
+
+#[test]
+fn new_sync_rows_are_validated_and_capped() {
+    let server = TestServer::new();
+    let token = register(&server, "alice", "secret123");
+    let empty = json!([]);
+    let bad_cases = [
+        (
+            json!([{ "id": "", "hash": "book", "locator": "{}", "label": "", "createdAt": 1, "updatedAt": 1 }]),
+            empty.clone(),
+            empty.clone(),
+        ),
+        (
+            json!([{ "id": "b1", "hash": "book", "locator": "{}", "label": "x".repeat(501), "createdAt": 1, "updatedAt": 1 }]),
+            empty.clone(),
+            empty.clone(),
+        ),
+        (
+            json!([{ "id": "b1", "hash": "book", "locator": "{}", "label": "ok", "createdAt": -1, "updatedAt": 1 }]),
+            empty.clone(),
+            empty.clone(),
+        ),
+        (
+            empty.clone(),
+            json!([{ "id": "c1", "name": "   ", "createdAt": 1, "updatedAt": 1 }]),
+            empty.clone(),
+        ),
+        (
+            empty.clone(),
+            json!([{ "id": "c1", "name": "x".repeat(201), "createdAt": 1, "updatedAt": 1 }]),
+            empty.clone(),
+        ),
+        (
+            empty.clone(),
+            json!([{ "id": "c1", "name": "ok", "parentId": "c1", "createdAt": 1, "updatedAt": 1 }]),
+            empty.clone(),
+        ),
+        (
+            empty.clone(),
+            empty.clone(),
+            json!([{ "collectionId": "", "hash": "book", "createdAt": 1, "updatedAt": 1 }]),
+        ),
+    ];
+    for (bookmarks, collections, collection_books) in bad_cases {
+        let (status, body) = sync_ext(
+            &server,
+            &token,
+            0,
+            empty.clone(),
+            empty.clone(),
+            bookmarks,
+            collections,
+            collection_books,
+        );
+        assert_eq!(status, 400, "{body}");
+    }
+
+    // The row cap applies across all row types combined.
+    let many_bookmarks = Value::Array(
+        (0..3_001)
+            .map(|index| {
+                json!({
+                    "id": format!("b{index}"),
+                    "hash": "book",
+                    "locator": "{}",
+                    "label": "",
+                    "createdAt": 1,
+                    "updatedAt": 1
+                })
+            })
+            .collect(),
+    );
+    let two_thousand_progress_rows = Value::Array(
+        (0..2_000)
+            .map(|index| {
+                json!({
+                    "hash": format!("h{index}"),
+                    "locator": "{}",
+                    "percent": 0.5,
+                    "updatedAt": 1
+                })
+            })
+            .collect(),
+    );
+    let (status, body) = sync_ext(
+        &server,
+        &token,
+        0,
+        two_thousand_progress_rows,
+        json!([]),
+        many_bookmarks,
+        json!([]),
+        json!([]),
+    );
+    assert_eq!(status, 400, "{body}");
 }
