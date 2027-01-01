@@ -8,6 +8,7 @@ import {
   resolvePdfDestination,
   textColumnPage,
   textColumnStride,
+  tocNeighbors,
   type EpubTocItem,
   type PdfDestinationDocument,
 } from "./navigation";
@@ -231,5 +232,45 @@ describe("paged text column math", () => {
     expect(textColumnPage(stride * 20, 1, width, 10)).toBe(10);
     expect(textColumnPage(stride * 5, 10, width, 10)).toBe(10);
     expect(textColumnPage(Number.NaN, Number.NaN, width, 3)).toBe(1);
+  });
+});
+
+describe("tocNeighbors", () => {
+  const rows = flattenEpubToc([
+    { label: "One", href: "1.xhtml", id: 10 },
+    {
+      label: "Two",
+      href: "2.xhtml",
+      id: 20,
+      subitems: [{ label: "Two A", href: "2.xhtml#a", id: 21 }],
+    },
+    { label: "Three", href: "3.xhtml", id: 30 },
+  ]);
+
+  it("returns the surrounding rows in flat TOC order", () => {
+    const middle = tocNeighbors(rows, 21);
+    expect(middle.current?.label).toBe("Two A");
+    expect(middle.prev?.label).toBe("Two");
+    expect(middle.next?.label).toBe("Three");
+  });
+
+  it("clamps at the first and last rows", () => {
+    expect(tocNeighbors(rows, 10).prev).toBeNull();
+    expect(tocNeighbors(rows, 10).next?.label).toBe("Two");
+    expect(tocNeighbors(rows, 30).prev?.label).toBe("Two A");
+    expect(tocNeighbors(rows, 30).next).toBeNull();
+  });
+
+  it("falls back to the first row when no active entry is known", () => {
+    for (const active of [null, undefined, Number.NaN, 999]) {
+      const neighbors = tocNeighbors(rows, active);
+      expect(neighbors.current?.label).toBe("One");
+      expect(neighbors.prev).toBeNull();
+      expect(neighbors.next?.label).toBe("Two");
+    }
+  });
+
+  it("returns nulls for an empty TOC", () => {
+    expect(tocNeighbors([], 10)).toEqual({ current: null, prev: null, next: null });
   });
 });
