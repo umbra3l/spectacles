@@ -15,12 +15,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -29,6 +33,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -83,13 +90,18 @@ fun BookCard(
     book: Book,
     progress: Progress?,
     covers: CoverCache,
+    downloading: Boolean,
     onClick: () -> Unit,
+    onDownload: () -> Unit,
 ) {
     val colors = Stillwater.colors
-    val title = titleFromPath(book.path)
+    val title = bookTitle(book)
     val coverShape = RoundedCornerShape(10.dp)
-    val image = covers.get(book.hash)
-    LaunchedEffect(book.hash) { covers.load(book.hash) }
+    val cloudOnly = !book.downloaded
+    val image = if (cloudOnly) null else covers.get(book.hash)
+    if (!cloudOnly) {
+        LaunchedEffect(book.hash, book.downloaded) { covers.load(book.hash) }
+    }
 
     Column(
         modifier = Modifier
@@ -120,6 +132,16 @@ fun BookCard(
                 )
             } else {
                 FallbackCover(title = title, format = book.format)
+            }
+            if (cloudOnly) {
+                DownloadBadge(
+                    title = title,
+                    busy = downloading,
+                    onClick = onDownload,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp),
+                )
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -207,6 +229,40 @@ private fun coverTitleSize(title: String): TextUnit = when {
     title.length <= 44 -> 13.sp
     else -> 12.sp
 }
+
+@Composable
+private fun DownloadBadge(
+    title: String,
+    busy: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Stillwater.colors
+    Box(
+        modifier = modifier
+            .size(30.dp)
+            .clip(CircleShape)
+            .background(colors.raised.copy(alpha = 0.94f))
+            .clickable(enabled = !busy, role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                contentDescription = if (busy) "Downloading $title" else "Download $title"
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (busy) {
+            CircularProgressIndicator(
+                color = colors.accent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(14.dp),
+            )
+        } else {
+            DownloadGlyph(color = colors.accent, modifier = Modifier.size(16.dp))
+        }
+    }
+}
+
+fun bookTitle(book: Book): String =
+    titleFromPath(book.path).ifBlank { "Cloud book ${book.hash.take(8)}" }
 
 fun titleFromPath(path: String): String {
     val name = path.substringAfterLast('/').substringAfterLast('\\')
