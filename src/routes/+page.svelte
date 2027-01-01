@@ -145,6 +145,8 @@
   let sortMode = $state<SortMode>("newest");
   let selectedHash = $state<string | null>(null);
   let sheetBook = $state<LibraryBook | null>(null);
+  let bookMenu = $state<{ book: LibraryBook; x: number; y: number; touch: boolean } | null>(null);
+  let bookMenuEl = $state<HTMLDivElement | null>(null);
   let sidebarCollapsed = $state(false);
   let overviewCollapsed = $state(false);
   let view = $state<ViewMode>("gallery");
@@ -2009,15 +2011,20 @@
     confirmRemove = null;
   }
 
+  function openBookSheet(book: LibraryBook) {
+    confirmRemove = null;
+    sheetBook = book;
+    void tick().then(() => {
+      const read = document.querySelector<HTMLButtonElement>(".book-sheet .read-button");
+      (read ?? document.querySelector<HTMLButtonElement>(".book-sheet .icon-button"))?.focus();
+    });
+  }
+
   // Touch / phone-width: one tap opens the book-plate sheet. Desktop keeps select.
   function onBookTap(book: LibraryBook) {
+    if (performance.now() < suppressClickUntil) return;
     if (isTouchLayout()) {
-      confirmRemove = null;
-      sheetBook = book;
-      void tick().then(() => {
-        const read = document.querySelector<HTMLButtonElement>(".book-sheet .read-button");
-        (read ?? document.querySelector<HTMLButtonElement>(".book-sheet .icon-button"))?.focus();
-      });
+      openBookSheet(book);
     } else {
       selectBook(book.hash);
     }
@@ -2026,6 +2033,149 @@
   // Double-click reads on desktop only; on touch the sheet's Read button is the path.
   function onBookOpen(book: LibraryBook) {
     if (!isTouchLayout()) void openBook(book);
+  }
+
+  // ---------- In-app book menu (replaces the browser/WebView context menu) ----------
+
+  const LONG_PRESS_MS = 450;
+  const BOOK_MENU_W = 204;
+  const BOOK_MENU_H = 152;
+  const BOOK_MENU_MARGIN = 8;
+  let bookMenuReturnFocus: HTMLElement | null = null;
+  let lastPointerType = "mouse";
+  let suppressClickUntil = 0;
+  let pressTimer: ReturnType<typeof setTimeout> | undefined;
+  let pressBook: LibraryBook | null = null;
+  let pressOrigin = { x: 0, y: 0 };
+  let pressFired = false;
+
+  function openBookMenu(book: LibraryBook, x: number, y: number, touch: boolean) {
+    bookMenuReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (touch) {
+      bookMenu = { book, x: 0, y: 0, touch: true };
+    } else {
+      bookMenu = {
+        book,
+        x: Math.max(BOOK_MENU_MARGIN, Math.min(x, window.innerWidth - BOOK_MENU_W - BOOK_MENU_MARGIN)),
+        y: Math.max(BOOK_MENU_MARGIN, Math.min(y, window.innerHeight - BOOK_MENU_H - BOOK_MENU_MARGIN)),
+        touch: false,
+      };
+    }
+    void tick().then(() => {
+      if (bookMenu) bookMenuEl?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+    });
+  }
+
+  function closeBookMenu(restoreFocus = true) {
+    if (!bookMenu) return;
+    bookMenu = null;
+    const previous = bookMenuReturnFocus;
+    bookMenuReturnFocus = null;
+    if (restoreFocus && previous?.isConnected) void tick().then(() => previous.focus());
+  }
+
+  function onBookContextMenu(event: MouseEvent, book: LibraryBook) {
+    event.preventDefault();
+    if (lastPointerType !== "mouse") {
+      openBookMenu(book, 0, 0, true);
+      return;
+    }
+    let x = event.clientX;
+    let y = event.clientY;
+    // Keyboard-invoked context menu (Menu key / Shift+F10) has no pointer position.
+    if (x === 0 && y === 0 && event.currentTarget instanceof HTMLElement) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      x = rect.left + rect.width / 2;
+      y = rect.top + rect.height / 2;
+    }
+    openBookMenu(book, x, y, false);
+  }
+
+  function startBookPress(event: PointerEvent, book: LibraryBook) {
+    if (event.pointerType === "mouse" || !event.isPrimary) return;
+    cancelBookPress();
+    pressBook = book;
+    pressOrigin = { x: event.clientX, y: event.clientY };
+    pressTimer = setTimeout(() => {
+      pressTimer = undefined;
+      const target = pressBook;
+      pressBook = null;
+      if (!target) return;
+      pressFired = true;
+      suppressClickUntil = performance.now() + 900;
+      openBookMenu(target, 0, 0, true);
+    }, LONG_PRESS_MS);
+    // A scroll gesture means the finger is moving the page, not pressing a book.
+    window.addEventListener("scroll", cancelBookPress, { capture: true, once: true, passive: true });
+  }
+
+  function moveBookPress(event: PointerEvent) {
+    if (!pressTimer) return;
+    if (Math.hypot(event.clientX - pressOrigin.x, event.clientY - pressOrigin.y) > 10) cancelBookPress();
+  }
+
+  function endBookPress() {
+    if (pressFired) suppressClickUntil = performance.now() + 600;
+    cancelBookPress();
+  }
+
+  function cancelBookPress() {
+    if (pressTimer !== undefined) clearTimeout(pressTimer);
+    pressTimer = undefined;
+    pressBook = null;
+    pressFired = false;
+  }
+
+  function onBookMenuKeydown(event: KeyboardEvent) {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
+    const items = [...(bookMenuEl?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])];
+    if (items.length === 0) return;
+    event.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? items.length - 1
+          : event.key === "ArrowDown"
+            ? (current + 1) % items.length
+            : (current - 1 + items.length) % items.length;
+    items[next].focus();
+  }
+
+  function readFromBookMenu(book: LibraryBook) {
+    closeBookMenu(false);
+    void openBook(book);
+  }
+
+  function detailsFromBookMenu(book: LibraryBook) {
+    closeBookMenu(false);
+    openBookSheet(book);
+  }
+
+  function removeFromBookMenu(book: LibraryBook) {
+    closeBookMenu(false);
+    openBookSheet(book);
+    confirmRemove = book.hash;
+  }
+
+  // Suppress the native browser context menu on app chrome and covers. Editable fields keep
+  // the cut/copy/paste menu, and reading content keeps its native selection menu so
+  // long-press annotation selection works on Android.
+  function onContextMenu(event: MouseEvent) {
+    const target = event.target as Element | null;
+    if (target?.closest?.("input, textarea, select, [contenteditable], .prose, .textLayer")) return;
+    event.preventDefault();
+  }
+
+  function onWindowPointerDown(event: PointerEvent) {
+    lastPointerType = event.pointerType || "mouse";
+    if (!bookMenu) return;
+    const target = event.target as Element | null;
+    if (target?.closest?.(".book-menu")) return;
+    closeBookMenu(false);
+    // This press only dismissed the menu; don't also trigger the book underneath.
+    suppressClickUntil = performance.now() + 250;
   }
 
   function readFromSheet() {
@@ -2112,6 +2262,10 @@
 
   /** Dismiss the topmost transient layer. Returns false at the library root. */
   function handleBack(): boolean {
+    if (bookMenu) {
+      closeBookMenu();
+      return true;
+    }
     if (pendingSelection) {
       pendingSelection = null;
       clearSelectionEverywhere();
@@ -2342,6 +2496,8 @@
   onmousedown={onWindowMouseDown}
   onmouseup={scheduleSelectionProbe}
   onkeyup={scheduleSelectionProbe}
+  oncontextmenu={onContextMenu}
+  onpointerdown={onWindowPointerDown}
 />
 
 {#snippet icon(name: IconName, size = 20)}
@@ -2366,7 +2522,7 @@
   {#if canHavePreview(book.format) && preview === undefined}
     <span class="skeleton" aria-hidden="true"></span>
   {:else if preview}
-    <img src={preview} alt="" loading="lazy" decoding="async" />
+    <img src={preview} alt="" loading="lazy" decoding="async" draggable="false" />
   {:else}
     <span class="cover-fallback" data-format={book.format}>
       <span class="cover-fallback-title" style="font-size: {initialSize}">
@@ -3254,6 +3410,11 @@
                     title={book.path}
                     onclick={() => onBookTap(book)}
                     ondblclick={() => onBookOpen(book)}
+                    oncontextmenu={(event) => onBookContextMenu(event, book)}
+                    onpointerdown={(event) => startBookPress(event, book)}
+                    onpointermove={moveBookPress}
+                    onpointerup={endBookPress}
+                    onpointercancel={cancelBookPress}
                   >
                     <span class="tile-cover">
                       {@render coverContent(book, preview, "15px")}
@@ -3340,6 +3501,11 @@
                       title={book.path}
                       onclick={() => onBookTap(book)}
                       ondblclick={() => onBookOpen(book)}
+                      oncontextmenu={(event) => onBookContextMenu(event, book)}
+                      onpointerdown={(event) => startBookPress(event, book)}
+                      onpointermove={moveBookPress}
+                      onpointerup={endBookPress}
+                      onpointercancel={cancelBookPress}
                     >
                       <span class="tile-cover">
                         {@render coverContent(book, preview, "15px")}
@@ -3396,6 +3562,11 @@
                       title={book.path}
                       onclick={() => onBookTap(book)}
                       ondblclick={() => onBookOpen(book)}
+                      oncontextmenu={(event) => onBookContextMenu(event, book)}
+                      onpointerdown={(event) => startBookPress(event, book)}
+                      onpointermove={moveBookPress}
+                      onpointerup={endBookPress}
+                      onpointercancel={cancelBookPress}
                     >
                       <span class="row-title">{titleFromPath(book.path)}</span>
                       <span class="row-format">
@@ -3811,6 +3982,33 @@
   </div>
 {/if}
 
+{/if}
+
+{#if bookMenu}
+  {@const menuBook = bookMenu.book}
+  <div
+    class="book-menu"
+    class:touch={bookMenu.touch}
+    role="menu"
+    aria-label={`Actions for ${titleFromPath(menuBook.path)}`}
+    tabindex="-1"
+    bind:this={bookMenuEl}
+    style={bookMenu.touch ? undefined : `left: ${bookMenu.x}px; top: ${bookMenu.y}px`}
+    onkeydown={onBookMenuKeydown}
+  >
+    <button class="book-menu-item" role="menuitem" type="button" onclick={() => readFromBookMenu(menuBook)}>
+      {@render icon("play", 16)}
+      <span>Read</span>
+    </button>
+    <button class="book-menu-item" role="menuitem" type="button" onclick={() => detailsFromBookMenu(menuBook)}>
+      {@render icon("book", 16)}
+      <span>Book details</span>
+    </button>
+    <button class="book-menu-item danger" role="menuitem" type="button" onclick={() => removeFromBookMenu(menuBook)}>
+      {@render icon("trash", 16)}
+      <span>Remove from library</span>
+    </button>
+  </div>
 {/if}
 </div>
 
@@ -4821,6 +5019,10 @@
     height: 100%;
     object-fit: cover;
     animation: preview-in 240ms var(--ease-out);
+    -webkit-user-drag: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
   }
 
   @keyframes preview-in {
@@ -5472,6 +5674,90 @@
     color: var(--ink-3);
   }
 
+  .book-menu {
+    position: fixed;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 204px;
+    padding: 6px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-m);
+    background: var(--overlay);
+    box-shadow: var(--shadow-2);
+    animation: menu-in 120ms var(--ease-out);
+  }
+
+  .book-menu.touch {
+    left: 50%;
+    bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+    width: min(300px, calc(100vw - 32px));
+    transform: translateX(-50%);
+    box-shadow: var(--shadow-3);
+    animation: menu-sheet-in 180ms var(--ease-out);
+  }
+
+  @keyframes menu-in {
+    from {
+      opacity: 0;
+      transform: scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes menu-sheet-in {
+    from {
+      opacity: 0;
+      transform: translate(-50%, 12px);
+    }
+    to {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+  }
+
+  .book-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 42px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: var(--r-s);
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--f-ui);
+    font-size: 13px;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .book-menu-item :global(svg) {
+    flex: none;
+    color: var(--ink-2);
+  }
+
+  .book-menu-item:hover,
+  .book-menu-item:focus-visible {
+    background: var(--sunken);
+    outline: none;
+  }
+
+  .book-menu-item:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--focus);
+  }
+
+  .book-menu-item.danger,
+  .book-menu-item.danger :global(svg) {
+    color: var(--danger);
+  }
+
   .book-sheet-head {
     display: flex;
     align-items: flex-start;
@@ -5956,6 +6242,9 @@
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 6;
     line-clamp: 6;
+    -webkit-user-select: text;
+    user-select: text;
+    -webkit-touch-callout: default;
   }
 
   .note-input {
