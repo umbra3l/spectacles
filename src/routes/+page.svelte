@@ -34,6 +34,7 @@
   import {
     buildCollectionTree,
     collectionBookHashes,
+    collectionChildren,
     collectionDescendantIds,
     collectionPath,
     flattenCollectionTree,
@@ -67,6 +68,7 @@
   import {
     filterBooks,
     formatCounts,
+    isCloudOnly,
     sortBooks,
     sortContinueReading,
     type FormatFilter,
@@ -74,7 +76,7 @@
     type ReadingProgress,
     type SortMode,
   } from "$lib/library";
-  import { isInteractiveTarget, isTouchLayout } from "$lib/platform";
+  import { isInteractiveTarget, isNativeMenuTarget, isTouchLayout } from "$lib/platform";
   import { applyTheme, parseTheme, resolveTheme, THEME_KEY, type ThemeMode } from "$lib/theme";
 
   interface ImportSummary {
@@ -105,6 +107,7 @@
     pending: number;
     booksUploaded: number;
     booksDownloaded: number;
+    booksListed?: number;
     booksRemoved: number;
   }
 
@@ -152,7 +155,6 @@
     mode: "create" | "rename";
     id: string | null;
     parentId: string | null;
-    name: string;
     error: string | null;
     busy: boolean;
   }
@@ -180,6 +182,12 @@
   let bookMenuEl = $state<HTMLDivElement | null>(null);
   let highlightMenu = $state<{ annotation: Annotation; x: number; y: number; touch: boolean } | null>(null);
   let highlightMenuEl = $state<HTMLDivElement | null>(null);
+  let readerMenu = $state<{ x: number; y: number; touch: boolean; hasSelection: boolean } | null>(null);
+  let readerMenuEl = $state<HTMLDivElement | null>(null);
+  let readerNotice = $state<string | null>(null);
+  let readerNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+  let downloadingHashes = $state<Record<string, boolean>>({});
+  let downloadError = $state<{ hash: string; message: string } | null>(null);
   let sidebarCollapsed = $state(false);
   let overviewCollapsed = $state(false);
   let view = $state<ViewMode>("gallery");
@@ -193,6 +201,8 @@
   let collectionMenu = $state<{ collection: Collection; x: number; y: number } | null>(null);
   let collectionMenuEl = $state<HTMLDivElement | null>(null);
   let collectionDialog = $state<CollectionDialogState | null>(null);
+  // The folder-name field binds to its own reactive state instead of a `{@const}` snapshot.
+  let collectionDialogName = $state("");
   let collectionInputEl = $state<HTMLInputElement | null>(null);
   let deleteCollectionTarget = $state<Collection | null>(null);
   let deletingCollection = $state(false);
@@ -318,12 +328,17 @@
   }
 
   async function loadCollections() {
-    const [list, memberships] = await Promise.all([
-      invoke<Collection[]>("list_collections"),
-      invoke<CollectionBook[]>("list_collection_books"),
-    ]);
-    collections = list;
-    collectionBooks = memberships;
+    try {
+      const [list, memberships] = await Promise.all([
+        invoke<Collection[]>("list_collections"),
+        invoke<CollectionBook[]>("list_collection_books"),
+      ]);
+      collections = list;
+      collectionBooks = memberships;
+    } catch (cause) {
+      // Folders are an add-on: a failure here must not take the whole library down.
+      error = `Could not load collections: ${String(cause)}`;
+    }
   }
 
   async function reloadCollectionBooks() {
@@ -369,6 +384,7 @@
         `${count} ${count === 1 ? "book" : "books"} ${verb}`;
       if (summary.booksUploaded) parts.push(bookPart(summary.booksUploaded, "uploaded"));
       if (summary.booksDownloaded) parts.push(bookPart(summary.booksDownloaded, "downloaded"));
+      if (summary.booksListed) parts.push(`${summary.booksListed} available to download`);
       if (summary.booksRemoved) parts.push(`${summary.booksRemoved} removed`);
       if (summary.pending) parts.push(`${summary.pending} waiting`);
       syncMessage = `Synced${parts.length ? ` — ${parts.join(", ")}` : ""}.`;
@@ -406,6 +422,10 @@
 
   function onWindowFocus() {
     if (syncInfo?.configured && !syncInFlight && !syncOpen) void runSync(false);
+  }
+
+  function onWindowOnline() {
+    if (syncInfo?.configured && !syncInFlight && !syncOpen) scheduleSync(600);
   }
 
   async function openSync() {
@@ -481,6 +501,7 @@
     window.addEventListener("focus", onWindowFocus);
     window.addEventListener("pagehide", flushPendingSave);
     window.addEventListener("pointerup", onWindowPointerUp);
+    window.addEventListener("online", onWindowOnline);
     document.addEventListener("visibilitychange", onVisibilityChange);
     viewportWidth = window.innerWidth;
     const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
@@ -546,6 +567,7 @@
     window.removeEventListener("focus", onWindowFocus);
     window.removeEventListener("pagehide", flushPendingSave);
     window.removeEventListener("pointerup", onWindowPointerUp);
+    window.removeEventListener("online", onWindowOnline);
     document.removeEventListener("visibilitychange", onVisibilityChange);
     window
       .matchMedia("(prefers-color-scheme: dark)")
@@ -557,6 +579,8 @@
     clearTimeout(resizeTimer);
     clearTimeout(epubReloadTimer);
     clearTimeout(bookmarkErrorTimer);
+    clearTimeout(readerNoticeTimer);
+    cancelReaderPress();
     clearTimeout(syncDebounce);
     clearInterval(syncInterval);
     cancelAnimationFrame(scrollFrame);
@@ -838,6 +862,42 @@
     return end > start ? { start, end } : null;
   }
 
+  /** Text selection snapshot for Markdown/TXT prose; null when nothing is selected. */
+  function textSelectionSnapshot(kind: "text" = "text"): PendingSelection | null {
+    if (!reading || editing) return null;
+    if (reading.format !== "markdown" && reading.format !== "txt") return null;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+    const range = selection.getRangeAt(0);
+    const container = textContainerForRange(range);
+    if (!container) return null;
+    const rawQuote = selection.toString();
+    const offsets = rangeOffsetsIn(container, range);
+    if (!rawQuote.trim() || !offsets) return null;
+    const fullText = container.textContent ?? "";
+    const total = fullText.length || 1;
+    const percent = Math.min(1, Math.max(0, offsets.start / total));
+    const box = range.getBoundingClientRect();
+    const x = Math.min(window.innerWidth - 84, Math.max(84, box.left + box.width / 2));
+    let y = box.top - 28;
+    if (y < 30) y = box.bottom + 28;
+    y = Math.min(window.innerHeight - 26, Math.max(26, y));
+    return {
+      kind,
+      quote: clipAnnotationQuote(rawQuote),
+      locator: JSON.stringify({
+        kind: "text",
+        start: offsets.start,
+        end: offsets.end,
+        percent,
+        prefix: fullText.slice(Math.max(0, offsets.start - 32), offsets.start),
+        suffix: fullText.slice(offsets.end, offsets.end + 32),
+      }),
+      x,
+      y,
+    };
+  }
+
   function scheduleSelectionProbe() {
     cancelAnimationFrame(selectionFrame);
     selectionFrame = requestAnimationFrame(() => {
@@ -846,53 +906,11 @@
         return;
       }
       if (reading.format === "pdf") {
-        probePdfSelection();
+        pendingSelection = pdfSelectionSnapshot();
         return;
       }
       if (reading.format === "epub") return;
-      if (reading.format !== "markdown" && reading.format !== "txt") {
-        pendingSelection = null;
-        return;
-      }
-      const selection = window.getSelection();
-      if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
-        pendingSelection = null;
-        return;
-      }
-      const range = selection.getRangeAt(0);
-      const container = textContainerForRange(range);
-      if (!container) {
-        pendingSelection = null;
-        return;
-      }
-      const rawQuote = selection.toString();
-      const offsets = rangeOffsetsIn(container, range);
-      if (!rawQuote.trim() || !offsets) {
-        pendingSelection = null;
-        return;
-      }
-      const fullText = container.textContent ?? "";
-      const total = fullText.length || 1;
-      const percent = Math.min(1, Math.max(0, offsets.start / total));
-      const box = range.getBoundingClientRect();
-      const x = Math.min(window.innerWidth - 84, Math.max(84, box.left + box.width / 2));
-      let y = box.top - 28;
-      if (y < 30) y = box.bottom + 28;
-      y = Math.min(window.innerHeight - 26, Math.max(26, y));
-      pendingSelection = {
-        kind: "text",
-        quote: clipAnnotationQuote(rawQuote),
-        locator: JSON.stringify({
-          kind: "text",
-          start: offsets.start,
-          end: offsets.end,
-          percent,
-          prefix: fullText.slice(Math.max(0, offsets.start - 32), offsets.start),
-          suffix: fullText.slice(offsets.end, offsets.end + 32),
-        }),
-        x,
-        y,
-      };
+      pendingSelection = textSelectionSnapshot();
     });
   }
 
@@ -900,18 +918,14 @@
     return Math.round(value * 10_000) / 10_000;
   }
 
-  function probePdfSelection() {
+  /** PDF text-layer selection snapshot; null when nothing usable is selected. */
+  function pdfSelectionSnapshot(): PendingSelection | null {
+    if (!reading || editing) return null;
     const selection = window.getSelection();
-    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
-      pendingSelection = null;
-      return;
-    }
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
     const range = selection.getRangeAt(0);
     const textLayer = selectionOwner(range.startContainer)?.closest<HTMLElement>(".textLayer");
-    if (!textLayer || !textLayer.contains(range.endContainer)) {
-      pendingSelection = null;
-      return;
-    }
+    if (!textLayer || !textLayer.contains(range.endContainer)) return null;
     const host = textLayer.closest<HTMLElement>("[data-pdf-page]");
     const page = host ? Number(host.dataset.pdfPage) : Number.NaN;
     const rawQuote = selection.toString();
@@ -924,8 +938,7 @@
       box.width <= 0 ||
       box.height <= 0
     ) {
-      pendingSelection = null;
-      return;
+      return null;
     }
     const rects: Array<{ x: number; y: number; w: number; h: number }> = [];
     for (const rect of Array.from(range.getClientRects())) {
@@ -944,16 +957,13 @@
       rects.push({ x: round4(x), y: round4(y), w: round4(w), h: round4(h) });
       if (rects.length >= 200) break;
     }
-    if (rects.length === 0) {
-      pendingSelection = null;
-      return;
-    }
+    if (rects.length === 0) return null;
     const rangeBox = range.getBoundingClientRect();
     const x = Math.min(window.innerWidth - 84, Math.max(84, rangeBox.left + rangeBox.width / 2));
     let y = rangeBox.top - 28;
     if (y < 30) y = rangeBox.bottom + 28;
     y = Math.min(window.innerHeight - 26, Math.max(26, y));
-    pendingSelection = {
+    return {
       kind: "pdf",
       quote: clipAnnotationQuote(rawQuote),
       locator: JSON.stringify({
@@ -977,33 +987,30 @@
   function onWindowMouseDown(event: MouseEvent) {
     if (!pendingSelection || reading?.format !== "epub") return;
     const target = event.target as Element | null;
-    if (target?.closest?.(".selection-toolbar")) return;
+    // Menu and toolbar presses act on the pending selection; keep it alive for the click.
+    if (target?.closest?.(".selection-toolbar, .reader-menu, .highlight-menu, .book-menu")) return;
     pendingSelection = null;
   }
 
-  function probeEpubSelection(view: FoliateView, doc: Document, index: number, hash: string) {
-    if (reading?.hash !== hash || reading.format !== "epub" || editing) return;
+  /** EPUB iframe selection snapshot (parent-viewport coordinates); null when empty. */
+  function epubSelectionSnapshot(
+    view: FoliateView,
+    doc: Document,
+    index: number,
+  ): PendingSelection | null {
+    if (!reading || reading.format !== "epub" || editing) return null;
     const selection = doc.getSelection();
-    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
-      if (pendingSelection?.kind === "epub") pendingSelection = null;
-      return;
-    }
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
     const range = selection.getRangeAt(0);
     const rawQuote = selection.toString();
-    if (!rawQuote.trim()) {
-      if (pendingSelection?.kind === "epub") pendingSelection = null;
-      return;
-    }
+    if (!rawQuote.trim()) return null;
     let cfi = "";
     try {
       cfi = view.getCFI?.(index, range) ?? "";
     } catch {
       cfi = "";
     }
-    if (!cfi) {
-      pendingSelection = null;
-      return;
-    }
+    if (!cfi) return null;
     const frameRect = doc.defaultView?.frameElement?.getBoundingClientRect();
     const readerRect = readerEl?.getBoundingClientRect();
     const offsetLeft = frameRect?.left ?? readerRect?.left ?? 0;
@@ -1016,13 +1023,20 @@
     let y = offsetTop + rangeRect.top - 28;
     if (y < 30) y = offsetTop + rangeRect.bottom + 28;
     y = Math.min(window.innerHeight - 26, Math.max(26, y));
-    pendingSelection = {
+    return {
       kind: "epub",
       quote: clipAnnotationQuote(rawQuote),
       locator: JSON.stringify({ kind: "epub", cfi, fraction: readPercent }),
       x,
       y,
     };
+  }
+
+  function probeEpubSelection(view: FoliateView, doc: Document, index: number, hash: string) {
+    if (reading?.hash !== hash || reading.format !== "epub" || editing) return;
+    const next = epubSelectionSnapshot(view, doc, index);
+    if (next) pendingSelection = next;
+    else if (pendingSelection?.kind === "epub") pendingSelection = null;
   }
 
   function attachEpubSelection(view: FoliateView, doc: Document, index: number, hash: string) {
@@ -1332,7 +1346,11 @@
   }
 
   function onVisibilityChange() {
-    if (document.hidden) flushPendingSave();
+    if (document.hidden) {
+      flushPendingSave();
+      return;
+    }
+    if (syncInfo?.configured && !syncInFlight && !syncOpen) void runSync(false);
   }
 
   function currentLocator(): string {
@@ -1817,7 +1835,7 @@
       const detail = (event as CustomEvent).detail as { doc?: Document; index?: number };
       if (detail?.doc && typeof detail.index === "number") {
         attachEpubSelection(view, detail.doc, detail.index, hash);
-        attachEpubGestures(view, detail.doc);
+        attachEpubGestures(view, detail.doc, detail.index, hash);
       }
       scheduleEpubAnnotationSync();
     });
@@ -2010,6 +2028,13 @@
   function onStagePointerDown(event: PointerEvent) {
     const stage = event.currentTarget as HTMLElement;
     beginHighlightTap(event, () => window.getSelection(), resolveStageHighlight);
+    const pressX = event.clientX;
+    const pressY = event.clientY;
+    const pressTarget = event.target;
+    scheduleReaderPress(event, () => {
+      if (!reading || reading.format === "epub") return;
+      openReaderContext(pressX, pressY, true, pressTarget);
+    });
     onGestureDown(event, {
       rect: () => stage.getBoundingClientRect(),
       selection: () => window.getSelection(),
@@ -2017,7 +2042,12 @@
     });
   }
 
+  function onStagePointerMove(event: PointerEvent) {
+    moveReaderPress(event);
+  }
+
   function onStagePointerUp(event: PointerEvent) {
+    cancelReaderPress();
     if (endHighlightTap(event)) {
       gesture = null;
       return;
@@ -2042,7 +2072,7 @@
     return null;
   }
 
-  function attachEpubGestures(view: FoliateView, doc: Document) {
+  function attachEpubGestures(view: FoliateView, doc: Document, index: number, hash: string) {
     const frame = doc.defaultView?.frameElement as HTMLElement | null;
     const selection = () => doc.getSelection();
     const touchAction = readerOptions.mode === "paged" ? "pan-y" : "";
@@ -2057,14 +2087,46 @@
       const rect = frame?.getBoundingClientRect();
       return { annotation, x: (rect?.left ?? 0) + event.clientX, y: (rect?.top ?? 0) + event.clientY };
     };
+    // iframe events carry local coordinates; the menu lives in the parent viewport.
+    const contextFor = (x: number, y: number, touch: boolean) => {
+      if (reading?.hash !== hash) return;
+      cancelReaderPress();
+      const annotation = epubAnnotationAt(view, doc, x, y);
+      const rect = frame?.getBoundingClientRect();
+      const parentX = (rect?.left ?? 0) + x;
+      const parentY = (rect?.top ?? 0) + y;
+      if (annotation) {
+        closeReaderMenu(false);
+        openHighlightMenu(annotation, parentX, parentY, touch);
+        return;
+      }
+      const docSelection = doc.getSelection();
+      const hasLive =
+        !!docSelection &&
+        docSelection.rangeCount > 0 &&
+        !docSelection.isCollapsed &&
+        docSelection.toString().trim().length > 0;
+      const live =
+        hasLive && reading.format === "epub" ? epubSelectionSnapshot(view, doc, index) : null;
+      const activeSelection =
+        live ?? (hasLive && pendingSelection?.kind === "epub" ? pendingSelection : null);
+      if (live) pendingSelection = live;
+      else if (!hasLive && pendingSelection?.kind === "epub") pendingSelection = null;
+      openReaderMenu(parentX, parentY, touch, !!activeSelection);
+    };
     const down = (event: PointerEvent) => {
       if (!event.isPrimary) return;
-      const hadMenu = highlightMenu !== null;
+      lastPointerType = event.pointerType || "mouse";
+      const hadMenu = highlightMenu !== null || readerMenu !== null;
       if (hadMenu) {
         closeHighlightMenu(false);
+        closeReaderMenu(false);
         gesture = null;
       }
       beginHighlightTap(event, selection, resolve);
+      const pressX = event.clientX;
+      const pressY = event.clientY;
+      scheduleReaderPress(event, () => contextFor(pressX, pressY, true));
       if (hadMenu) return;
       onGestureDown(event, {
         rect: () => frame?.getBoundingClientRect() ?? { left: 0, width: window.innerWidth },
@@ -2073,6 +2135,7 @@
       });
     };
     const up = (event: PointerEvent) => {
+      cancelReaderPress();
       if (endHighlightTap(event)) {
         gesture = null;
         return;
@@ -2080,8 +2143,13 @@
       onGestureUp(event);
     };
     const cancel = () => {
+      cancelReaderPress();
       gesture = null;
       highlightTap = null;
+    };
+    const context = (event: MouseEvent) => {
+      event.preventDefault();
+      contextFor(event.clientX, event.clientY, lastPointerType !== "mouse");
     };
     const scroll = () => {
       if (!isTouchLayout() || readerOptions.mode !== "scroll") return;
@@ -2095,13 +2163,17 @@
       epubLastScroll = top;
     };
     doc.addEventListener("pointerdown", down, { passive: true });
+    doc.addEventListener("pointermove", moveReaderPress, { passive: true });
     doc.addEventListener("pointerup", up, { passive: true });
     doc.addEventListener("pointercancel", cancel, { passive: true });
+    doc.addEventListener("contextmenu", context);
     doc.addEventListener("scroll", scroll, { passive: true, capture: true });
     epubGestureCleanups.push(() => {
       doc.removeEventListener("pointerdown", down);
+      doc.removeEventListener("pointermove", moveReaderPress);
       doc.removeEventListener("pointerup", up);
       doc.removeEventListener("pointercancel", cancel);
+      doc.removeEventListener("contextmenu", context);
       doc.removeEventListener("scroll", scroll, { capture: true });
     });
   }
@@ -2155,6 +2227,11 @@
 
   async function openBook(book: LibraryBook) {
     if (!canRead(book.format)) return;
+    if (isCloudOnly(book)) {
+      // Not on disk yet: fetch it first, then open once the bytes are local.
+      void downloadBook(book, true);
+      return;
+    }
     clearTimeout(saveTimer);
     clearTimeout(epubReloadTimer);
     cancelAnimationFrame(selectionFrame);
@@ -2178,6 +2255,10 @@
     setBookmarkError(null);
     highlightMenu = null;
     highlightTap = null;
+    readerMenu = null;
+    readerNotice = null;
+    confirmRemove = null;
+    cancelReaderPress();
     gesture = null;
     epubBuffer = undefined;
     teardownPdf();
@@ -2237,8 +2318,8 @@
     }
   }
 
-  function closeReader() {
-    if (reading) {
+  function closeReader(persist = true) {
+    if (reading && persist) {
       clearTimeout(saveTimer);
       void persistProgress(reading.hash, readPercent, currentLocator());
     }
@@ -2260,6 +2341,9 @@
     bookmarks = [];
     highlightMenu = null;
     highlightTap = null;
+    readerMenu = null;
+    readerNotice = null;
+    cancelReaderPress();
     gesture = null;
     annotations = [];
     teardownPdf();
@@ -2317,6 +2401,37 @@
     }, 4500);
   }
 
+  function applyBookUpdate(updated: LibraryBook) {
+    books = books.map((entry) => (entry.hash === updated.hash ? updated : entry));
+    if (sheetBook?.hash === updated.hash) sheetBook = updated;
+    if (reading?.hash === updated.hash) reading = updated;
+  }
+
+  /** Explicit download for a cloud-only row; opens the reader afterwards when asked. */
+  async function downloadBook(book: LibraryBook, openAfter = false): Promise<boolean> {
+    if (downloadingHashes[book.hash]) return false;
+    downloadingHashes = { ...downloadingHashes, [book.hash]: true };
+    error = null;
+    if (downloadError?.hash === book.hash) downloadError = null;
+    try {
+      const updated = await invoke<LibraryBook>("download_book", { hash: book.hash });
+      const merged: LibraryBook = { ...book, ...updated, downloaded: true };
+      applyBookUpdate(merged);
+      flashStatus(`Downloaded “${titleFromPath(merged.path)}” — available offline.`);
+      if (openAfter) void openBook(merged);
+      return true;
+    } catch (cause) {
+      const message = `Could not download “${titleFromPath(book.path)}”: ${String(cause)}`;
+      error = message;
+      downloadError = { hash: book.hash, message };
+      return false;
+    } finally {
+      const next = { ...downloadingHashes };
+      delete next[book.hash];
+      downloadingHashes = next;
+    }
+  }
+
   function toggleSidebar() {
     sidebarCollapsed = !sidebarCollapsed;
     try {
@@ -2351,6 +2466,7 @@
 
   function openBookSheet(book: LibraryBook) {
     confirmRemove = null;
+    if (downloadError?.hash !== book.hash) downloadError = null;
     sheetBook = book;
     void tick().then(() => {
       const read = document.querySelector<HTMLButtonElement>(".book-sheet .read-button");
@@ -2379,6 +2495,7 @@
   let highlightMenuReturnFocus: HTMLElement | null = null;
 
   function openHighlightMenu(annotation: Annotation, x: number, y: number, touch: boolean) {
+    closeReaderMenu(false);
     highlightMenuReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     highlightMenu = { annotation, x, y, touch };
     void tick().then(() => {
@@ -2429,9 +2546,242 @@
     });
   }
 
+  // ---------- Reader context menu (replaces the WebView menu for PDF/EPUB/MD/TXT) ----------
+
+  const READER_MENU_W = 212;
+  const READER_MENU_MARGIN = 8;
+  const READER_PRESS_MS = 550;
+  let readerMenuReturnFocus: HTMLElement | null = null;
+  let readerPress: { timer: ReturnType<typeof setTimeout>; x: number; y: number; pointerId: number } | null =
+    null;
+
+  function flashReaderNotice(message: string) {
+    readerNotice = message;
+    clearTimeout(readerNoticeTimer);
+    readerNoticeTimer = setTimeout(() => {
+      readerNotice = null;
+    }, 2500);
+  }
+
+  function openReaderMenu(x: number, y: number, touch: boolean, hasSelection: boolean) {
+    cancelReaderPress();
+    closeBookMenu(false);
+    closeCollectionMenu(false);
+    highlightMenu = null;
+    readerMenuReturnFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!touch) {
+      y = Math.min(y, window.innerHeight - (hasSelection ? 310 : 250));
+    }
+    readerMenu = {
+      x: Math.max(READER_MENU_MARGIN, Math.min(x, window.innerWidth - READER_MENU_W - READER_MENU_MARGIN)),
+      y: Math.max(READER_MENU_MARGIN, y),
+      touch,
+      hasSelection,
+    };
+    void tick().then(() => {
+      if (!readerMenu) return;
+      if (!readerMenu.touch && readerMenuEl) {
+        const rect = readerMenuEl.getBoundingClientRect();
+        const left = Math.max(
+          READER_MENU_MARGIN,
+          Math.min(readerMenu.x, window.innerWidth - rect.width - READER_MENU_MARGIN),
+        );
+        let top = readerMenu.y;
+        if (top + rect.height > window.innerHeight - READER_MENU_MARGIN) {
+          top = readerMenu.y - rect.height;
+        }
+        top = Math.max(
+          READER_MENU_MARGIN,
+          Math.min(top, window.innerHeight - rect.height - READER_MENU_MARGIN),
+        );
+        if (left !== readerMenu.x || top !== readerMenu.y) {
+          readerMenu = { ...readerMenu, x: left, y: top };
+        }
+      }
+      readerMenuEl?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+    });
+  }
+
+  function closeReaderMenu(restoreFocus = true) {
+    if (!readerMenu) return;
+    readerMenu = null;
+    const previous = readerMenuReturnFocus;
+    readerMenuReturnFocus = null;
+    if (restoreFocus && previous?.isConnected) void tick().then(() => previous.focus());
+  }
+
+  function onReaderMenuKeydown(event: KeyboardEvent) {
+    onMenuKeydown(event, readerMenuEl);
+  }
+
+  function cancelReaderPress() {
+    if (readerPress) clearTimeout(readerPress.timer);
+    readerPress = null;
+  }
+
+  /** Touch fallback: WebViews do not always fire contextmenu on long-press. */
+  function scheduleReaderPress(event: PointerEvent, fire: () => void) {
+    cancelReaderPress();
+    if (event.pointerType === "mouse" || !event.isPrimary || editing) return;
+    const x = event.clientX;
+    const y = event.clientY;
+    const pointerId = event.pointerId;
+    const timer = setTimeout(() => {
+      readerPress = null;
+      if (!reading || editing || highlightMenu || readerMenu) return;
+      gesture = null;
+      highlightTap = null;
+      fire();
+    }, READER_PRESS_MS);
+    readerPress = { timer, x, y, pointerId };
+  }
+
+  function moveReaderPress(event: PointerEvent) {
+    if (!readerPress || event.pointerId !== readerPress.pointerId) return;
+    if (Math.hypot(event.clientX - readerPress.x, event.clientY - readerPress.y) > 10) {
+      cancelReaderPress();
+    }
+  }
+
+  /**
+   * Current selection across the reader (window for MD/TXT/PDF, iframe docs for EPUB).
+   * `hasLive` says whether a selection still exists, so a stale pendingSelection is not reused.
+   */
+  function captureReaderSelection(): { selection: PendingSelection | null; hasLive: boolean } {
+    if (!reading || editing) return { selection: null, hasLive: false };
+    if (reading.format === "pdf") {
+      const selection = pdfSelectionSnapshot();
+      return { selection, hasLive: selection !== null };
+    }
+    if (reading.format === "markdown" || reading.format === "txt") {
+      const selection = textSelectionSnapshot();
+      return { selection, hasLive: selection !== null };
+    }
+    if (reading.format === "epub" && epubView) {
+      for (const content of epubView.renderer?.getContents?.() ?? []) {
+        if (!content.doc) continue;
+        const docSelection = content.doc.getSelection();
+        const hasLive =
+          !!docSelection &&
+          docSelection.rangeCount > 0 &&
+          !docSelection.isCollapsed &&
+          docSelection.toString().trim().length > 0;
+        if (!hasLive) continue;
+        const index = typeof content.index === "number" ? content.index : 0;
+        return { selection: epubSelectionSnapshot(epubView, content.doc, index), hasLive };
+      }
+    }
+    return { selection: null, hasLive: false };
+  }
+
+  function readerSelectedText(): string {
+    if (reading?.format === "epub") {
+      for (const content of epubView?.renderer?.getContents?.() ?? []) {
+        const text = content.doc?.getSelection()?.toString() ?? "";
+        if (text.trim()) return text;
+      }
+    }
+    return window.getSelection()?.toString() ?? "";
+  }
+
+  async function copyText(text: string): Promise<boolean> {
+    if (!text) return false;
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // clipboard API unavailable/denied: fall back to execCommand.
+    }
+    try {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.top = "-1000px";
+      area.style.opacity = "0";
+      document.body.append(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      area.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  function readerHighlightAt(x: number, y: number, target: EventTarget | null): Annotation | null {
+    if (!reading || editing) return null;
+    if (reading.format === "pdf") return pdfAnnotationAt(x, y);
+    if (reading.format === "markdown" || reading.format === "txt") return markAnnotation(target);
+    return null;
+  }
+
+  /** Shared entry point for window-level right-clicks inside the reader. */
+  function openReaderContext(x: number, y: number, touch: boolean, target: EventTarget | null) {
+    if (!reading) return;
+    cancelReaderPress();
+    const highlight = readerHighlightAt(x, y, target);
+    if (highlight) {
+      closeReaderMenu(false);
+      openHighlightMenu(highlight, x, y, touch);
+      return;
+    }
+    const { selection: live, hasLive } = captureReaderSelection();
+    const selection = live ?? (hasLive ? pendingSelection : null);
+    if (live) pendingSelection = live;
+    else if (!hasLive && pendingSelection) pendingSelection = null;
+    openReaderMenu(x, y, touch, !!selection);
+  }
+
+  function onReaderMenuHighlight(note: boolean) {
+    closeReaderMenu(false);
+    void createAnnotation(note);
+  }
+
+  async function onReaderMenuCopy() {
+    const text = readerSelectedText().trim() ? readerSelectedText() : (pendingSelection?.quote ?? "");
+    closeReaderMenu(false);
+    const ok = await copyText(text);
+    flashReaderNotice(ok ? "Copied to clipboard." : "Could not copy to the clipboard.");
+  }
+
+  function onReaderMenuToggleBookmark() {
+    closeReaderMenu(false);
+    void toggleBookmark();
+  }
+
+  function onReaderMenuOpenBookmarks() {
+    closeReaderMenu(false);
+    bookmarksOpen = true;
+    notesOpen = false;
+    pokeChrome();
+  }
+
+  function onReaderMenuOpenNotes() {
+    closeReaderMenu(false);
+    notesOpen = true;
+    bookmarksOpen = false;
+  }
+
+  function onReaderMenuOpenSettings() {
+    closeReaderMenu(false);
+    settingsOpen = true;
+  }
+
+  function onReaderMenuRemove() {
+    closeReaderMenu(false);
+    if (reading) confirmRemove = reading.hash;
+  }
+
+  function onReaderMenuBack() {
+    closeReaderMenu(false);
+    closeReader();
+  }
+
   const LONG_PRESS_MS = 450;
-  const BOOK_MENU_W = 204;
-  const BOOK_MENU_H = 196;
+  const BOOK_MENU_W = 220;
+  const BOOK_MENU_H = 292;
   const BOOK_MENU_MARGIN = 8;
   let bookMenuReturnFocus: HTMLElement | null = null;
   let lastPointerType = "mouse";
@@ -2564,13 +2914,19 @@
     confirmRemove = book.hash;
   }
 
-  // Suppress the native browser context menu on app chrome and covers. Editable fields keep
-  // the cut/copy/paste menu, and reading content keeps its native selection menu so
-  // long-press annotation selection works on Android.
+  // Suppress the native WebView menu everywhere except text-entry fields and editable
+  // regions; inside the reader the in-app menu replaces it for PDF/EPUB/MD/TXT content.
   function onContextMenu(event: MouseEvent) {
     const target = event.target as Element | null;
-    if (target?.closest?.("input, textarea, select, [contenteditable], .prose, .textLayer")) return;
+    if (isNativeMenuTarget(target)) return;
     event.preventDefault();
+    if (!reading) return;
+    openReaderContext(
+      event.clientX,
+      event.clientY,
+      lastPointerType !== "mouse" && isTouchLayout(),
+      event.target,
+    );
   }
 
   function onWindowPointerDown(event: PointerEvent) {
@@ -2591,13 +2947,24 @@
       // The dismissing press must not also turn a page or toggle chrome.
       gesture = null;
     }
+    if (readerMenu && !target?.closest?.(".reader-menu")) {
+      closeReaderMenu(false);
+      // The dismissing press must not also turn a page or toggle chrome.
+      gesture = null;
+    }
   }
 
   function readFromSheet() {
     const book = sheetBook;
+    if (!book) return;
+    if (isCloudOnly(book)) {
+      // Download first; openBook() closes the sheet once the file is local.
+      void downloadBook(book, true);
+      return;
+    }
     sheetBook = null;
     confirmRemove = null;
-    if (book) void openBook(book);
+    void openBook(book);
   }
 
   async function importFiles() {
@@ -2662,6 +3029,7 @@
       }
       if (selectedHash === book.hash) selectedHash = null;
       if (sheetBook?.hash === book.hash) sheetBook = null;
+      if (reading?.hash === book.hash) closeReader(false);
       confirmRemove = null;
       flashStatus(`Removed “${titleFromPath(book.path)}”. The file is still on disk.`);
     } catch (cause) {
@@ -2673,8 +3041,8 @@
 
   // ---------- Collections ----------
 
-  const COLLECTION_MENU_W = 204;
-  const COLLECTION_MENU_H = 146;
+  const COLLECTION_MENU_W = 212;
+  const COLLECTION_MENU_H = 150;
   const COLLECTION_MENU_MARGIN = 8;
   let collectionMenuReturnFocus: HTMLElement | null = null;
   let collectionDialogReturnFocus: HTMLElement | null = null;
@@ -2754,11 +3122,11 @@
   }) {
     collectionDialogReturnFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    collectionDialogName = options.name ?? "";
     collectionDialog = {
       mode: options.mode,
       id: options.id ?? null,
       parentId: options.parentId,
-      name: options.name ?? "",
       error: null,
       busy: false,
     };
@@ -2773,6 +3141,7 @@
     const previous = collectionDialogReturnFocus;
     collectionDialogReturnFocus = null;
     collectionDialog = null;
+    collectionDialogName = "";
     if (restoreFocus && previous?.isConnected) void tick().then(() => previous.focus());
   }
 
@@ -2800,7 +3169,7 @@
   async function submitCollectionDialog() {
     const dialog = collectionDialog;
     if (!dialog || dialog.busy) return;
-    const name = dialog.name.trim();
+    const name = collectionDialogName.trim();
     if (name.length === 0) {
       collectionDialog = { ...dialog, error: "Give this folder a name." };
       return;
@@ -2907,6 +3276,31 @@
     }
   }
 
+  /** Drop a book from the folder currently being viewed (book menu / book sheet). */
+  async function removeBookFromActiveCollection(book: LibraryBook) {
+    const collectionId = activeCollectionId;
+    if (!collectionId || collectionMembershipBusy) return;
+    collectionMembershipBusy = collectionId;
+    addToCollectionError = null;
+    try {
+      await invoke<boolean>("remove_book_from_collection", { collectionId, hash: book.hash });
+      await reloadCollectionBooks();
+      scheduleSync(800);
+      flashStatus(
+        `Removed “${titleFromPath(book.path)}” from ${activeCollection?.name ?? "folder"}.`,
+      );
+    } catch (cause) {
+      error = `Could not update collection: ${String(cause)}`;
+    } finally {
+      collectionMembershipBusy = null;
+    }
+  }
+
+  function removeFromActiveCollectionFromMenu(book: LibraryBook) {
+    closeBookMenu(false);
+    void removeBookFromActiveCollection(book);
+  }
+
   function bookCollectionPaths(hash: string): string[] {
     const ids = new Set(
       collectionBooks.filter((entry) => entry.hash === hash).map((entry) => entry.collectionId),
@@ -2954,6 +3348,10 @@
     }
     if (highlightMenu) {
       closeHighlightMenu();
+      return true;
+    }
+    if (readerMenu) {
+      closeReaderMenu();
       return true;
     }
     if (pendingSelection) {
@@ -3013,6 +3411,10 @@
     if (highlightMenu && event.key !== "Escape") {
       const target = event.target instanceof Node ? event.target : null;
       if (!target || !highlightMenuEl?.contains(target)) closeHighlightMenu(false);
+    }
+    if (readerMenu && event.key !== "Escape") {
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target || !readerMenuEl?.contains(target)) closeReaderMenu(false);
     }
     if (editing) {
       if (event.key === "Escape") {
@@ -3126,6 +3528,9 @@
   const activeCollectionPath = $derived(
     activeCollection ? collectionPath(collections, activeCollection.id) : [],
   );
+  const activeCollectionChildren = $derived(
+    activeCollectionId ? collectionChildren(collections, activeCollectionId) : [],
+  );
   const collectionCounts = $derived.by(() => {
     const record: Record<string, number> = {};
     for (const item of collections) {
@@ -3162,7 +3567,7 @@
     navSection === "continue"
       ? "Continue reading"
       : activeCollection
-        ? activeCollectionPath.map((item) => item.name).join(" / ") || "Library"
+        ? activeCollection.name
         : formatFilter === "all"
           ? "Library"
           : formatName(formatFilter),
@@ -3183,11 +3588,16 @@
 
   $effect(() => {
     if (loading) return;
+    // Cloud-only rows have no local file, so there is nothing to preview yet.
     if (view === "gallery") {
-      for (const book of visible) ensurePreview(book.hash, book.format);
-      for (const book of shelfBooks) ensurePreview(book.hash, book.format);
-      if (heroBook) ensurePreview(heroBook.hash, heroBook.format);
-    } else if (selected) {
+      for (const book of visible) {
+        if (!isCloudOnly(book)) ensurePreview(book.hash, book.format);
+      }
+      for (const book of shelfBooks) {
+        if (!isCloudOnly(book)) ensurePreview(book.hash, book.format);
+      }
+      if (heroBook && !isCloudOnly(heroBook)) ensurePreview(heroBook.hash, heroBook.format);
+    } else if (selected && !isCloudOnly(selected)) {
       ensurePreview(selected.hash, selected.format);
     }
   });
@@ -3278,7 +3688,7 @@
 {/snippet}
 
 {#snippet coverContent(book: LibraryBook, preview: string | null | undefined, initialSize: string)}
-  {#if canHavePreview(book.format) && preview === undefined}
+  {#if !isCloudOnly(book) && canHavePreview(book.format) && preview === undefined}
     <span class="skeleton" aria-hidden="true"></span>
   {:else if preview}
     <img src={preview} alt="" loading="lazy" decoding="async" draggable="false" />
@@ -3290,6 +3700,31 @@
       <span class="cover-fallback-format">{formatFormat(book.format)}</span>
     </span>
   {/if}
+{/snippet}
+
+{#snippet downloadBadge(book: LibraryBook)}
+  {@const downloading = !!downloadingHashes[book.hash]}
+  <button
+    class="download-badge"
+    class:busy={downloading}
+    type="button"
+    disabled={downloading}
+    aria-label={`Download ${titleFromPath(book.path)} for offline reading`}
+    title="Download for offline reading"
+    onclick={(event) => {
+      event.stopPropagation();
+      event.preventDefault();
+      void downloadBook(book);
+    }}
+    onpointerdown={(event) => event.stopPropagation()}
+    ondblclick={(event) => event.stopPropagation()}
+  >
+    {#if downloading}
+      <span class="download-spinner" aria-hidden="true"></span>
+    {:else}
+      {@render icon("download", 16)}
+    {/if}
+  </button>
 {/snippet}
 
 {#snippet themeControl()}
@@ -3402,7 +3837,7 @@
     out:fade={{ duration: prefersReducedMotion.current ? 0 : 140 }}
   >
     <header class="reader-bar">
-      <button class="icon-button reader-back" type="button" onclick={closeReader} aria-label="Back to library" title="Back to library (Esc)">
+      <button class="icon-button reader-back" type="button" onclick={() => closeReader()} aria-label="Back to library" title="Back to library (Esc)">
         {@render icon("arrowLeft")}
       </button>
       <div class="reader-title">
@@ -3716,8 +4151,10 @@
       role="group"
       aria-label="Reading area"
       onpointerdown={onStagePointerDown}
+      onpointermove={onStagePointerMove}
       onpointerup={onStagePointerUp}
       onpointercancel={() => {
+        cancelReaderPress();
         gesture = null;
         highlightTap = null;
       }}
@@ -3992,7 +4429,7 @@
       <span style="width: {(scrubValue * 100).toFixed(1)}%"></span>
       <div class="progress-scrub">{@render scrubber()}</div>
     </div>
-    {#if pendingSelection && !editing}
+    {#if pendingSelection && !editing && !readerMenu}
       <div
         class="selection-toolbar"
         role="toolbar"
@@ -4015,6 +4452,97 @@
         >
           Note
         </button>
+      </div>
+    {/if}
+    {#if readerMenu}
+      {@const rmenu = readerMenu}
+      <div
+        class="book-menu reader-menu"
+        class:touch={rmenu.touch}
+        role="menu"
+        aria-label={rmenu.hasSelection ? "Selection actions" : "Reader actions"}
+        tabindex="-1"
+        bind:this={readerMenuEl}
+        style={rmenu.touch ? undefined : `left: ${rmenu.x}px; top: ${rmenu.y}px`}
+        onkeydown={onReaderMenuKeydown}
+      >
+        {#if rmenu.hasSelection}
+          <button
+            class="book-menu-item"
+            role="menuitem"
+            type="button"
+            onclick={() => onReaderMenuHighlight(false)}
+            disabled={savingAnnotation}
+          >
+            {@render icon("edit", 16)}
+            <span>Highlight</span>
+          </button>
+          <button
+            class="book-menu-item"
+            role="menuitem"
+            type="button"
+            onclick={() => onReaderMenuHighlight(true)}
+            disabled={savingAnnotation}
+          >
+            {@render icon("note", 16)}
+            <span>Highlight + note</span>
+          </button>
+          <button class="book-menu-item" role="menuitem" type="button" onclick={() => void onReaderMenuCopy()}>
+            {@render icon("copy", 16)}
+            <span>Copy</span>
+          </button>
+          <div class="menu-sep" role="separator"></div>
+          <button
+            class="book-menu-item"
+            role="menuitem"
+            type="button"
+            onclick={onReaderMenuToggleBookmark}
+            disabled={readerLoading || bookmarkBusy}
+          >
+            {@render icon(currentBookmark ? "bookmarkFilled" : "bookmark", 16)}
+            <span>{currentBookmark ? "Remove bookmark" : "Add bookmark"}</span>
+          </button>
+          <button class="book-menu-item" role="menuitem" type="button" onclick={onReaderMenuOpenBookmarks}>
+            {@render icon("bookmark", 16)}
+            <span>Bookmarks</span>
+          </button>
+          <button class="book-menu-item" role="menuitem" type="button" onclick={onReaderMenuBack}>
+            {@render icon("arrowLeft", 16)}
+            <span>Back to library</span>
+          </button>
+        {:else}
+          <button
+            class="book-menu-item"
+            role="menuitem"
+            type="button"
+            onclick={onReaderMenuToggleBookmark}
+            disabled={readerLoading || bookmarkBusy}
+          >
+            {@render icon(currentBookmark ? "bookmarkFilled" : "bookmark", 16)}
+            <span>{currentBookmark ? "Remove bookmark" : "Add bookmark"}</span>
+          </button>
+          <button class="book-menu-item" role="menuitem" type="button" onclick={onReaderMenuOpenBookmarks}>
+            {@render icon("bookmark", 16)}
+            <span>Bookmarks</span>
+          </button>
+          <button class="book-menu-item" role="menuitem" type="button" onclick={onReaderMenuOpenNotes}>
+            {@render icon("note", 16)}
+            <span>Notes</span>
+          </button>
+          <button class="book-menu-item" role="menuitem" type="button" onclick={onReaderMenuOpenSettings}>
+            {@render icon("sliders", 16)}
+            <span>Reading settings</span>
+          </button>
+          <div class="menu-sep" role="separator"></div>
+          <button class="book-menu-item danger" role="menuitem" type="button" onclick={onReaderMenuRemove}>
+            {@render icon("trash", 16)}
+            <span>Remove from library…</span>
+          </button>
+          <button class="book-menu-item" role="menuitem" type="button" onclick={onReaderMenuBack}>
+            {@render icon("arrowLeft", 16)}
+            <span>Back to library</span>
+          </button>
+        {/if}
       </div>
     {/if}
     {#if highlightMenu}
@@ -4055,6 +4583,8 @@
     {/if}
     {#if bookmarkError && !bookmarksOpen}
       <p class="reader-toast" role="alert">{bookmarkError}</p>
+    {:else if readerNotice}
+      <p class="reader-toast" role="status">{readerNotice}</p>
     {/if}
   </section>
 {:else}
@@ -4204,6 +4734,15 @@
           onclick={() => (navSection = "continue")}
         >
           {@render icon("clock", 18)}
+        </button>
+        <button
+          class="rail-item"
+          type="button"
+          aria-label="Collections"
+          title="Collections"
+          onclick={() => (collectionsSheetOpen = true)}
+        >
+          {@render icon("folder", 18)}
         </button>
         <button
           class="rail-item"
@@ -4359,21 +4898,86 @@
     {/if}
 
     {#if navSection === "library" && activeCollection}
-      <div class="active-collection" role="status">
-        {@render icon("folder", 15)}
-        <span class="active-collection-name">
-          {activeCollectionPath.map((item) => item.name).join(" / ")}
-        </span>
-        <button
-          class="icon-button subtle"
-          type="button"
-          onclick={() => selectCollection(null)}
-          aria-label="Clear folder filter"
-          title="Show all books"
-        >
-          {@render icon("close", 14)}
-        </button>
-      </div>
+      <section class="folder-view" aria-label="Folder view">
+        <nav class="folder-crumbs" aria-label="Folder path">
+          <button class="folder-crumb" type="button" onclick={() => selectCollection(null)}>
+            {@render icon("folder", 14)}
+            <span>Collections</span>
+          </button>
+          {#each activeCollectionPath as item, index (item.id)}
+            <span class="folder-sep" aria-hidden="true">/</span>
+            {#if index === activeCollectionPath.length - 1}
+              <span class="folder-crumb current" aria-current="page">{item.name}</span>
+            {:else}
+              <button class="folder-crumb" type="button" onclick={() => selectCollection(item.id)}>
+                {item.name}
+              </button>
+            {/if}
+          {/each}
+        </nav>
+        <div class="folder-head">
+          <div class="folder-head-text">
+            <h2 class="folder-title">
+              {@render icon("folder", 18)}
+              <span>{activeCollection.name}</span>
+            </h2>
+            <p class="folder-sub">
+              {plural(scopedBooks.length, "book")} in this folder and its subfolders
+            </p>
+          </div>
+          <div class="folder-actions">
+            <button
+              class="button ghost"
+              type="button"
+              onclick={() =>
+                openCollectionDialog({ mode: "create", parentId: activeCollectionId })}
+            >
+              {@render icon("folderPlus", 15)}
+              New subfolder
+            </button>
+            <button
+              class="icon-button subtle"
+              type="button"
+              aria-label={`Rename ${activeCollection.name}`}
+              title="Rename folder"
+              onclick={() =>
+                openCollectionDialog({
+                  mode: "rename",
+                  id: activeCollection.id,
+                  parentId: activeCollection.parentId,
+                  name: activeCollection.name,
+                })}
+            >
+              {@render icon("edit", 16)}
+            </button>
+            <button
+              class="icon-button subtle"
+              type="button"
+              aria-label={`Delete ${activeCollection.name}`}
+              title="Delete folder"
+              onclick={() => (deleteCollectionTarget = activeCollection)}
+            >
+              {@render icon("trash", 16)}
+            </button>
+            <button class="text-button" type="button" onclick={() => selectCollection(null)}>
+              All books
+            </button>
+          </div>
+        </div>
+        {#if activeCollectionChildren.length > 0}
+          <ul class="folder-children" aria-label="Subfolders">
+            {#each activeCollectionChildren as child (child.id)}
+              <li>
+                <button class="folder-chip" type="button" onclick={() => selectCollection(child.id)}>
+                  {@render icon("folder", 15)}
+                  <span class="folder-chip-name">{child.name}</span>
+                  <span class="folder-chip-count">{collectionCounts[child.id] ?? 0}</span>
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
     {/if}
 
     <div class="workspace">
@@ -4462,6 +5066,9 @@
                     <span class="tile-title">{titleFromPath(book.path)}</span>
                     <span class="tile-meta">{formatPercent(readProgress)} read</span>
                   </button>
+                  {#if isCloudOnly(book)}
+                    {@render downloadBadge(book)}
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -4477,9 +5084,14 @@
               {@const heroPreview = previews[heroBook.hash]}
               {@const heroPercent = progress[heroBook.hash] ?? 0}
               <section class="continue-hero" aria-label="Continue reading">
-                <button class="hero-cover" type="button" onclick={() => void openBook(heroBook)} aria-label="Resume {titleFromPath(heroBook.path)}">
-                  {@render coverContent(heroBook, heroPreview, "13px")}
-                </button>
+                <div class="hero-cover-wrap">
+                  <button class="hero-cover" type="button" onclick={() => void openBook(heroBook)} aria-label="Resume {titleFromPath(heroBook.path)}">
+                    {@render coverContent(heroBook, heroPreview, "13px")}
+                  </button>
+                  {#if isCloudOnly(heroBook)}
+                    {@render downloadBadge(heroBook)}
+                  {/if}
+                </div>
                 <div class="hero-info">
                   <p class="hero-eyebrow">Continue reading</p>
                   <h2 class="hero-title">{titleFromPath(heroBook.path)}</h2>
@@ -4495,15 +5107,25 @@
                   <div class="hero-queue">
                     {#each shelfBooks.slice(1) as book (book.hash)}
                       {@const queuePreview = previews[book.hash]}
-                      <button class="queue-card" type="button" onclick={() => void openBook(book)}>
-                        <span class="queue-cover">
-                          {@render coverContent(book, queuePreview, "10px")}
-                        </span>
-                        <span class="queue-info">
-                          <span class="queue-title">{titleFromPath(book.path)}</span>
-                          <span class="queue-meta">{formatPercent(progress[book.hash] ?? 0)}</span>
-                        </span>
-                      </button>
+                      <div class="queue-wrap">
+                        <button
+                          class="queue-card"
+                          class:has-download={isCloudOnly(book)}
+                          type="button"
+                          onclick={() => void openBook(book)}
+                        >
+                          <span class="queue-cover">
+                            {@render coverContent(book, queuePreview, "10px")}
+                          </span>
+                          <span class="queue-info">
+                            <span class="queue-title">{titleFromPath(book.path)}</span>
+                            <span class="queue-meta">{formatPercent(progress[book.hash] ?? 0)}</span>
+                          </span>
+                        </button>
+                        {#if isCloudOnly(book)}
+                          {@render downloadBadge(book)}
+                        {/if}
+                      </div>
                     {/each}
                   </div>
                 {/if}
@@ -4512,9 +5134,12 @@
             {#if visible.length === 0}
               {#if activeCollection && scopedBooks.length === 0}
                 <div class="no-matches collection-empty">
-                  <p>No books in this folder yet — add from a book’s details.</p>
+                  <p>
+                    No books in this folder yet — open a book’s menu (⋯) or its details and choose
+                    “Add to collection”.
+                  </p>
                   <button class="text-action" type="button" onclick={() => selectCollection(null)}>
-                    Browse library
+                    Browse all books
                   </button>
                 </div>
               {:else}
@@ -4564,6 +5189,9 @@
                         {formatFormat(book.format)} · {formatBytes(book.size)}
                       </span>
                     </button>
+                    {#if isCloudOnly(book)}
+                      {@render downloadBadge(book)}
+                    {/if}
                   </li>
                 {/each}
               </ul>
@@ -4584,9 +5212,12 @@
             {#if visible.length === 0}
               {#if activeCollection && scopedBooks.length === 0}
                 <div class="no-matches collection-empty">
-                  <p>No books in this folder yet — add from a book’s details.</p>
+                  <p>
+                    No books in this folder yet — open a book’s menu (⋯) or its details and choose
+                    “Add to collection”.
+                  </p>
                   <button class="text-action" type="button" onclick={() => selectCollection(null)}>
-                    Browse library
+                    Browse all books
                   </button>
                 </div>
               {:else}
@@ -4609,6 +5240,7 @@
                     <button
                       class="row"
                       class:selected={selectedHash === book.hash}
+                      class:has-download={isCloudOnly(book)}
                       type="button"
                       aria-pressed={selectedHash === book.hash}
                       title={book.path}
@@ -4628,6 +5260,9 @@
                       <span class="size">{formatBytes(book.size)}</span>
                       <span class="added">{formatAdded(book.addedAt)}</span>
                     </button>
+                    {#if isCloudOnly(book)}
+                      {@render downloadBadge(book)}
+                    {/if}
                   </li>
                 {/each}
               </ul>
@@ -4662,9 +5297,29 @@
                 </div>
                 <h2 class="detail-title">{titleFromPath(selected.path)}</h2>
                 {#if canRead(selected.format)}
-                  <button class="button primary read-button" type="button" onclick={() => openBook(selected)}>
-                    {@render icon("play", 16)} Read
-                  </button>
+                  {#if isCloudOnly(selected)}
+                    {@const selectedDownloading = !!downloadingHashes[selected.hash]}
+                    <button
+                      class="button primary read-button"
+                      type="button"
+                      onclick={() => void downloadBook(selected, true)}
+                      disabled={selectedDownloading}
+                    >
+                      {#if selectedDownloading}
+                        <span class="download-spinner" aria-hidden="true"></span>
+                        Downloading…
+                      {:else}
+                        {@render icon("download", 16)} Download to read
+                      {/if}
+                    </button>
+                  {:else}
+                    <button class="button primary read-button" type="button" onclick={() => openBook(selected)}>
+                      {@render icon("play", 16)} Read
+                    </button>
+                  {/if}
+                {/if}
+                {#if downloadError?.hash === selected.hash}
+                  <p class="sync-error" role="alert">{downloadError.message}</p>
                 {/if}
                 <dl class="facts">
                   <div><dt>Format</dt><dd>{formatName(selected.format)}</dd></div>
@@ -4685,6 +5340,16 @@
                   >
                     {@render icon("folderPlus", 15)} Add to collection
                   </button>
+                  {#if activeCollection && bookInCollection(activeCollection.id, selected.hash)}
+                    <button
+                      class="collection-action"
+                      type="button"
+                      onclick={() => void removeBookFromActiveCollection(selected)}
+                      disabled={collectionMembershipBusy === activeCollection.id}
+                    >
+                      {@render icon("folder", 15)} Remove from {activeCollection.name}
+                    </button>
+                  {/if}
                 </div>
                 {#if confirmRemove === selected.hash}
                   <div class="remove-confirm">
@@ -4826,6 +5491,16 @@
       >
         {@render icon("clock", 20)}
         <span>Continue</span>
+      </button>
+      <button
+        class="bottom-item"
+        class:active={collectionsSheetOpen}
+        type="button"
+        aria-pressed={collectionsSheetOpen}
+        onclick={() => (collectionsSheetOpen = true)}
+      >
+        {@render icon("folder", 20)}
+        <span>Collections</span>
       </button>
       <button
         class="bottom-item"
@@ -5010,9 +5685,28 @@
       </button>
     </header>
     {#if canRead(book.format)}
-      <button class="button primary large read-button" type="button" onclick={readFromSheet}>
-        {@render icon("play", 16)} Read
-      </button>
+      {#if isCloudOnly(book) || downloadingHashes[book.hash]}
+        <button
+          class="button primary large read-button"
+          type="button"
+          onclick={readFromSheet}
+          disabled={!!downloadingHashes[book.hash]}
+        >
+          {#if downloadingHashes[book.hash]}
+            <span class="download-spinner" aria-hidden="true"></span>
+            Downloading…
+          {:else}
+            {@render icon("download", 16)} Download to read
+          {/if}
+        </button>
+      {:else}
+        <button class="button primary large read-button" type="button" onclick={readFromSheet}>
+          {@render icon("play", 16)} Read
+        </button>
+      {/if}
+    {/if}
+    {#if downloadError?.hash === book.hash}
+      <p class="sync-error" role="alert">{downloadError.message}</p>
     {/if}
     <dl class="facts">
       <div><dt>Added</dt><dd>{formatAdded(book.addedAt)}</dd></div>
@@ -5027,6 +5721,16 @@
       <button class="collection-action" type="button" onclick={() => openAddToCollection(book)}>
         {@render icon("folderPlus", 15)} Add to collection
       </button>
+      {#if activeCollection && bookInCollection(activeCollection.id, book.hash)}
+        <button
+          class="collection-action"
+          type="button"
+          onclick={() => void removeBookFromActiveCollection(book)}
+          disabled={collectionMembershipBusy === activeCollection.id}
+        >
+          {@render icon("folder", 15)} Remove from {activeCollection.name}
+        </button>
+      {/if}
     </div>
     {#if confirmRemove === book.hash}
       <div class="remove-confirm">
@@ -5169,7 +5873,7 @@
 {#if collectionDialog}
   {@const dialog = collectionDialog}
   <button
-    class="scrim"
+    class="scrim top"
     type="button"
     aria-label="Close folder dialog"
     onclick={() => closeCollectionDialog()}
@@ -5211,7 +5915,7 @@
         <input
           bind:this={collectionInputEl}
           type="text"
-          bind:value={dialog.name}
+          bind:value={collectionDialogName}
           maxlength="200"
           placeholder="e.g. Research"
           autocomplete="off"
@@ -5242,7 +5946,7 @@
 {#if deleteCollectionTarget}
   {@const target = deleteCollectionTarget}
   <button
-    class="scrim"
+    class="scrim top"
     type="button"
     aria-label="Close delete confirmation"
     onclick={() => (deleteCollectionTarget = null)}
@@ -5292,6 +5996,57 @@
 
 {/if}
 
+{#if reading && confirmRemove === reading.hash}
+  <button
+    class="scrim top"
+    type="button"
+    aria-label="Close remove confirmation"
+    onclick={() => (confirmRemove = null)}
+  ></button>
+  <div
+    class="sheet collection-dialog reader-remove-sheet"
+    role="alertdialog"
+    aria-modal="true"
+    aria-label={`Remove ${titleFromPath(reading.path)}`}
+  >
+    <header class="sheet-head">
+      <h2>Remove from library?</h2>
+      <button
+        class="icon-button"
+        type="button"
+        onclick={() => (confirmRemove = null)}
+        aria-label="Close"
+        disabled={removing === reading.hash}
+      >
+        {@render icon("close", 18)}
+      </button>
+    </header>
+    <p class="sheet-note collection-delete-note">
+      “{titleFromPath(reading.path)}” will be removed from your library. The file stays on disk.
+    </p>
+    <div class="sync-actions">
+      <button
+        class="button danger"
+        type="button"
+        onclick={() => {
+          if (reading) void removeSelected(reading);
+        }}
+        disabled={removing === reading.hash}
+      >
+        {removing === reading.hash ? "Removing…" : "Remove"}
+      </button>
+      <button
+        class="button ghost"
+        type="button"
+        onclick={() => (confirmRemove = null)}
+        disabled={removing === reading.hash}
+      >
+        Cancel
+      </button>
+    </div>
+  </div>
+{/if}
+
 {#if bookMenu}
   {@const menuBook = bookMenu.book}
   <div
@@ -5316,6 +6071,32 @@
       {@render icon("folderPlus", 16)}
       <span>Add to collection</span>
     </button>
+    {#if activeCollection && bookInCollection(activeCollection.id, menuBook.hash)}
+      <button
+        class="book-menu-item"
+        role="menuitem"
+        type="button"
+        onclick={() => removeFromActiveCollectionFromMenu(menuBook)}
+      >
+        {@render icon("folder", 16)}
+        <span>Remove from {activeCollection.name}</span>
+      </button>
+    {/if}
+    {#if isCloudOnly(menuBook)}
+      <button
+        class="book-menu-item"
+        role="menuitem"
+        type="button"
+        onclick={() => {
+          closeBookMenu(false);
+          void downloadBook(menuBook);
+        }}
+        disabled={!!downloadingHashes[menuBook.hash]}
+      >
+        {@render icon("download", 16)}
+        <span>{downloadingHashes[menuBook.hash] ? "Downloading…" : "Download for offline"}</span>
+      </button>
+    {/if}
     <button class="book-menu-item danger" role="menuitem" type="button" onclick={() => removeFromBookMenu(menuBook)}>
       {@render icon("trash", 16)}
       <span>Remove from library</span>
@@ -6159,6 +6940,107 @@
     color: var(--ink-2);
   }
 
+  /* ---------- Download badge (cloud-only rows) ---------- */
+
+  .gallery > li,
+  .rows > li,
+  .queue-wrap,
+  .hero-cover-wrap {
+    position: relative;
+  }
+
+  .download-badge {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--overlay);
+    color: var(--accent);
+    box-shadow: var(--shadow-1);
+    cursor: pointer;
+    transition:
+      background var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      transform var(--dur-fast) var(--ease-out);
+  }
+
+  .download-badge:hover:not(:disabled) {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+
+  .download-badge:active:not(:disabled) {
+    transform: scale(0.93);
+  }
+
+  .download-badge:disabled {
+    cursor: default;
+  }
+
+  .download-spinner {
+    display: inline-block;
+    flex: none;
+    width: 16px;
+    height: 16px;
+    border: 2px solid color-mix(in srgb, currentColor 28%, transparent);
+    border-top-color: currentColor;
+    border-radius: 50%;
+    animation: download-spin 700ms linear infinite;
+  }
+
+  @keyframes download-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .hero-cover-wrap {
+    flex: none;
+    width: 108px;
+  }
+
+  .hero-cover-wrap .hero-cover {
+    width: 100%;
+  }
+
+  .queue-card.has-download {
+    padding-right: 44px;
+  }
+
+  .queue-wrap .download-badge {
+    top: 50%;
+    right: 10px;
+    width: 28px;
+    height: 28px;
+    transform: translateY(-50%);
+  }
+
+  .queue-wrap .download-badge:active:not(:disabled) {
+    transform: translateY(-50%) scale(0.93);
+  }
+
+  .row.has-download {
+    padding-right: 52px;
+  }
+
+  .rows > li > .download-badge {
+    top: 50%;
+    right: 10px;
+    transform: translateY(-50%);
+  }
+
+  .rows > li > .download-badge:active:not(:disabled) {
+    transform: translateY(-50%) scale(0.93);
+  }
+
   /* ---------- Continue hero ---------- */
 
   .continue-hero {
@@ -6889,8 +7771,9 @@
   /* ---------- Collections ---------- */
 
   .side-nav.collections {
-    flex: 0 1 auto;
+    flex: 0 0 auto;
     min-height: 0;
+    max-height: 34vh;
     margin-top: 6px;
     overflow-y: auto;
   }
@@ -7021,24 +7904,160 @@
   }
 
   .collections-toggle {
-    display: none;
+    display: inline-flex;
   }
 
-  .active-collection {
+  .folder-view {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 0 clamp(16px, 2.4vw, 28px) 14px;
+    padding: 14px 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-l);
+    background: var(--surface);
+  }
+
+  .folder-crumbs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    font-size: 12.5px;
+    color: var(--ink-3);
+  }
+
+  .folder-crumb {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    padding: 4px 6px;
+    border: 0;
+    border-radius: var(--r-s);
+    background: transparent;
+    color: var(--ink-2);
+    font-family: var(--f-ui);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  button.folder-crumb:hover {
+    background: var(--sunken);
+    color: var(--ink);
+  }
+
+  .folder-crumb.current {
+    color: var(--accent);
+    cursor: default;
+  }
+
+  .folder-sep {
+    color: var(--ink-3);
+    opacity: 0.7;
+  }
+
+  .folder-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .folder-head-text {
+    min-width: 0;
+  }
+
+  .folder-title {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 0 clamp(16px, 2.4vw, 28px) 12px;
-    color: var(--accent);
-    font-size: 13px;
-    font-weight: 600;
+    margin: 0;
+    font-size: 19px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
   }
 
-  .active-collection-name {
+  .folder-title :global(svg) {
+    flex: none;
+    color: var(--accent);
+  }
+
+  .folder-title span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .folder-sub {
+    margin: 3px 0 0;
+    font-size: 12.5px;
+    color: var(--ink-3);
+  }
+
+  .folder-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .folder-children {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .folder-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 240px;
+    min-height: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--raised);
+    color: var(--ink);
+    font-family: var(--f-ui);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      border-color var(--dur-fast) ease,
+      background var(--dur-fast) ease;
+  }
+
+  .folder-chip:hover {
+    border-color: var(--line-strong);
+    background: var(--sunken);
+  }
+
+  .folder-chip :global(svg) {
+    flex: none;
+    color: var(--accent);
+  }
+
+  .folder-chip-name {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .folder-chip-count {
+    flex: none;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
   }
 
   .detail-collections {
@@ -7233,6 +8252,15 @@
     animation: scrim-in 160ms ease;
   }
 
+  /* Stacked confirm/create dialogs sit above the picker or sheet that opened them. */
+  .scrim.top {
+    z-index: 32;
+  }
+
+  .sheet.collection-dialog {
+    z-index: 33;
+  }
+
   @keyframes scrim-in {
     from {
       opacity: 0;
@@ -7304,13 +8332,27 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    width: 204px;
+    width: 212px;
     padding: 6px;
     border: 1px solid var(--line);
     border-radius: var(--r-m);
     background: var(--overlay);
     box-shadow: var(--shadow-2);
     animation: menu-in 120ms var(--ease-out);
+  }
+
+  .menu-sep {
+    height: 1px;
+    margin: 4px 8px;
+    background: var(--line);
+  }
+
+  .reader-menu .book-menu-item {
+    min-height: 44px;
+  }
+
+  .book-menu.touch .book-menu-item {
+    min-height: 46px;
   }
 
   .book-menu.touch {
@@ -7365,6 +8407,13 @@
   .book-menu-item :global(svg) {
     flex: none;
     color: var(--ink-2);
+  }
+
+  .book-menu-item span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .book-menu-item:hover,
@@ -8499,12 +9548,21 @@
       display: inline-flex;
     }
 
-    .collections-toggle {
-      display: inline-flex;
-    }
-
     .sort {
       display: none;
+    }
+
+    .folder-view {
+      margin: 0 16px 12px;
+      padding: 12px 14px;
+    }
+
+    .folder-title {
+      font-size: 17px;
+    }
+
+    .folder-actions .button {
+      height: 40px;
     }
 
     .import-button {
@@ -8545,7 +9603,7 @@
       padding: 16px;
     }
 
-    .hero-cover {
+    .hero-cover-wrap {
       width: 84px;
     }
 
@@ -8790,6 +9848,33 @@
     .icon-button {
       width: 44px;
       height: 44px;
+    }
+
+    .download-badge,
+    .queue-wrap .download-badge,
+    .rows > li > .download-badge {
+      width: 44px;
+      height: 44px;
+    }
+
+    .queue-card.has-download {
+      padding-right: 60px;
+    }
+
+    .row.has-download {
+      padding-right: 62px;
+    }
+
+    .book-menu-item {
+      min-height: 44px;
+    }
+
+    .folder-chip {
+      min-height: 44px;
+    }
+
+    .folder-crumb {
+      min-height: 40px;
     }
 
     .icon-button.subtle {

@@ -133,6 +133,13 @@ export function collectionBookHashes(
   return hashes;
 }
 
+/** Direct subfolders of `parentId`, sorted by name; ignores self-parents. */
+export function collectionChildren(collections: Collection[], parentId: string): Collection[] {
+  return collections
+    .filter((collection) => collection.parentId === parentId && collection.id !== parentId)
+    .sort(byName);
+}
+
 /** Root → collection chain for breadcrumbs; safe on orphans and cycles. */
 export function collectionPath(collections: Collection[], id: string): Collection[] {
   const byId = new Map(collections.map((collection) => [collection.id, collection]));

@@ -3,6 +3,7 @@ import {
   FINISHED_THRESHOLD,
   filterBooks,
   formatCounts,
+  isCloudOnly,
   sortBooks,
   sortContinueReading,
   type LibraryBook,
@@ -21,6 +22,14 @@ const books: LibraryBook[] = [
   { hash: "ccc", path: "/notes/reading.md", format: "markdown", size: 12_000, addedAt: 200 },
   { hash: "ddd", path: "/notes/todo.txt", format: "txt", size: 500, addedAt: 200 },
 ];
+
+describe("isCloudOnly", () => {
+  it("is true only for rows explicitly marked as not downloaded", () => {
+    expect(isCloudOnly({ downloaded: false })).toBe(true);
+    expect(isCloudOnly({ downloaded: true })).toBe(false);
+    expect(isCloudOnly({})).toBe(false);
+  });
+});
 
 describe("formatCounts", () => {
   it("counts every format, including empty ones", () => {
