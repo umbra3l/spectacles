@@ -7,6 +7,7 @@ use tauri::{Manager, State};
 pub mod import;
 pub mod library;
 mod mobile_import;
+mod mobile_share;
 pub mod preview;
 pub mod store;
 pub mod sync;
@@ -76,6 +77,35 @@ async fn remove_book(state: State<'_, AppState>, hash: String) -> Result<bool, S
 async fn list_books(state: State<'_, AppState>) -> Result<Vec<StoredBook>, String> {
     let db_path = state.db_path.clone();
     run_blocking(move || crate::import::list_library(&db_path)).await
+}
+
+/// Local file paths of the selected books that are downloaded and still on disk.
+fn shareable_paths(db_path: &Path, hashes: &[String]) -> Result<Vec<String>, String> {
+    let store = store::LibraryStore::open(db_path).map_err(|error| error.to_string())?;
+    let mut paths = Vec::new();
+    for hash in hashes {
+        let Some(book) = store.get_book(hash).map_err(|error| error.to_string())? else {
+            continue;
+        };
+        if book.downloaded && Path::new(&book.path).is_file() {
+            paths.push(book.path);
+        }
+    }
+    if paths.is_empty() {
+        return Err("None of the selected books are downloaded on this device.".to_string());
+    }
+    Ok(paths)
+}
+
+#[tauri::command]
+async fn share_books(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    hashes: Vec<String>,
+) -> Result<usize, String> {
+    let db_path = state.db_path.clone();
+    let paths = run_blocking(move || shareable_paths(&db_path, &hashes)).await?;
+    mobile_share::share_files(&app, &paths)
 }
 
 #[tauri::command]
@@ -377,6 +407,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(mobile_import::init())
+        .plugin(mobile_share::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
@@ -398,6 +429,7 @@ pub fn run() {
             import_files,
             remove_book,
             list_books,
+            share_books,
             ensure_preview,
             save_progress,
             get_progress,
@@ -460,6 +492,37 @@ mod tests {
         assert!(
             !owned.parent().unwrap().exists(),
             "empty per-book folder is removed"
+        );
+    }
+
+    #[test]
+    fn shareable_paths_skips_cloud_only_missing_and_unknown_books() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let local = dir.path().join("books").join("u").join("book.epub");
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        fs::write(&local, b"epub").unwrap();
+        let local_path = local.to_string_lossy().into_owned();
+        let mut store = store::LibraryStore::open(&db_path).unwrap();
+        store
+            .add_synced_book("local", &local_path, "epub", 4, 1)
+            .unwrap();
+        store
+            .add_synced_book("missing", "/no/such/books/gone.epub", "epub", 4, 2)
+            .unwrap();
+        store.add_cloud_book("cloud", "epub", 4, 3).unwrap();
+        drop(store);
+
+        let selected = ["cloud", "local", "missing", "ghost"].map(String::from);
+        assert_eq!(
+            shareable_paths(&db_path, &selected).unwrap(),
+            vec![local_path]
+        );
+
+        let none = ["cloud", "missing", "ghost"].map(String::from);
+        assert_eq!(
+            shareable_paths(&db_path, &none).unwrap_err(),
+            "None of the selected books are downloaded on this device."
         );
     }
 }
