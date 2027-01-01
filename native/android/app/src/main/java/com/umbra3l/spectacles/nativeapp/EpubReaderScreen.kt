@@ -152,14 +152,16 @@ private fun EpubReaderSession(
     val relocated = remember { AtomicBoolean(false) }
     val lastStage = remember { AtomicReference("") }
     val lastConsole = remember { AtomicReference("") }
+    val lastDebug = remember { AtomicReference("") }
 
     // Appended to timeout/script failures so a screenshot tells us where it stopped.
     val diagnostics: () -> String = {
         val parts = listOfNotNull(
             lastStage.get().takeIf { it.isNotBlank() }?.let { "stage: $it" },
+            lastDebug.get().takeIf { it.isNotBlank() }?.let { "debug: $it" },
             lastConsole.get().takeIf { it.isNotBlank() }?.let { "console: $it" },
         )
-        if (parts.isEmpty()) "" else " (" + parts.joinToString("; ").take(160) + ")"
+        if (parts.isEmpty()) "" else " (" + parts.joinToString("; ").take(240) + ")"
     }
 
     // Bridge callbacks arrive on WebView's bridge thread; state changes hop to main.
@@ -242,6 +244,12 @@ private fun EpubReaderSession(
                     Log.d(EpubTag, "stage: $stage")
                 }
             },
+            debug = { json ->
+                if (!json.isNullOrBlank()) {
+                    lastDebug.set(json)
+                    Log.i(EpubTag, "debug: $json")
+                }
+            },
         )
     }
 
@@ -319,6 +327,7 @@ internal class EpubBridge(
     private val relocate: (String, Double) -> Unit,
     private val error: (String) -> Unit,
     private val stage: (String?) -> Unit,
+    private val debug: (String?) -> Unit,
 ) {
     @JavascriptInterface
     fun onReady() = ready()
@@ -331,6 +340,9 @@ internal class EpubBridge(
 
     @JavascriptInterface
     fun onStage(stage: String?) = stage(stage)
+
+    @JavascriptInterface
+    fun onDebug(json: String?) = debug(json)
 }
 
 /**

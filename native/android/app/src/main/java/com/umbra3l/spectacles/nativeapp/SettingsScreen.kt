@@ -1,5 +1,7 @@
 package com.umbra3l.spectacles.nativeapp
 
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,10 +23,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -42,6 +46,18 @@ fun SettingsScreen(
 ) {
     BackHandler(onBack = onBack)
     val colors = Stillwater.colors
+    val context = LocalContext.current
+    val versionName = remember {
+        runCatching {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+            info.versionName
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.1.0-native"
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -95,7 +111,7 @@ fun SettingsScreen(
 
         Text(text = "Spectacles Native preview", style = StillwaterType.count, color = colors.ink3)
         Text(
-            text = "Version 0.1.0-native · arm64",
+            text = "Version $versionName · arm64",
             style = StillwaterType.meta,
             color = colors.ink3,
             modifier = Modifier.padding(top = 2.dp),
