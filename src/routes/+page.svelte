@@ -31,6 +31,16 @@
     parseBookmarkPosition,
     type Bookmark,
   } from "$lib/bookmarks";
+  import {
+    buildCollectionTree,
+    collectionBookHashes,
+    collectionDescendantIds,
+    collectionPath,
+    flattenCollectionTree,
+    type Collection,
+    type CollectionBook,
+    type FlatCollection,
+  } from "$lib/collections";
   import { formatAdded, formatBytes, formatFormat, formatName, titleFromPath } from "$lib/format";
   import { ICONS, type IconName } from "$lib/icons";
   import { canHavePreview, ensurePreview, previews } from "$lib/previews.svelte";
@@ -138,6 +148,15 @@
     y: number;
   }
 
+  interface CollectionDialogState {
+    mode: "create" | "rename";
+    id: string | null;
+    parentId: string | null;
+    name: string;
+    error: string | null;
+    busy: boolean;
+  }
+
   const FORMAT_ORDER: LibraryBook["format"][] = ["epub", "pdf", "markdown", "txt"];
   const SIDEBAR_KEY = "spectacles.sidebar-collapsed";
   const OVERVIEW_KEY = "spectacles.overview-collapsed";
@@ -167,6 +186,20 @@
   let navSection = $state<"library" | "continue">("library");
   let settingsSheetOpen = $state(false);
   let mobileSearchOpen = $state(false);
+  let collections = $state<Collection[]>([]);
+  let collectionBooks = $state<CollectionBook[]>([]);
+  let activeCollectionId = $state<string | null>(null);
+  let expandedCollections = $state<Record<string, boolean>>({});
+  let collectionMenu = $state<{ collection: Collection; x: number; y: number } | null>(null);
+  let collectionMenuEl = $state<HTMLDivElement | null>(null);
+  let collectionDialog = $state<CollectionDialogState | null>(null);
+  let collectionInputEl = $state<HTMLInputElement | null>(null);
+  let deleteCollectionTarget = $state<Collection | null>(null);
+  let deletingCollection = $state(false);
+  let addToCollection = $state<LibraryBook | null>(null);
+  let addToCollectionError = $state<string | null>(null);
+  let collectionMembershipBusy = $state<string | null>(null);
+  let collectionsSheetOpen = $state(false);
 
   let themeMode = $state<ThemeMode>("auto");
   let systemDark = $state(false);
@@ -281,6 +314,24 @@
 
   async function refresh() {
     books = await invoke<LibraryBook[]>("list_books");
+    await loadCollections();
+  }
+
+  async function loadCollections() {
+    const [list, memberships] = await Promise.all([
+      invoke<Collection[]>("list_collections"),
+      invoke<CollectionBook[]>("list_collection_books"),
+    ]);
+    collections = list;
+    collectionBooks = memberships;
+  }
+
+  async function reloadCollectionBooks() {
+    try {
+      collectionBooks = await invoke<CollectionBook[]>("list_collection_books");
+    } catch (cause) {
+      error = `Could not refresh collections: ${String(cause)}`;
+    }
   }
 
   async function loadProgress() {
@@ -606,6 +657,9 @@
           book.hash === oldHash ? { ...book, hash: newHash, size } : book,
         );
         if (selectedHash === oldHash) selectedHash = newHash;
+        collectionBooks = collectionBooks.map((entry) =>
+          entry.hash === oldHash ? { ...entry, hash: newHash } : entry,
+        );
         if (oldHash in progress) {
           progress[newHash] = progress[oldHash];
           delete progress[oldHash];
@@ -2106,6 +2160,11 @@
     cancelAnimationFrame(selectionFrame);
     settingsOpen = false;
     sheetBook = null;
+    addToCollection = null;
+    collectionDialog = null;
+    deleteCollectionTarget = null;
+    collectionMenu = null;
+    collectionsSheetOpen = false;
     editing = false;
     draft = "";
     editError = null;
@@ -2372,7 +2431,7 @@
 
   const LONG_PRESS_MS = 450;
   const BOOK_MENU_W = 204;
-  const BOOK_MENU_H = 152;
+  const BOOK_MENU_H = 196;
   const BOOK_MENU_MARGIN = 8;
   let bookMenuReturnFocus: HTMLElement | null = null;
   let lastPointerType = "mouse";
@@ -2494,6 +2553,11 @@
     openBookSheet(book);
   }
 
+  function collectionsFromBookMenu(book: LibraryBook) {
+    closeBookMenu(false);
+    openAddToCollection(book);
+  }
+
   function removeFromBookMenu(book: LibraryBook) {
     closeBookMenu(false);
     openBookSheet(book);
@@ -2512,6 +2576,11 @@
   function onWindowPointerDown(event: PointerEvent) {
     lastPointerType = event.pointerType || "mouse";
     const target = event.target as Element | null;
+    if (collectionMenu && !target?.closest?.(".collection-menu")) {
+      closeCollectionMenu(false);
+      // This press only dismissed the menu; don't also trigger the row underneath.
+      suppressClickUntil = performance.now() + 250;
+    }
     if (bookMenu && !target?.closest?.(".book-menu")) {
       closeBookMenu(false);
       // This press only dismissed the menu; don't also trigger the book underneath.
@@ -2580,6 +2649,7 @@
     try {
       await invoke<boolean>("remove_book", { hash: book.hash });
       books = books.filter((entry) => entry.hash !== book.hash);
+      collectionBooks = collectionBooks.filter((entry) => entry.hash !== book.hash);
       if (progress[book.hash] !== undefined) {
         const next = { ...progress };
         delete next[book.hash];
@@ -2601,6 +2671,256 @@
     }
   }
 
+  // ---------- Collections ----------
+
+  const COLLECTION_MENU_W = 204;
+  const COLLECTION_MENU_H = 146;
+  const COLLECTION_MENU_MARGIN = 8;
+  let collectionMenuReturnFocus: HTMLElement | null = null;
+  let collectionDialogReturnFocus: HTMLElement | null = null;
+  let addToCollectionReturnFocus: HTMLElement | null = null;
+
+  function openLibrary() {
+    navSection = "library";
+    activeCollectionId = null;
+    selectedHash = null;
+    confirmRemove = null;
+  }
+
+  function selectCollection(id: string | null) {
+    if (performance.now() < suppressClickUntil) return;
+    activeCollectionId = id;
+    navSection = "library";
+    collectionsSheetOpen = false;
+    selectedHash = null;
+    confirmRemove = null;
+  }
+
+  function toggleCollectionExpanded(id: string) {
+    if (performance.now() < suppressClickUntil) return;
+    expandedCollections = { ...expandedCollections, [id]: !expandedCollections[id] };
+  }
+
+  function openCollectionMenu(event: MouseEvent, target: Collection) {
+    const anchor = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    collectionMenuReturnFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (anchor) {
+      const rect = anchor.getBoundingClientRect();
+      collectionMenu = {
+        collection: target,
+        x: Math.max(
+          COLLECTION_MENU_MARGIN,
+          Math.min(
+            rect.right - COLLECTION_MENU_W,
+            window.innerWidth - COLLECTION_MENU_W - COLLECTION_MENU_MARGIN,
+          ),
+        ),
+        y: Math.max(
+          COLLECTION_MENU_MARGIN,
+          Math.min(
+            rect.bottom + 4,
+            window.innerHeight - COLLECTION_MENU_H - COLLECTION_MENU_MARGIN,
+          ),
+        ),
+      };
+    } else {
+      collectionMenu = { collection: target, x: COLLECTION_MENU_MARGIN, y: COLLECTION_MENU_MARGIN };
+    }
+    void tick().then(() => {
+      if (collectionMenu) {
+        collectionMenuEl?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+      }
+    });
+  }
+
+  function closeCollectionMenu(restoreFocus = true) {
+    if (!collectionMenu) return;
+    collectionMenu = null;
+    const previous = collectionMenuReturnFocus;
+    collectionMenuReturnFocus = null;
+    if (restoreFocus && previous?.isConnected) void tick().then(() => previous.focus());
+  }
+
+  function onCollectionMenuKeydown(event: KeyboardEvent) {
+    onMenuKeydown(event, collectionMenuEl);
+  }
+
+  function openCollectionDialog(options: {
+    mode: "create" | "rename";
+    id?: string;
+    parentId: string | null;
+    name?: string;
+  }) {
+    collectionDialogReturnFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    collectionDialog = {
+      mode: options.mode,
+      id: options.id ?? null,
+      parentId: options.parentId,
+      name: options.name ?? "",
+      error: null,
+      busy: false,
+    };
+    void tick().then(() => {
+      collectionInputEl?.focus();
+      collectionInputEl?.select();
+    });
+  }
+
+  function closeCollectionDialog(restoreFocus = true) {
+    if (!collectionDialog) return;
+    const previous = collectionDialogReturnFocus;
+    collectionDialogReturnFocus = null;
+    collectionDialog = null;
+    if (restoreFocus && previous?.isConnected) void tick().then(() => previous.focus());
+  }
+
+  function newSubfolderFromMenu(collection: Collection) {
+    closeCollectionMenu(false);
+    expandedCollections = { ...expandedCollections, [collection.id]: true };
+    openCollectionDialog({ mode: "create", parentId: collection.id });
+  }
+
+  function renameCollectionFromMenu(collection: Collection) {
+    closeCollectionMenu(false);
+    openCollectionDialog({
+      mode: "rename",
+      id: collection.id,
+      parentId: collection.parentId,
+      name: collection.name,
+    });
+  }
+
+  function deleteCollectionFromMenu(collection: Collection) {
+    closeCollectionMenu(false);
+    deleteCollectionTarget = collection;
+  }
+
+  async function submitCollectionDialog() {
+    const dialog = collectionDialog;
+    if (!dialog || dialog.busy) return;
+    const name = dialog.name.trim();
+    if (name.length === 0) {
+      collectionDialog = { ...dialog, error: "Give this folder a name." };
+      return;
+    }
+    if (name.length > 200) {
+      collectionDialog = { ...dialog, error: "Folder names can be at most 200 characters." };
+      return;
+    }
+    collectionDialog = { ...dialog, busy: true, error: null };
+    try {
+      if (dialog.mode === "create") {
+        const created = await invoke<Collection>("create_collection", {
+          name,
+          parentId: dialog.parentId,
+        });
+        collections = [...collections, created];
+        if (dialog.parentId) {
+          expandedCollections = { ...expandedCollections, [dialog.parentId]: true };
+        }
+      } else if (dialog.id) {
+        const renamed = await invoke<boolean>("rename_collection", { id: dialog.id, name });
+        if (!renamed) throw new Error("this folder no longer exists");
+        collections = collections.map((item) =>
+          item.id === dialog.id ? { ...item, name } : item,
+        );
+      }
+      scheduleSync(800);
+      closeCollectionDialog();
+    } catch (cause) {
+      if (collectionDialog) {
+        collectionDialog = { ...collectionDialog, busy: false, error: String(cause) };
+      }
+    }
+  }
+
+  async function confirmDeleteCollection() {
+    const target = deleteCollectionTarget;
+    if (!target || deletingCollection) return;
+    deletingCollection = true;
+    const removedIds = new Set([target.id, ...collectionDescendantIds(collectionTree, target.id)]);
+    try {
+      await invoke<boolean>("delete_collection", { id: target.id });
+      collections = collections.filter((item) => !removedIds.has(item.id));
+      collectionBooks = collectionBooks.filter((entry) => !removedIds.has(entry.collectionId));
+      if (activeCollectionId && removedIds.has(activeCollectionId)) activeCollectionId = null;
+      deleteCollectionTarget = null;
+      await reloadCollectionBooks();
+      scheduleSync(800);
+      flashStatus(`Deleted “${target.name}”. Books stay in your library.`);
+    } catch (cause) {
+      deleteCollectionTarget = null;
+      error = `Could not delete folder: ${String(cause)}`;
+    } finally {
+      deletingCollection = false;
+    }
+  }
+
+  function openAddToCollection(book: LibraryBook) {
+    addToCollectionReturnFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    addToCollection = book;
+    addToCollectionError = null;
+    void tick().then(() => {
+      if (!addToCollection) return;
+      const first = document.querySelector<HTMLInputElement>(
+        ".add-to-collection-sheet input[type='checkbox']",
+      );
+      if (first) first.focus();
+      else document.querySelector<HTMLButtonElement>(".add-to-collection-sheet .icon-button")?.focus();
+    });
+  }
+
+  function closeAddToCollection(restoreFocus = true) {
+    if (!addToCollection) return;
+    addToCollection = null;
+    addToCollectionError = null;
+    const previous = addToCollectionReturnFocus;
+    addToCollectionReturnFocus = null;
+    if (restoreFocus && previous?.isConnected) void tick().then(() => previous.focus());
+  }
+
+  function bookInCollection(collectionId: string, hash: string): boolean {
+    return collectionBooks.some(
+      (entry) => entry.collectionId === collectionId && entry.hash === hash,
+    );
+  }
+
+  async function toggleBookInCollection(collectionId: string, hash: string) {
+    if (collectionMembershipBusy) return;
+    collectionMembershipBusy = collectionId;
+    addToCollectionError = null;
+    try {
+      if (bookInCollection(collectionId, hash)) {
+        await invoke<boolean>("remove_book_from_collection", { collectionId, hash });
+      } else {
+        await invoke("add_book_to_collection", { collectionId, hash });
+      }
+      await reloadCollectionBooks();
+      scheduleSync(800);
+    } catch (cause) {
+      addToCollectionError = `Could not update collection: ${String(cause)}`;
+    } finally {
+      collectionMembershipBusy = null;
+    }
+  }
+
+  function bookCollectionPaths(hash: string): string[] {
+    const ids = new Set(
+      collectionBooks.filter((entry) => entry.hash === hash).map((entry) => entry.collectionId),
+    );
+    if (ids.size === 0) return [];
+    return flatCollections
+      .filter((item) => ids.has(item.collection.id))
+      .map((item) =>
+        collectionPath(collections, item.collection.id)
+          .map((entry) => entry.name)
+          .join(" / "),
+      );
+  }
+
   function clearFilters() {
     query = "";
     formatFilter = "all";
@@ -2608,6 +2928,26 @@
 
   /** Dismiss the topmost transient layer. Returns false at the library root. */
   function handleBack(): boolean {
+    if (collectionDialog) {
+      closeCollectionDialog();
+      return true;
+    }
+    if (deleteCollectionTarget) {
+      deleteCollectionTarget = null;
+      return true;
+    }
+    if (collectionMenu) {
+      closeCollectionMenu();
+      return true;
+    }
+    if (addToCollection) {
+      closeAddToCollection();
+      return true;
+    }
+    if (collectionsSheetOpen) {
+      collectionsSheetOpen = false;
+      return true;
+    }
     if (bookMenu) {
       closeBookMenu();
       return true;
@@ -2761,10 +3101,53 @@
     }
   }
 
-  const counts = $derived(formatCounts(books));
-  const visible = $derived(sortBooks(filterBooks(books, query, formatFilter), sortMode));
+  const collectionTree = $derived(buildCollectionTree(collections));
+  const flatCollections = $derived(flattenCollectionTree(collectionTree));
+  const visibleCollectionRows = $derived.by(() => {
+    const hidden = new Set<string>();
+    const rows: FlatCollection[] = [];
+    for (const item of flatCollections) {
+      if (item.parentId && hidden.has(item.parentId)) {
+        hidden.add(item.collection.id);
+        continue;
+      }
+      rows.push(item);
+      if (item.hasChildren && !expandedCollections[item.collection.id]) {
+        hidden.add(item.collection.id);
+      }
+    }
+    return rows;
+  });
+  const activeCollection = $derived(
+    activeCollectionId
+      ? (collections.find((item) => item.id === activeCollectionId) ?? null)
+      : null,
+  );
+  const activeCollectionPath = $derived(
+    activeCollection ? collectionPath(collections, activeCollection.id) : [],
+  );
+  const collectionCounts = $derived.by(() => {
+    const record: Record<string, number> = {};
+    for (const item of collections) {
+      record[item.id] = collectionBookHashes(collectionBooks, collectionTree, item.id).length;
+    }
+    return record;
+  });
+  const activeCollectionHashes = $derived(
+    activeCollectionId
+      ? new Set(collectionBookHashes(collectionBooks, collectionTree, activeCollectionId))
+      : null,
+  );
+  const scopedBooks = $derived(
+    activeCollectionHashes
+      ? books.filter((book) => activeCollectionHashes.has(book.hash))
+      : books,
+  );
+  const counts = $derived(formatCounts(scopedBooks));
+  const visible = $derived(sortBooks(filterBooks(scopedBooks, query, formatFilter), sortMode));
   const selected = $derived(visible.find((book) => book.hash === selectedHash) ?? null);
   const totalSize = $derived(books.reduce((sum, book) => sum + book.size, 0));
+  const scopedSize = $derived(scopedBooks.reduce((sum, book) => sum + book.size, 0));
   const readingProgress = $derived.by(() => {
     const record: Record<string, ReadingProgress> = {};
     for (const hash of Object.keys(progress)) {
@@ -2776,14 +3159,20 @@
   const shelfBooks = $derived(inProgress.slice(0, 3));
   const heroBook = $derived(inProgress[0] ?? null);
   const viewTitle = $derived(
-    navSection === "continue" ? "Continue reading" : formatFilter === "all" ? "Library" : formatName(formatFilter),
+    navSection === "continue"
+      ? "Continue reading"
+      : activeCollection
+        ? activeCollectionPath.map((item) => item.name).join(" / ") || "Library"
+        : formatFilter === "all"
+          ? "Library"
+          : formatName(formatFilter),
   );
   const viewCount = $derived(
     navSection === "continue"
       ? plural(inProgress.length, "book")
-      : visible.length === books.length
-        ? `${plural(books.length, "book")} · ${formatBytes(totalSize)}`
-        : `${visible.length} of ${plural(books.length, "book")}`,
+      : visible.length === scopedBooks.length
+        ? `${plural(scopedBooks.length, "book")} · ${formatBytes(scopedSize)}`
+        : `${visible.length} of ${plural(scopedBooks.length, "book")}`,
   );
   const phoneReader = $derived(viewportWidth <= 760);
   const currentBookmark = $derived.by(() => {
@@ -2847,6 +3236,13 @@
     void mode;
     void layers;
     pokeChrome();
+  });
+
+  // A synced delete can remove the active folder; fall back to the whole library.
+  $effect(() => {
+    if (activeCollectionId && !collections.some((item) => item.id === activeCollectionId)) {
+      activeCollectionId = null;
+    }
   });
 </script>
 
@@ -2941,6 +3337,59 @@
     aria-label="Reading position"
     aria-valuetext={formatPercent(scrubValue)}
   />
+{/snippet}
+
+{#snippet collectionList()}
+  {#if visibleCollectionRows.length === 0}
+    <p class="collections-empty">No folders yet. Create one to group books.</p>
+  {:else}
+    <ul class="collection-tree">
+      {#each visibleCollectionRows as row (row.collection.id)}
+        {@const collection = row.collection}
+        <li
+          class="collection-row"
+          class:active={activeCollectionId === collection.id}
+          style="--depth: {Math.min(row.depth, 4)}"
+        >
+          {#if row.hasChildren}
+            <button
+              class="collection-toggle"
+              type="button"
+              aria-label={expandedCollections[collection.id]
+                ? `Collapse ${collection.name}`
+                : `Expand ${collection.name}`}
+              aria-expanded={!!expandedCollections[collection.id]}
+              onclick={() => toggleCollectionExpanded(collection.id)}
+            >
+              {@render icon(expandedCollections[collection.id] ? "chevronDown" : "chevronRight", 14)}
+            </button>
+          {:else}
+            <span class="collection-toggle" aria-hidden="true"></span>
+          {/if}
+          <button
+            class="collection-select"
+            type="button"
+            aria-pressed={activeCollectionId === collection.id}
+            onclick={() => selectCollection(collection.id)}
+          >
+            {@render icon("folder", 17)}
+            <span class="collection-name">{collection.name}</span>
+            <span class="collection-count">{collectionCounts[collection.id] ?? 0}</span>
+          </button>
+          <button
+            class="icon-button subtle collection-more"
+            type="button"
+            aria-label={`Actions for ${collection.name}`}
+            aria-haspopup="menu"
+            aria-expanded={collectionMenu?.collection.id === collection.id}
+            onclick={(event) => openCollectionMenu(event, collection)}
+          >
+            {@render icon("dots", 16)}
+          </button>
+        </li>
+      {/each}
+    </ul>
+  {/if}
 {/snippet}
 
 <div class="stage">
@@ -3641,7 +4090,7 @@
           class:active={navSection === "library"}
           type="button"
           aria-pressed={navSection === "library"}
-          onclick={() => (navSection = "library")}
+          onclick={openLibrary}
         >
           {@render icon("home", 18)}
           <span>Library</span>
@@ -3669,6 +4118,24 @@
         </button>
       </nav>
 
+      {#if navSection === "library"}
+        <nav class="side-nav collections" aria-label="Collections">
+          <div class="nav-head">
+            <p class="nav-label">Collections</p>
+            <button
+              class="icon-button subtle collection-add"
+              type="button"
+              onclick={() => openCollectionDialog({ mode: "create", parentId: null })}
+              aria-label="New folder"
+              title="New folder"
+            >
+              {@render icon("plus", 16)}
+            </button>
+          </div>
+          {@render collectionList()}
+        </nav>
+      {/if}
+
       {#if books.length > 0 && navSection === "library"}
         <nav class="side-nav formats" aria-label="Format filters">
           <p class="nav-label">Formats</p>
@@ -3681,7 +4148,7 @@
           >
             {@render icon("grid", 18)}
             <span>All books</span>
-            <span class="nav-count">{books.length}</span>
+            <span class="nav-count">{scopedBooks.length}</span>
           </button>
           {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
             <button
@@ -3723,7 +4190,7 @@
           aria-label="Library ({books.length})"
           aria-pressed={navSection === "library"}
           title="Library"
-          onclick={() => (navSection = "library")}
+          onclick={openLibrary}
         >
           {@render icon("home", 18)}
         </button>
@@ -3798,6 +4265,17 @@
         </button>
 
         {#if navSection === "library"}
+          <button
+            class="icon-button collections-toggle"
+            class:active={activeCollectionId !== null}
+            type="button"
+            aria-label="Collections"
+            aria-expanded={collectionsSheetOpen}
+            title="Collections"
+            onclick={() => (collectionsSheetOpen = true)}
+          >
+            {@render icon("folder", 18)}
+          </button>
           <label class="sort">
             {@render icon("sort", 15)}
             <span class="sr-only">Sort books</span>
@@ -3864,7 +4342,7 @@
           aria-pressed={formatFilter === "all"}
           onclick={() => (formatFilter = "all")}
         >
-          All<span class="chip-count">{books.length}</span>
+          All<span class="chip-count">{scopedBooks.length}</span>
         </button>
         {#each FORMAT_ORDER.filter((format) => counts[format] > 0) as format (format)}
           <button
@@ -3877,6 +4355,24 @@
             {formatName(format)}<span class="chip-count">{counts[format]}</span>
           </button>
         {/each}
+      </div>
+    {/if}
+
+    {#if navSection === "library" && activeCollection}
+      <div class="active-collection" role="status">
+        {@render icon("folder", 15)}
+        <span class="active-collection-name">
+          {activeCollectionPath.map((item) => item.name).join(" / ")}
+        </span>
+        <button
+          class="icon-button subtle"
+          type="button"
+          onclick={() => selectCollection(null)}
+          aria-label="Clear folder filter"
+          title="Show all books"
+        >
+          {@render icon("close", 14)}
+        </button>
       </div>
     {/if}
 
@@ -3977,7 +4473,7 @@
             class="gallery-pane"
             in:fade={{ duration: prefersReducedMotion.current ? 0 : 150 }}
           >
-            {#if heroBook}
+            {#if heroBook && !activeCollectionId}
               {@const heroPreview = previews[heroBook.hash]}
               {@const heroPercent = progress[heroBook.hash] ?? 0}
               <section class="continue-hero" aria-label="Continue reading">
@@ -4014,10 +4510,19 @@
               </section>
             {/if}
             {#if visible.length === 0}
-              <div class="no-matches">
-                <p>No books match{query.trim() ? ` “${query.trim()}”` : ""}.</p>
-                <button class="text-action" type="button" onclick={clearFilters}>Clear filters</button>
-              </div>
+              {#if activeCollection && scopedBooks.length === 0}
+                <div class="no-matches collection-empty">
+                  <p>No books in this folder yet — add from a book’s details.</p>
+                  <button class="text-action" type="button" onclick={() => selectCollection(null)}>
+                    Browse library
+                  </button>
+                </div>
+              {:else}
+                <div class="no-matches">
+                  <p>No books match{query.trim() ? ` “${query.trim()}”` : ""}.</p>
+                  <button class="text-action" type="button" onclick={clearFilters}>Clear filters</button>
+                </div>
+              {/if}
             {:else}
               <ul class="gallery">
                 {#each visible as book, index (book.hash)}
@@ -4077,10 +4582,19 @@
             </div>
 
             {#if visible.length === 0}
-              <div class="no-matches">
-                <p>No books match{query.trim() ? ` “${query.trim()}”` : ""}.</p>
-                <button class="text-action" type="button" onclick={clearFilters}>Clear filters</button>
-              </div>
+              {#if activeCollection && scopedBooks.length === 0}
+                <div class="no-matches collection-empty">
+                  <p>No books in this folder yet — add from a book’s details.</p>
+                  <button class="text-action" type="button" onclick={() => selectCollection(null)}>
+                    Browse library
+                  </button>
+                </div>
+              {:else}
+                <div class="no-matches">
+                  <p>No books match{query.trim() ? ` “${query.trim()}”` : ""}.</p>
+                  <button class="text-action" type="button" onclick={clearFilters}>Clear filters</button>
+                </div>
+              {/if}
             {:else}
               <ul class="rows">
                 {#each visible as book, index (book.hash)}
@@ -4142,6 +4656,7 @@
               >
               {#if selected}
                 {@const detailPreview = previews[selected.hash]}
+                {@const selectedCollections = bookCollectionPaths(selected.hash)}
                 <div class="detail-cover">
                   {@render coverContent(selected, detailPreview, "18px")}
                 </div>
@@ -4158,6 +4673,19 @@
                   <div><dt>Hash</dt><dd class="mono break">{selected.hash.slice(0, 16)}…</dd></div>
                   <div><dt>Path</dt><dd class="mono break">{selected.path}</dd></div>
                 </dl>
+                <div class="detail-collections">
+                  <p class="overview-label">Collections</p>
+                  {#if selectedCollections.length > 0}
+                    <p class="detail-collection-paths">{selectedCollections.join(" · ")}</p>
+                  {/if}
+                  <button
+                    class="collection-action"
+                    type="button"
+                    onclick={() => openAddToCollection(selected)}
+                  >
+                    {@render icon("folderPlus", 15)} Add to collection
+                  </button>
+                </div>
                 {#if confirmRemove === selected.hash}
                   <div class="remove-confirm">
                     <p>Remove from your library? The file stays on disk.</p>
@@ -4284,7 +4812,7 @@
         class:active={navSection === "library"}
         type="button"
         aria-pressed={navSection === "library"}
-        onclick={() => (navSection = "library")}
+        onclick={openLibrary}
       >
         {@render icon("home", 20)}
         <span>Library</span>
@@ -4455,6 +4983,7 @@
 {#if sheetBook}
   {@const book = sheetBook}
   {@const sheetPreview = previews[book.hash]}
+  {@const sheetCollections = bookCollectionPaths(book.hash)}
   <button
     class="scrim"
     type="button"
@@ -4490,6 +5019,15 @@
       <div><dt>Hash</dt><dd class="mono break">{book.hash.slice(0, 16)}…</dd></div>
       <div><dt>Path</dt><dd class="mono break">{book.path}</dd></div>
     </dl>
+    <div class="detail-collections">
+      <p class="overview-label">Collections</p>
+      {#if sheetCollections.length > 0}
+        <p class="detail-collection-paths">{sheetCollections.join(" · ")}</p>
+      {/if}
+      <button class="collection-action" type="button" onclick={() => openAddToCollection(book)}>
+        {@render icon("folderPlus", 15)} Add to collection
+      </button>
+    </div>
     {#if confirmRemove === book.hash}
       <div class="remove-confirm">
         <p>Remove from your library? The file stays on disk.</p>
@@ -4520,6 +5058,238 @@
   </div>
 {/if}
 
+{#if collectionsSheetOpen}
+  <button
+    class="scrim"
+    type="button"
+    aria-label="Close collections"
+    onclick={() => (collectionsSheetOpen = false)}
+  ></button>
+  <div class="sheet collections-sheet" role="dialog" aria-modal="true" aria-label="Collections">
+    <header class="sheet-head">
+      <div>
+        <h2>Collections</h2>
+        <p class="sheet-sub">Folders group books without moving files</p>
+      </div>
+      <button
+        class="icon-button"
+        type="button"
+        onclick={() => (collectionsSheetOpen = false)}
+        aria-label="Close collections"
+        title="Close"
+      >
+        {@render icon("close", 18)}
+      </button>
+    </header>
+    <div class="sheet-toolbar">
+      <button
+        class="button ghost"
+        type="button"
+        onclick={() => openCollectionDialog({ mode: "create", parentId: null })}
+      >
+        {@render icon("folderPlus", 16)} New folder
+      </button>
+      {#if activeCollection}
+        <button class="text-button" type="button" onclick={() => selectCollection(null)}>
+          All books
+        </button>
+      {/if}
+    </div>
+    {@render collectionList()}
+  </div>
+{/if}
+
+{#if addToCollection}
+  {@const addBook = addToCollection}
+  <button
+    class="scrim"
+    type="button"
+    aria-label="Close collections"
+    onclick={() => closeAddToCollection()}
+  ></button>
+  <div
+    class="sheet add-to-collection-sheet"
+    role="dialog"
+    aria-modal="true"
+    aria-label={`Collections for ${titleFromPath(addBook.path)}`}
+  >
+    <header class="sheet-head">
+      <div>
+        <h2>Add to collection</h2>
+        <p class="sheet-sub">{titleFromPath(addBook.path)}</p>
+      </div>
+      <button
+        class="icon-button"
+        type="button"
+        onclick={() => closeAddToCollection()}
+        aria-label="Close collections"
+        title="Close"
+      >
+        {@render icon("close", 18)}
+      </button>
+    </header>
+    {#if addToCollectionError}
+      <p class="sync-error" role="alert">{addToCollectionError}</p>
+    {/if}
+    {#if flatCollections.length === 0}
+      <p class="notes-empty">No folders yet. Create one to group this book.</p>
+    {:else}
+      <ul class="collection-checks">
+        {#each flatCollections as item (item.collection.id)}
+          {@const inCollection = bookInCollection(item.collection.id, addBook.hash)}
+          <li>
+            <label
+              class="collection-check"
+              class:checked={inCollection}
+              style="--depth: {Math.min(item.depth, 4)}"
+            >
+              <input
+                type="checkbox"
+                checked={inCollection}
+                disabled={collectionMembershipBusy === item.collection.id}
+                onchange={() => void toggleBookInCollection(item.collection.id, addBook.hash)}
+              />
+              {@render icon("folder", 16)}
+              <span>{item.collection.name}</span>
+            </label>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <button
+      class="button ghost wide"
+      type="button"
+      onclick={() => openCollectionDialog({ mode: "create", parentId: null })}
+    >
+      {@render icon("folderPlus", 16)} New folder
+    </button>
+  </div>
+{/if}
+
+{#if collectionDialog}
+  {@const dialog = collectionDialog}
+  <button
+    class="scrim"
+    type="button"
+    aria-label="Close folder dialog"
+    onclick={() => closeCollectionDialog()}
+  ></button>
+  <div
+    class="sheet collection-dialog"
+    role="dialog"
+    aria-modal="true"
+    aria-label={dialog.mode === "create" ? "New folder" : "Rename folder"}
+  >
+    <header class="sheet-head">
+      <div>
+        <h2>{dialog.mode === "create" ? (dialog.parentId ? "New subfolder" : "New folder") : "Rename folder"}</h2>
+        {#if dialog.mode === "create" && dialog.parentId}
+          <p class="sheet-sub">
+            Inside {collections.find((item) => item.id === dialog.parentId)?.name ?? "folder"}
+          </p>
+        {/if}
+      </div>
+      <button
+        class="icon-button"
+        type="button"
+        onclick={() => closeCollectionDialog()}
+        aria-label="Close"
+        disabled={dialog.busy}
+      >
+        {@render icon("close", 18)}
+      </button>
+    </header>
+    <form
+      class="collection-form"
+      onsubmit={(event) => {
+        event.preventDefault();
+        void submitCollectionDialog();
+      }}
+    >
+      <label class="field">
+        <span>Folder name</span>
+        <input
+          bind:this={collectionInputEl}
+          type="text"
+          bind:value={dialog.name}
+          maxlength="200"
+          placeholder="e.g. Research"
+          autocomplete="off"
+          spellcheck="false"
+          disabled={dialog.busy}
+        />
+      </label>
+      {#if dialog.error}
+        <p class="sync-error" role="alert">{dialog.error}</p>
+      {/if}
+      <div class="sync-actions">
+        <button class="button primary" type="submit" disabled={dialog.busy}>
+          {dialog.busy ? "Saving…" : dialog.mode === "create" ? "Create" : "Save"}
+        </button>
+        <button
+          class="button ghost"
+          type="button"
+          onclick={() => closeCollectionDialog()}
+          disabled={dialog.busy}
+        >
+          Cancel
+        </button>
+      </div>
+    </form>
+  </div>
+{/if}
+
+{#if deleteCollectionTarget}
+  {@const target = deleteCollectionTarget}
+  <button
+    class="scrim"
+    type="button"
+    aria-label="Close delete confirmation"
+    onclick={() => (deleteCollectionTarget = null)}
+  ></button>
+  <div
+    class="sheet collection-dialog"
+    role="alertdialog"
+    aria-modal="true"
+    aria-label={`Delete ${target.name}`}
+  >
+    <header class="sheet-head">
+      <h2>Delete folder?</h2>
+      <button
+        class="icon-button"
+        type="button"
+        onclick={() => (deleteCollectionTarget = null)}
+        aria-label="Close"
+        disabled={deletingCollection}
+      >
+        {@render icon("close", 18)}
+      </button>
+    </header>
+    <p class="sheet-note collection-delete-note">
+      “{target.name}” and its subfolders will be deleted. Books stay in your library — only their
+      folder assignments are removed.
+    </p>
+    <div class="sync-actions">
+      <button
+        class="button danger"
+        type="button"
+        onclick={() => void confirmDeleteCollection()}
+        disabled={deletingCollection}
+      >
+        {deletingCollection ? "Deleting…" : "Delete folder"}
+      </button>
+      <button
+        class="button ghost"
+        type="button"
+        onclick={() => (deleteCollectionTarget = null)}
+        disabled={deletingCollection}
+      >
+        Cancel
+      </button>
+    </div>
+  </div>
+{/if}
+
 {/if}
 
 {#if bookMenu}
@@ -4542,9 +5312,54 @@
       {@render icon("book", 16)}
       <span>Book details</span>
     </button>
+    <button class="book-menu-item" role="menuitem" type="button" onclick={() => collectionsFromBookMenu(menuBook)}>
+      {@render icon("folderPlus", 16)}
+      <span>Add to collection</span>
+    </button>
     <button class="book-menu-item danger" role="menuitem" type="button" onclick={() => removeFromBookMenu(menuBook)}>
       {@render icon("trash", 16)}
       <span>Remove from library</span>
+    </button>
+  </div>
+{/if}
+
+{#if collectionMenu}
+  {@const menuCollection = collectionMenu.collection}
+  <div
+    class="book-menu collection-menu"
+    role="menu"
+    aria-label={`Actions for ${menuCollection.name}`}
+    tabindex="-1"
+    bind:this={collectionMenuEl}
+    style={`left: ${collectionMenu.x}px; top: ${collectionMenu.y}px`}
+    onkeydown={onCollectionMenuKeydown}
+  >
+    <button
+      class="book-menu-item"
+      role="menuitem"
+      type="button"
+      onclick={() => newSubfolderFromMenu(menuCollection)}
+    >
+      {@render icon("folderPlus", 16)}
+      <span>New subfolder</span>
+    </button>
+    <button
+      class="book-menu-item"
+      role="menuitem"
+      type="button"
+      onclick={() => renameCollectionFromMenu(menuCollection)}
+    >
+      {@render icon("edit", 16)}
+      <span>Rename</span>
+    </button>
+    <button
+      class="book-menu-item danger"
+      role="menuitem"
+      type="button"
+      onclick={() => deleteCollectionFromMenu(menuCollection)}
+    >
+      {@render icon("trash", 16)}
+      <span>Delete</span>
     </button>
   </div>
 {/if}
@@ -5061,10 +5876,13 @@
   }
 
   .view-title {
+    min-width: 0;
     margin: 0;
+    overflow: hidden;
     font-size: 24px;
     font-weight: 800;
     letter-spacing: -0.02em;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
 
@@ -6066,6 +6884,274 @@
   .remove-actions {
     display: flex;
     gap: 8px;
+  }
+
+  /* ---------- Collections ---------- */
+
+  .side-nav.collections {
+    flex: 0 1 auto;
+    min-height: 0;
+    margin-top: 6px;
+    overflow-y: auto;
+  }
+
+  .nav-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .nav-head .nav-label {
+    margin-bottom: 2px;
+  }
+
+  .collection-add {
+    flex: none;
+    margin-right: 2px;
+  }
+
+  .collection-tree {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .collection-row {
+    display: flex;
+    align-items: center;
+    min-height: 34px;
+    padding-left: calc(var(--depth, 0) * 14px);
+    border-radius: var(--r-m);
+  }
+
+  .collection-row:hover {
+    background: color-mix(in srgb, var(--ink) 5%, transparent);
+  }
+
+  .collection-row.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .collection-toggle {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-s);
+    background: transparent;
+    color: var(--ink-3);
+    cursor: pointer;
+  }
+
+  button.collection-toggle:hover {
+    color: var(--ink);
+  }
+
+  .collection-select {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    min-height: 34px;
+    padding: 4px 2px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .collection-select :global(svg) {
+    flex: none;
+    color: var(--ink-2);
+  }
+
+  .collection-row.active .collection-select :global(svg) {
+    color: var(--accent);
+  }
+
+  .collection-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .collection-count {
+    flex: none;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+  }
+
+  .collection-row.active .collection-count {
+    color: var(--accent);
+  }
+
+  .collection-more {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    opacity: 0.6;
+  }
+
+  .collection-row:hover .collection-more,
+  .collection-more:focus-visible {
+    opacity: 1;
+  }
+
+  .collections-empty {
+    margin: 2px 10px 8px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--ink-3);
+  }
+
+  .collections-toggle {
+    display: none;
+  }
+
+  .active-collection {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 clamp(16px, 2.4vw, 28px) 12px;
+    color: var(--accent);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .active-collection-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .detail-collections {
+    margin-top: 18px;
+  }
+
+  .detail-collection-paths {
+    margin: 4px 0 6px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+  }
+
+  .collection-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 0;
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: color var(--dur-fast) ease;
+  }
+
+  .collection-action:hover {
+    color: var(--accent-strong);
+  }
+
+  .sheet-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .sheet .collection-tree {
+    margin: 0 -6px;
+  }
+
+  .sheet .collection-row {
+    min-height: 44px;
+  }
+
+  .sheet .collection-toggle {
+    width: 30px;
+    height: 44px;
+  }
+
+  .sheet .collection-select {
+    min-height: 44px;
+    font-size: 14px;
+  }
+
+  .collection-checks {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 46dvh;
+    margin: 0 0 14px;
+    padding: 0;
+    overflow-y: auto;
+    list-style: none;
+  }
+
+  .collection-check {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    padding: 4px 8px 4px calc(8px + var(--depth, 0) * 16px);
+    border-radius: var(--r-s);
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink);
+    cursor: pointer;
+  }
+
+  .collection-check:hover {
+    background: var(--sunken);
+  }
+
+  .collection-check input {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .collection-check :global(svg) {
+    flex: none;
+    color: var(--ink-3);
+  }
+
+  .collection-check.checked :global(svg) {
+    color: var(--accent);
+  }
+
+  .collection-form {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .collection-delete-note {
+    margin: 0 0 16px;
+    font-size: 13.5px;
+    color: var(--ink-2);
   }
 
   /* ---------- Message bar ---------- */
@@ -7413,6 +8499,10 @@
       display: inline-flex;
     }
 
+    .collections-toggle {
+      display: inline-flex;
+    }
+
     .sort {
       display: none;
     }
@@ -7717,6 +8807,27 @@
     }
 
     .nav-item {
+      min-height: 44px;
+    }
+
+    .collection-row,
+    .collection-select {
+      min-height: 44px;
+    }
+
+    .collection-toggle {
+      width: 30px;
+      height: 44px;
+    }
+
+    .collection-more {
+      width: 40px;
+      height: 40px;
+    }
+
+    .collection-action {
+      display: inline-flex;
+      align-items: center;
       min-height: 44px;
     }
 
