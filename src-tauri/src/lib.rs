@@ -122,6 +122,11 @@ async fn list_progress(state: State<'_, AppState>) -> Result<Vec<store::Progress
 }
 
 #[tauri::command]
+fn exit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
 async fn read_text(state: State<'_, AppState>, hash: String) -> Result<String, String> {
     let db_path = state.db_path.clone();
     run_blocking(move || import::read_book_text(&db_path, &hash)).await
@@ -306,7 +311,8 @@ pub fn run() {
             sync_now,
             read_text,
             read_book_bytes,
-            save_book_text
+            save_book_text,
+            exit_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
