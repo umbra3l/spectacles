@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildCollectionTree,
   collectionBookHashes,
+  collectionChildren,
   collectionDescendantIds,
   collectionPath,
   flattenCollectionTree,
@@ -105,6 +106,18 @@ describe("collectionBookHashes", () => {
   it("returns only direct members for leaf and unknown collections", () => {
     expect(collectionBookHashes(memberships, tree, "scifi")).toEqual(["b1", "b4"]);
     expect(collectionBookHashes(memberships, tree, "unknown")).toEqual([]);
+  });
+});
+
+describe("collectionChildren", () => {
+  it("returns direct subfolders sorted by name and ignores self-parents", () => {
+    expect(collectionChildren(collections, "fiction").map((item) => item.id)).toEqual([
+      "classics",
+      "scifi",
+    ]);
+    expect(collectionChildren(collections, "scifi")).toEqual([]);
+    const cyclic = [collection("a", "A", "a"), collection("b", "B", "a")];
+    expect(collectionChildren(cyclic, "a").map((item) => item.id)).toEqual(["b"]);
   });
 });
 

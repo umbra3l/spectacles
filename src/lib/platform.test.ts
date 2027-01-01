@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { isInteractiveTarget, isTouchLayout } from "./platform";
+import { isInteractiveTarget, isNativeMenuTarget, isTouchLayout } from "./platform";
 
 // vitest runs in node (no DOM); stub the bits of window the helper reads.
 function stubWindow(coarse: boolean, innerWidth: number) {
@@ -40,6 +40,7 @@ describe("isTouchLayout", () => {
 
 type FakeNode = {
   tag?: string;
+  type?: string;
   contenteditable?: boolean;
   href?: boolean;
   parentElement: FakeNode | null;
@@ -49,10 +50,16 @@ type FakeNode = {
 // Minimal stand-in for Element.closest so the helper can run without a DOM.
 function fakeElement(
   tag: string,
-  options: { contenteditable?: boolean; href?: boolean; inside?: FakeNode } = {},
+  options: {
+    contenteditable?: boolean;
+    href?: boolean;
+    type?: string;
+    inside?: FakeNode;
+  } = {},
 ): FakeNode {
   const self: FakeNode = {
     tag,
+    type: options.type,
     contenteditable: options.contenteditable,
     href: options.href,
     parentElement: options.inside ?? null,
@@ -71,6 +78,25 @@ function fakeElement(
   };
   return self;
 }
+
+describe("isNativeMenuTarget", () => {
+  it("keeps the native menu for text fields and editable regions", () => {
+    expect(isNativeMenuTarget(fakeElement("textarea"))).toBe(true);
+    expect(isNativeMenuTarget(fakeElement("input"))).toBe(true);
+    expect(isNativeMenuTarget(fakeElement("input", { type: "search" }))).toBe(true);
+    expect(isNativeMenuTarget(fakeElement("div", { contenteditable: true }))).toBe(true);
+    expect(isNativeMenuTarget({ parentElement: fakeElement("textarea") })).toBe(true);
+  });
+
+  it("suppresses the native menu for sliders, checkboxes, buttons and prose", () => {
+    expect(isNativeMenuTarget(fakeElement("input", { type: "range" }))).toBe(false);
+    expect(isNativeMenuTarget(fakeElement("input", { type: "checkbox" }))).toBe(false);
+    expect(isNativeMenuTarget(fakeElement("button"))).toBe(false);
+    expect(isNativeMenuTarget(fakeElement("div"))).toBe(false);
+    expect(isNativeMenuTarget(null)).toBe(false);
+    expect(isNativeMenuTarget("textarea")).toBe(false);
+  });
+});
 
 describe("isInteractiveTarget", () => {
   it("suppresses shortcuts for form controls and activatable elements", () => {

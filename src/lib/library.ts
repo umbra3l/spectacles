@@ -6,6 +6,13 @@ export interface LibraryBook {
   format: BookFormat;
   size: number;
   addedAt: number;
+  /** False for catalog-only rows pulled from sync; missing on older rows = local. */
+  downloaded?: boolean;
+}
+
+/** A synced book that is listed but not yet fetched for offline reading. */
+export function isCloudOnly(book: Pick<LibraryBook, "downloaded">): boolean {
+  return book.downloaded === false;
 }
 
 export type SortMode = "newest" | "title" | "size";

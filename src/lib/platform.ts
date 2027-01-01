@@ -17,6 +17,46 @@ const INTERACTIVE_SELECTOR =
  * activatable element rather than to global reader shortcuts. Accepts Text nodes
  * (via parentElement) and plain fake objects in unit tests.
  */
+const NON_TEXT_INPUT_TYPES = new Set([
+  "range",
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "color",
+  "file",
+  "image",
+]);
+
+/**
+ * True when a contextmenu on `target` should keep the native cut/copy/paste menu:
+ * text-entry fields and editable regions only (settings/sync/note/markdown editor),
+ * not sliders or checkboxes.
+ */
+export function isNativeMenuTarget(target: unknown): boolean {
+  if (!target || typeof target !== "object") return false;
+  const node = target as {
+    closest?: (selector: string) => unknown;
+    parentElement?: { closest?: (selector: string) => unknown } | null;
+  };
+  const scope = typeof node.closest === "function" ? node : node.parentElement;
+  if (!scope || typeof scope.closest !== "function") return false;
+  const closest = (selector: string) =>
+    scope.closest?.(selector) as
+      | { tag?: string; type?: string; contenteditable?: boolean | string }
+      | null
+      | undefined;
+  if (closest("textarea")) return true;
+  const editable = closest("[contenteditable]");
+  if (editable && editable.contenteditable !== false && editable.contenteditable !== "false") {
+    return true;
+  }
+  const input = closest("input");
+  if (!input) return false;
+  return !NON_TEXT_INPUT_TYPES.has((input.type ?? "text").toLowerCase());
+}
+
 export function isInteractiveTarget(target: unknown): boolean {
   if (!target || typeof target !== "object") return false;
   const node = target as {
