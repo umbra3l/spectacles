@@ -88,6 +88,19 @@
     type SortMode,
   } from "$lib/library";
   import { isInteractiveTarget, isNativeMenuTarget, isTouchLayout } from "$lib/platform";
+  import {
+    SEARCH_MIN_QUERY,
+    SEARCH_RESULT_CAP,
+    buildTextSearchResults,
+    epubResultsFromSubitems,
+    epubScanProgress,
+    isSearchableQuery,
+    normalizeSearchQuery,
+    pdfItemsToText,
+    pdfPageResults,
+    type BookSearchResult,
+    type SearchPhase,
+  } from "$lib/search";
   import { applyTheme, parseTheme, resolveTheme, THEME_KEY, type ThemeMode } from "$lib/theme";
 
   interface ImportSummary {
@@ -122,6 +135,13 @@
     booksRemoved: number;
   }
 
+  type EpubSearchEvent = {
+    progress?: unknown;
+    label?: unknown;
+    subitems?: unknown;
+  };
+  type EpubSearchIterator = AsyncGenerator<EpubSearchEvent | "done", void, unknown>;
+
   interface FoliateView extends HTMLElement {
     open(source: File): Promise<void>;
     init(options?: {
@@ -136,8 +156,14 @@
     getCFI?(index: number, range: Range): string;
     addAnnotation?(annotation: { value: string }, remove?: boolean): Promise<unknown>;
     deleteAnnotation?(annotation: { value: string }): Promise<unknown>;
+    search?(options: { query: string }): EpubSearchIterator;
+    clearSearch?(): void;
     lastLocation?: { tocItem?: { id?: unknown } | null } | null;
-    book?: { transformTarget?: EventTarget; toc?: readonly EpubTocItem[] };
+    book?: {
+      transformTarget?: EventTarget;
+      toc?: readonly EpubTocItem[];
+      sections?: readonly unknown[];
+    };
     renderer?: {
       setStyles(styles: string): void;
       setAttribute?(name: string, value: string): void;
@@ -248,6 +274,24 @@
   let navPageInput = $state("");
   let navPercentInput = $state("");
   let navigationCloseEl = $state<HTMLButtonElement | undefined>();
+  let searchOpen = $state(false);
+  let searchQuery = $state("");
+  let searchPhase = $state<SearchPhase>("idle");
+  let searchResults = $state<BookSearchResult[]>([]);
+  let searchSelectedIndex = $state(-1);
+  let searchProgress = $state<{ done: number; total: number } | null>(null);
+  let searchTruncated = $state(false);
+  let searchCancelled = $state(false);
+  let searchError = $state<string | null>(null);
+  let searchInputEl = $state<HTMLInputElement | undefined>();
+  let searchListEl = $state<HTMLUListElement | undefined>();
+  let searchCloseEl = $state<HTMLButtonElement | undefined>();
+  let searchReturnFocus: HTMLElement | null = null;
+  let searchDebounce: ReturnType<typeof setTimeout> | undefined;
+  let searchGeneration = 0;
+  let searchCommittedQuery = $state("");
+  let activeSearchIterator: EpubSearchIterator | null = null;
+  let epubSearchSettled: Promise<void> = Promise.resolve();
   let navigationGeneration = 0;
   let navigationReturnFocus: HTMLElement | null = null;
   // Raw pdf.js destinations and heading elements stay out of reactive state.
@@ -685,6 +729,7 @@
     notesOpen = false;
     highlightMenu = null;
     resetNavigation();
+    resetSearch();
     editing = true;
     void tick().then(() => editorEl?.focus());
   }
@@ -732,6 +777,7 @@
       editing = false;
       draft = "";
       resetNavigation();
+      resetSearch();
       await tick();
       if (readerOptions.mode === "paged") {
         const ratio = readPercent;
@@ -983,6 +1029,7 @@
 
   function openNavigation(trigger: HTMLElement | null) {
     if (!reading) return;
+    closeSearch(false);
     notesOpen = false;
     bookmarksOpen = false;
     settingsOpen = false;
@@ -1173,6 +1220,424 @@
       const index = row.index;
       void runNavigation(() => jumpToHeading(index));
     }
+  }
+
+  // ---------- In-book search ----------
+
+  const SEARCH_DEBOUNCE_MS = 350;
+
+  function clearSearchState() {
+    searchPhase = "idle";
+    searchResults = [];
+    searchSelectedIndex = -1;
+    searchProgress = null;
+    searchTruncated = false;
+    searchCancelled = false;
+    searchError = null;
+  }
+
+  /** Invalidate the active run; EPUB generators only stop at yields. */
+  function cancelActiveSearch(clearEpub: boolean) {
+    clearTimeout(searchDebounce);
+    searchDebounce = undefined;
+    searchGeneration += 1;
+    const iterator = activeSearchIterator;
+    activeSearchIterator = null;
+    if (iterator) {
+      try {
+        void Promise.resolve(iterator.return?.(undefined)).catch(() => {});
+      } catch {
+        // Generator already completed.
+      }
+    }
+    if (clearEpub) {
+      try {
+        epubView?.clearSearch?.();
+      } catch {
+        // The view may already be torn down.
+      }
+    }
+  }
+
+  function resetSearch() {
+    cancelActiveSearch(true);
+    searchOpen = false;
+    searchQuery = "";
+    searchCommittedQuery = "";
+    searchReturnFocus = null;
+    clearSearchState();
+  }
+
+  function closeSearch(restoreFocus = true) {
+    if (!searchOpen) return;
+    const target = searchReturnFocus;
+    resetSearch();
+    if (restoreFocus && target?.isConnected) {
+      void tick().then(() => {
+        if (!searchOpen && target.isConnected) target.focus();
+      });
+    }
+  }
+
+  function openSearch(trigger: HTMLElement | null = null, focusInput = true) {
+    if (!reading || editing || readerLoading) return;
+    if (searchOpen) {
+      if (focusInput) void tick().then(() => searchInputEl?.focus());
+      return;
+    }
+    closeNavigation(false);
+    bookmarksOpen = false;
+    notesOpen = false;
+    settingsOpen = false;
+    highlightMenu = null;
+    readerMenu = null;
+    searchReturnFocus =
+      trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    searchOpen = true;
+    searchError = null;
+    void tick().then(() => {
+      if (!searchOpen) return;
+      if (focusInput) searchInputEl?.focus();
+      else searchCloseEl?.focus();
+    });
+  }
+
+  function toggleSearch(trigger: HTMLElement | null) {
+    if (searchOpen) {
+      closeSearch();
+      return;
+    }
+    openSearch(trigger, !isTouchLayout());
+  }
+
+  async function runPdfSearch(doc: PDFDocumentProxy, hash: string, query: string, generation: number) {
+    const stale = () =>
+      generation !== searchGeneration || !searchOpen || reading?.hash !== hash || pdfDoc !== doc;
+    const total = doc.numPages;
+    let collected = 0;
+    let truncated = false;
+    try {
+      for (let pageNumber = 1; pageNumber <= total; pageNumber += 1) {
+        if (stale()) return;
+        if (collected >= SEARCH_RESULT_CAP) {
+          truncated = true;
+          break;
+        }
+        const page = await doc.getPage(pageNumber);
+        if (stale()) return;
+        const content = await page.getTextContent();
+        if (stale()) return;
+        const found = pdfPageResults(pageNumber, pdfItemsToText(content.items), query, {
+          cap: SEARCH_RESULT_CAP - collected,
+        });
+        if (found.results.length > 0) {
+          collected += found.results.length;
+          searchResults = [...searchResults, ...found.results];
+        }
+        searchProgress = { done: pageNumber, total };
+        if (found.truncated) {
+          truncated = true;
+          break;
+        }
+      }
+      if (stale()) return;
+      searchTruncated = truncated;
+      searchProgress = null;
+      searchPhase = "done";
+    } catch {
+      if (stale()) return;
+      searchProgress = null;
+      searchError = "Could not search this PDF.";
+      searchPhase = "error";
+    }
+  }
+
+  async function runEpubSearch(
+    view: FoliateView,
+    hash: string,
+    query: string,
+    generation: number,
+  ) {
+    // One view.search at a time per view: an in-flight section finishes first.
+    const previous = epubSearchSettled;
+    let settle!: () => void;
+    epubSearchSettled = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    let keepOverlays = false;
+    const stale = () =>
+      generation !== searchGeneration || !searchOpen || reading?.hash !== hash || epubView !== view;
+    try {
+      await previous;
+      if (stale() || !view.search) return;
+      const sections = Array.isArray(view.book?.sections) ? view.book.sections.length : 0;
+      const iterator = view.search({ query });
+      activeSearchIterator = iterator;
+      try {
+        for (;;) {
+          const step = await iterator.next();
+          if (stale()) break;
+          if (step.done) {
+            keepOverlays = true;
+            break;
+          }
+          const event = step.value;
+          if (event === "done") {
+            keepOverlays = true;
+            break;
+          }
+          if (!event || typeof event !== "object") continue;
+          if (event.subitems !== undefined) {
+            const { results, truncated } = epubResultsFromSubitems(
+              event.label,
+              event.subitems,
+              searchResults.length,
+              SEARCH_RESULT_CAP,
+            );
+            if (results.length > 0) searchResults = [...searchResults, ...results];
+            if (truncated) {
+              searchTruncated = true;
+              keepOverlays = true;
+              break;
+            }
+          } else if (event.progress !== undefined) {
+            const progress = epubScanProgress(event.progress, sections);
+            if (progress) searchProgress = progress;
+          }
+        }
+        try {
+          await iterator.return?.(undefined);
+        } catch {
+          // Generator already closed.
+        }
+      } finally {
+        if (activeSearchIterator === iterator) activeSearchIterator = null;
+      }
+      if (stale()) return;
+      searchProgress = null;
+      searchPhase = "done";
+    } catch {
+      if (stale()) return;
+      searchProgress = null;
+      searchError = "Could not search this book.";
+      searchPhase = "error";
+    } finally {
+      if (!keepOverlays) {
+        try {
+          view.clearSearch?.();
+        } catch {
+          // View already torn down.
+        }
+      }
+      settle();
+    }
+  }
+
+  async function runSearch(query: string) {
+    if (!reading || !searchOpen || normalizeSearchQuery(searchQuery) !== query) return;
+    const book = reading;
+    const hash = book.hash;
+    const generation = ++searchGeneration;
+    searchCommittedQuery = query;
+    searchPhase = "running";
+    searchProgress = null;
+    searchTruncated = false;
+    searchCancelled = false;
+    searchError = null;
+    searchResults = [];
+    searchSelectedIndex = -1;
+    if (book.format === "epub") {
+      const view = epubView;
+      if (!view?.search) {
+        searchPhase = "error";
+        searchError = "Search is not available for this book.";
+        return;
+      }
+      await runEpubSearch(view, hash, query, generation);
+    } else if (book.format === "pdf") {
+      const doc = pdfDoc;
+      if (!doc) {
+        searchPhase = "error";
+        searchError = "This PDF is still loading. Try again in a moment.";
+        return;
+      }
+      searchProgress = { done: 0, total: Math.max(1, doc.numPages) };
+      await runPdfSearch(doc, hash, query, generation);
+    } else {
+      const container = readerEl?.querySelector<HTMLElement>(".prose");
+      if (!container) {
+        searchPhase = "error";
+        searchError = "This book's text is not ready yet.";
+        return;
+      }
+      const { results, truncated } = buildTextSearchResults(container.textContent ?? "", query);
+      if (generation !== searchGeneration || !searchOpen || reading?.hash !== hash) return;
+      searchResults = results;
+      searchTruncated = truncated;
+      searchPhase = "done";
+    }
+  }
+
+  function queueSearch() {
+    cancelActiveSearch(true);
+    searchCommittedQuery = "";
+    clearSearchState();
+    const query = normalizeSearchQuery(searchQuery);
+    if (!reading || !searchOpen || !isSearchableQuery(query)) return;
+    searchPhase = "running";
+    searchDebounce = setTimeout(() => {
+      searchDebounce = undefined;
+      void runSearch(query);
+    }, SEARCH_DEBOUNCE_MS);
+  }
+
+  function onSearchInput(event: Event) {
+    searchQuery = (event.currentTarget as HTMLInputElement).value;
+    queueSearch();
+  }
+
+  function clearSearchInput() {
+    searchQuery = "";
+    queueSearch();
+    if (!isTouchLayout()) searchInputEl?.focus();
+  }
+
+  function cancelSearch() {
+    if (searchPhase !== "running") return;
+    cancelActiveSearch(true);
+    searchProgress = null;
+    searchPhase = "done";
+    searchCancelled = true;
+    searchError = null;
+  }
+
+  function submitSearch() {
+    if (!reading || !searchOpen) return;
+    const query = normalizeSearchQuery(searchQuery);
+    if (!isSearchableQuery(query)) return;
+    if (
+      query !== searchCommittedQuery ||
+      searchPhase === "idle" ||
+      searchPhase === "error" ||
+      (searchCancelled && searchResults.length === 0)
+    ) {
+      clearTimeout(searchDebounce);
+      searchDebounce = undefined;
+      cancelActiveSearch(true);
+      clearSearchState();
+      void runSearch(query);
+      return;
+    }
+    if (searchResults.length > 0) {
+      const index =
+        searchSelectedIndex >= 0 && searchSelectedIndex < searchResults.length
+          ? searchSelectedIndex
+          : 0;
+      void jumpToSearchResult(searchResults[index]);
+    }
+  }
+
+  function onSearchInputKeydown(event: KeyboardEvent) {
+    if (event.isComposing) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      moveSearchSelection(1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      moveSearchSelection(-1);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      submitSearch();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+    }
+  }
+
+  function moveSearchSelection(delta: number) {
+    const count = searchResults.length;
+    if (count === 0) return;
+    const current = searchSelectedIndex;
+    const next =
+      current < 0 || current >= count
+        ? delta > 0
+          ? 0
+          : count - 1
+        : (current + delta + count) % count;
+    searchSelectedIndex = next;
+    void tick().then(() => {
+      searchListEl
+        ?.querySelector<HTMLElement>(`[data-search-index="${next}"]`)
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  async function jumpToSearchResult(result: BookSearchResult) {
+    if (!reading) return;
+    const hash = reading.hash;
+    closeSearch(false);
+    try {
+      if (result.target.kind === "epub") {
+        const view = epubView;
+        if (reading?.hash !== hash || !view?.goTo) return;
+        await view.goTo(result.target.cfi);
+      } else if (result.target.kind === "pdf") {
+        if (reading?.hash !== hash) return;
+        if (readerOptions.mode === "scroll") {
+          scrollToPdfPage(result.target.page, prefersReducedMotion.current ? "auto" : "smooth");
+        } else {
+          await goToPdfPage(result.target.page);
+        }
+      } else {
+        if (reading?.hash !== hash) return;
+        jumpToTextOffsets(result.target.start, result.target.end);
+      }
+      pokeChrome();
+    } catch {
+      // A failed jump leaves the reader where it was.
+    }
+  }
+
+  function jumpToTextOffsets(start: number, end: number): boolean {
+    const book = reading;
+    if (!book || (book.format !== "markdown" && book.format !== "txt")) return false;
+    const container = readerEl?.querySelector<HTMLElement>(".prose");
+    if (!container) return false;
+    const range = rangeFromOffsets(container, start, end);
+    if (!range) return false;
+    let rect: DOMRect | null = null;
+    for (const candidate of Array.from(range.getClientRects())) {
+      if (candidate.width > 0 || candidate.height > 0) {
+        rect = candidate;
+        break;
+      }
+    }
+    if (!rect) {
+      const box = range.getBoundingClientRect();
+      if (box.width > 0 || box.height > 0) rect = box;
+    }
+    if (!rect) return false;
+    if (readerOptions.mode === "paged") {
+      const host = pagedHost;
+      const content = pagedContent;
+      if (!host || !content || !content.contains(range.startContainer)) return false;
+      const page = textColumnPage(
+        rect.left - content.getBoundingClientRect().left,
+        textPage,
+        host.clientWidth,
+        textPages,
+      );
+      textPageTo(page);
+    } else if (readerEl) {
+      const top =
+        readerEl.scrollTop +
+        (rect.top - readerEl.getBoundingClientRect().top) -
+        Math.max(24, readerEl.clientHeight * 0.3);
+      readerEl.scrollTo({
+        top: Math.max(0, top),
+        behavior: prefersReducedMotion.current ? "auto" : "smooth",
+      });
+    }
+    return true;
   }
 
   function submitPageJump() {
@@ -1613,6 +2078,36 @@
     }
   }
 
+  /** DOM Range for text offsets measured against `root.textContent`. */
+  function rangeFromOffsets(root: HTMLElement, start: number, end: number): Range | null {
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) return null;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    let offset = 0;
+    let startSet = false;
+    let node = walker.nextNode();
+    while (node) {
+      const text = node as Text;
+      const length = text.data.length;
+      const nodeEnd = offset + length;
+      if (!startSet && start < nodeEnd) {
+        range.setStart(text, Math.max(0, start - offset));
+        startSet = true;
+      }
+      if (startSet && end <= nodeEnd) {
+        range.setEnd(text, Math.max(0, end - offset));
+        return range;
+      }
+      offset = nodeEnd;
+      node = walker.nextNode();
+    }
+    if (startSet) {
+      range.setEnd(root, root.childNodes.length);
+      return range;
+    }
+    return null;
+  }
+
   function applyTextAnnotationMarks() {
     if (reading?.format !== "markdown" && reading?.format !== "txt") return;
     if (editing) return;
@@ -1729,6 +2224,7 @@
 
   function teardownEpub() {
     resetNavigation();
+    resetSearch();
     for (const cleanup of epubGestureCleanups) cleanup();
     epubGestureCleanups = [];
     if (epubView) {
@@ -2267,7 +2763,15 @@
     clearTimeout(chromeTimer);
     if (readerOptions.mode === "paged" && !editing) {
       chromeTimer = setTimeout(() => {
-        if (reading && !settingsOpen && !notesOpen && !bookmarksOpen && !navigationOpen && !editing) {
+        if (
+          reading &&
+          !settingsOpen &&
+          !notesOpen &&
+          !bookmarksOpen &&
+          !navigationOpen &&
+          !searchOpen &&
+          !editing
+        ) {
           chromeHidden = true;
         }
       }, 3000);
@@ -2283,7 +2787,7 @@
   }
 
   function gestureBlocked(target: EventTarget | null, selection: Selection | null): boolean {
-    if (!reading || editing || settingsOpen || notesOpen || bookmarksOpen || navigationOpen || pendingSelection) {
+    if (!reading || editing || settingsOpen || notesOpen || bookmarksOpen || navigationOpen || searchOpen || pendingSelection) {
       return true;
     }
     if (isInteractiveTarget(target)) return true;
@@ -2339,7 +2843,7 @@
     resolve: (event: PointerEvent) => { annotation: Annotation; x: number; y: number } | null,
   ) {
     highlightTap = null;
-    if (!reading || editing || settingsOpen || bookmarksOpen || navigationOpen || pendingSelection) return;
+    if (!reading || editing || settingsOpen || bookmarksOpen || navigationOpen || searchOpen || pendingSelection) return;
     if (!event.isPrimary || isInteractiveTarget(event.target)) return;
     const active = selection();
     if (active && !active.isCollapsed) return;
@@ -2358,7 +2862,7 @@
     const tap = highlightTap;
     highlightTap = null;
     if (!tap || event.pointerId !== tap.pointerId) return false;
-    if (!reading || editing || settingsOpen || bookmarksOpen || navigationOpen || pendingSelection) {
+    if (!reading || editing || settingsOpen || bookmarksOpen || navigationOpen || searchOpen || pendingSelection) {
       return false;
     }
     const active = tap.selection();
@@ -2641,6 +3145,30 @@
     return `${count} ${count === 1 ? "entry" : "entries"}`;
   });
 
+  const searchProgressLabel = $derived.by(() => {
+    if (searchPhase !== "running") return "";
+    if (searchProgress && searchProgress.total > 0 && searchProgress.done > 0) {
+      const unit = reading?.format === "pdf" ? "page" : "section";
+      return `Scanning ${unit} ${searchProgress.done} of ${searchProgress.total}…`;
+    }
+    return reading?.format === "pdf" ? "Scanning pages…" : "Scanning…";
+  });
+
+  const searchSubtitle = $derived.by(() => {
+    if (!reading) return "";
+    if (searchPhase === "running") return "Searching…";
+    if (searchPhase === "error") return "Search unavailable";
+    if (searchPhase === "done") {
+      const count = searchResults.length;
+      if (searchCancelled) return "Search cancelled";
+      if (searchTruncated) return `First ${count} ${count === 1 ? "match" : "matches"}`;
+      return count === 0 ? "No matches" : `${count} ${count === 1 ? "match" : "matches"}`;
+    }
+    return normalizeSearchQuery(searchQuery).length >= SEARCH_MIN_QUERY
+      ? "Searching…"
+      : "Find text in this book";
+  });
+
   async function openBook(book: LibraryBook) {
     if (!canRead(book.format)) return;
     if (isCloudOnly(book)) {
@@ -2668,6 +3196,7 @@
     bookmarksOpen = false;
     bookmarksLoading = false;
     resetNavigation();
+    resetSearch();
     setBookmarkError(null);
     highlightMenu = null;
     highlightTap = null;
@@ -2754,6 +3283,7 @@
     bookmarksOpen = false;
     bookmarksLoading = false;
     resetNavigation();
+    resetSearch();
     setBookmarkError(null);
     bookmarks = [];
     highlightMenu = null;
@@ -3047,7 +3577,7 @@
     const pointerId = event.pointerId;
     const timer = setTimeout(() => {
       readerPress = null;
-      if (!reading || editing || navigationOpen || highlightMenu || readerMenu) return;
+      if (!reading || editing || navigationOpen || searchOpen || highlightMenu || readerMenu) return;
       gesture = null;
       highlightTap = null;
       fire();
@@ -3137,7 +3667,7 @@
 
   /** Shared entry point for window-level right-clicks inside the reader. */
   function openReaderContext(x: number, y: number, touch: boolean, target: EventTarget | null) {
-    if (!reading || navigationOpen) return;
+    if (!reading || navigationOpen || searchOpen) return;
     cancelReaderPress();
     const highlight = readerHighlightAt(x, y, target);
     if (highlight) {
@@ -3172,6 +3702,7 @@
   function onReaderMenuOpenBookmarks() {
     closeReaderMenu(false);
     closeNavigation(false);
+    closeSearch(false);
     bookmarksOpen = true;
     notesOpen = false;
     pokeChrome();
@@ -3180,6 +3711,7 @@
   function onReaderMenuOpenNotes() {
     closeReaderMenu(false);
     closeNavigation(false);
+    closeSearch(false);
     notesOpen = true;
     bookmarksOpen = false;
   }
@@ -3187,7 +3719,13 @@
   function onReaderMenuOpenSettings() {
     closeReaderMenu(false);
     closeNavigation(false);
+    closeSearch(false);
     settingsOpen = true;
+  }
+
+  function onReaderMenuSearch() {
+    closeReaderMenu(false);
+    openSearch(null, !isTouchLayout());
   }
 
   function onReaderMenuRemove() {
@@ -3794,6 +4332,10 @@
       closeNavigation();
       return true;
     }
+    if (searchOpen) {
+      closeSearch();
+      return true;
+    }
     if (notesOpen) {
       notesOpen = false;
       return true;
@@ -3871,7 +4413,28 @@
       handleBack();
       return;
     }
+    const typingOutsideSearch =
+      isNativeMenuTarget(event.target) &&
+      !(event.target instanceof Element && event.target.closest(".reader-search-panel"));
+    if (
+      reading &&
+      !editing &&
+      !typingOutsideSearch &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      event.key.toLowerCase() === "f"
+    ) {
+      event.preventDefault();
+      if (searchOpen) {
+        searchInputEl?.focus();
+        searchInputEl?.select();
+      } else {
+        openSearch(null, true);
+      }
+      return;
+    }
     if (navigationOpen) return;
+    if (searchOpen) return;
     if (isInteractiveTarget(event.target)) return;
     if (!reading && ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k")) {
       event.preventDefault();
@@ -4089,7 +4652,7 @@
   $effect(() => {
     const active = reading !== null;
     const mode = readerOptions.mode;
-    const layers = settingsOpen || notesOpen || bookmarksOpen || navigationOpen || editing;
+    const layers = settingsOpen || notesOpen || bookmarksOpen || navigationOpen || searchOpen || editing;
     if (!active) return;
     void mode;
     void layers;
@@ -4430,6 +4993,7 @@
             if (bookmarksOpen) {
               notesOpen = false;
               closeNavigation(false);
+              closeSearch(false);
             }
             pokeChrome();
           }}
@@ -4453,6 +5017,19 @@
           {@render icon("list", 18)}
           <span class="navigation-trigger-label">Contents</span>
         </button>
+        <button
+          class="text-button reader-search-trigger"
+          class:primary={searchOpen}
+          type="button"
+          onclick={(event) => toggleSearch(event.currentTarget)}
+          disabled={readerLoading}
+          aria-expanded={searchOpen}
+          aria-haspopup="dialog"
+          title="Search in book"
+        >
+          {@render icon("search", 18)}
+          <span class="reader-search-trigger-label">Search</span>
+        </button>
       {/if}
       {#if !editing}
         <button
@@ -4464,6 +5041,7 @@
             if (notesOpen) {
               bookmarksOpen = false;
               closeNavigation(false);
+              closeSearch(false);
             }
           }}
           aria-expanded={notesOpen}
@@ -4481,7 +5059,10 @@
           type="button"
           onclick={() => {
             settingsOpen = !settingsOpen;
-            if (settingsOpen) closeNavigation(false);
+            if (settingsOpen) {
+              closeNavigation(false);
+              closeSearch(false);
+            }
           }}
           aria-label="Reading options"
           aria-expanded={settingsOpen}
@@ -5066,6 +5647,117 @@
           {/if}
         </aside>
       {/if}
+      {#if searchOpen}
+        <button
+          class="notes-scrim"
+          type="button"
+          aria-label="Close search"
+          onclick={() => closeSearch()}
+        ></button>
+        <aside class="notes-panel reader-search-panel" aria-label="Search in book">
+          <header class="notes-head">
+            <div>
+              <p class="notes-title">Search</p>
+              <p class="notes-sub">{searchSubtitle}</p>
+            </div>
+            <button
+              class="icon-button"
+              type="button"
+              bind:this={searchCloseEl}
+              onclick={() => closeSearch()}
+              aria-label="Close search"
+              title="Close"
+            >
+              {@render icon("close", 18)}
+            </button>
+          </header>
+          <form
+            class="reader-search-form"
+            role="search"
+            onsubmit={(event) => {
+              event.preventDefault();
+              submitSearch();
+            }}
+          >
+            <span class="reader-search-icon" aria-hidden="true">{@render icon("search", 16)}</span>
+            <input
+              class="reader-search-input"
+              type="search"
+              placeholder="Search in book"
+              aria-label="Search in book"
+              autocomplete="off"
+              spellcheck="false"
+              enterkeyhint="search"
+              bind:this={searchInputEl}
+              value={searchQuery}
+              oninput={onSearchInput}
+              onkeydown={onSearchInputKeydown}
+            />
+            {#if searchQuery}
+              <button
+                class="icon-button subtle reader-search-clear"
+                type="button"
+                onclick={clearSearchInput}
+                aria-label="Clear search"
+                title="Clear search"
+              >
+                {@render icon("close", 16)}
+              </button>
+            {/if}
+          </form>
+          {#if searchError}
+            <p class="notes-error" role="alert">{searchError}</p>
+          {/if}
+          {#if searchPhase === "running"}
+            <div class="reader-search-status" role="status">
+              <span class="nav-spinner" aria-hidden="true"></span>
+              <span class="reader-search-status-text">{searchProgressLabel}</span>
+              <button class="text-action reader-search-cancel" type="button" onclick={cancelSearch}>
+                Cancel
+              </button>
+            </div>
+          {:else if searchCancelled}
+            <p class="reader-search-note" role="status">
+              {searchResults.length === 0
+                ? "Search cancelled before any matches were found."
+                : "Search cancelled — showing matches found so far."}
+            </p>
+          {:else if searchTruncated}
+            <p class="reader-search-note" role="status">
+              Showing the first {SEARCH_RESULT_CAP} matches. Refine the search to see fewer.
+            </p>
+          {/if}
+          {#if searchResults.length > 0}
+            <ul class="notes-list reader-search-list" bind:this={searchListEl}>
+              {#each searchResults as result, index (result.id)}
+                <li class="reader-search-row">
+                  <button
+                    class="reader-search-result"
+                    class:selected={index === searchSelectedIndex}
+                    type="button"
+                    data-search-index={index}
+                    aria-current={index === searchSelectedIndex ? "true" : undefined}
+                    onclick={() => void jumpToSearchResult(result)}
+                  >
+                    {#if result.label}
+                      <span class="reader-search-label">{result.label}</span>
+                    {/if}
+                    <span class="reader-search-excerpt"><span>{result.excerpt.pre}</span><mark>{result.excerpt.match}</mark><span>{result.excerpt.post}</span></span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {:else if searchPhase === "done" && !searchCancelled && !searchTruncated && !searchError}
+            <p class="notes-empty">No matches for “{searchCommittedQuery}”.</p>
+          {:else if searchPhase === "idle" && normalizeSearchQuery(searchQuery).length >= 1}
+            <p class="notes-empty">Type at least one more character to search.</p>
+          {:else if searchPhase === "idle"}
+            <p class="notes-empty">
+              Find words or phrases in this book. Results appear as you type.
+            </p>
+          {/if}
+        </aside>
+      {/if}
     </div>
 
     <div class="reader-dock">
@@ -5100,6 +5792,7 @@
           if (bookmarksOpen) {
             notesOpen = false;
             closeNavigation(false);
+            closeSearch(false);
           }
           pokeChrome();
         }}
@@ -5122,6 +5815,19 @@
         title="Contents"
       >
         {@render icon("list")}
+      </button>
+      <button
+        class="icon-button dock-search"
+        class:active={searchOpen}
+        type="button"
+        onclick={(event) => toggleSearch(event.currentTarget)}
+        disabled={readerLoading}
+        aria-label="Search in book"
+        aria-expanded={searchOpen}
+        aria-haspopup="dialog"
+        title="Search in book"
+      >
+        {@render icon("search")}
       </button>
     </div>
     <div class="reader-progress">
@@ -5205,6 +5911,10 @@
             {@render icon("bookmark", 16)}
             <span>Bookmarks</span>
           </button>
+          <button class="book-menu-item" role="menuitem" type="button" onclick={onReaderMenuSearch}>
+            {@render icon("search", 16)}
+            <span>Search in book</span>
+          </button>
           <button class="book-menu-item" role="menuitem" type="button" onclick={onReaderMenuBack}>
             {@render icon("arrowLeft", 16)}
             <span>Back to library</span>
@@ -5223,6 +5933,10 @@
           <button class="book-menu-item" role="menuitem" type="button" onclick={onReaderMenuOpenBookmarks}>
             {@render icon("bookmark", 16)}
             <span>Bookmarks</span>
+          </button>
+          <button class="book-menu-item" role="menuitem" type="button" onclick={onReaderMenuSearch}>
+            {@render icon("search", 16)}
+            <span>Search in book</span>
           </button>
           <button class="book-menu-item" role="menuitem" type="button" onclick={onReaderMenuOpenNotes}>
             {@render icon("note", 16)}
@@ -9988,6 +10702,139 @@
     cursor: default;
   }
 
+  /* ---------- In-book search ---------- */
+
+  .reader-search-trigger {
+    flex: none;
+  }
+
+  .reader-search-form {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    margin: 12px 18px 10px;
+    padding: 0 3px 0 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-s);
+    background: var(--raised);
+  }
+
+  .reader-search-form:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--focus);
+  }
+
+  .reader-search-icon {
+    display: inline-flex;
+    flex: none;
+    color: var(--ink-3);
+  }
+
+  .reader-search-input {
+    flex: 1;
+    min-width: 0;
+    height: 38px;
+    padding: 0 4px;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--f-ui);
+    font-size: 14px;
+    outline: none;
+    appearance: none;
+  }
+
+  .reader-search-input::-webkit-search-cancel-button {
+    display: none;
+  }
+
+  .reader-search-input::placeholder {
+    color: var(--ink-3);
+  }
+
+  .reader-search-status {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 18px;
+    border-bottom: 1px solid var(--line);
+    font-size: 12.5px;
+    color: var(--ink-2);
+  }
+
+  .reader-search-status-text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .reader-search-cancel {
+    flex: none;
+  }
+
+  .reader-search-note {
+    flex: none;
+    margin: 0;
+    padding: 8px 18px;
+    border-bottom: 1px solid var(--line);
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--ink-3);
+  }
+
+  .reader-search-list {
+    padding: 4px 0;
+  }
+
+  .reader-search-row {
+    border-bottom: 1px solid var(--line);
+  }
+
+  .reader-search-result {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 18px;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--f-ui);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .reader-search-result:hover,
+  .reader-search-result.selected {
+    background: var(--accent-soft);
+  }
+
+  .reader-search-label {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: var(--ink-3);
+  }
+
+  .reader-search-excerpt {
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .reader-search-excerpt mark {
+    padding: 0 1px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--highlight) 55%, transparent);
+    color: var(--ink);
+    font-weight: 700;
+  }
+
   /* ---------- Notes ---------- */
 
   .notes-scrim {
@@ -10780,6 +11627,7 @@
     .zoom-controls,
     .bookmarks-trigger,
     .navigation-trigger,
+    .reader-search-trigger,
     .notes-trigger-label,
     .edit-trigger-label {
       display: none;
@@ -10889,7 +11737,8 @@
       background: var(--line-strong);
     }
 
-    .navigation-panel::before {
+    .navigation-panel::before,
+    .reader-search-panel::before {
       content: "";
       flex: none;
       display: block;
@@ -10947,6 +11796,16 @@
     .icon-button.subtle {
       width: 40px;
       height: 40px;
+    }
+
+    .reader-search-input,
+    .reader-search-result {
+      min-height: 44px;
+    }
+
+    .reader-search-form .reader-search-clear {
+      width: 44px;
+      height: 44px;
     }
 
     .text-button,
