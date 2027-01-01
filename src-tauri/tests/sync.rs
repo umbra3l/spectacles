@@ -177,6 +177,97 @@ fn progress_annotations_and_books_sync_between_two_devices() {
 }
 
 #[test]
+fn bookmarks_and_collections_sync_between_two_devices() {
+    let server = TestServer::new();
+    let (dir_a, db_a, hash) = device(b"# Notes\nbookmarks and shelves\n");
+    let (dir_b, db_b, _hash_b) = device(b"# Notes\nbookmarks and shelves\n");
+
+    let (bookmark_id, fiction_id, subfolder_id) = {
+        let mut store = LibraryStore::open(&db_a).unwrap();
+        let bookmark = store
+            .add_bookmark(&hash, r#"{"kind":"text","offset":8}"#, "Start", 100)
+            .unwrap();
+        let fiction = store.create_collection("Fiction", None, 100).unwrap();
+        let subfolder = store
+            .create_collection("Space", Some(fiction.id.clone()), 101)
+            .unwrap();
+        store
+            .add_book_to_collection(&subfolder.id, &hash, 102)
+            .unwrap();
+        (bookmark.id, fiction.id, subfolder.id)
+    };
+    assert_eq!(sync::status(&db_a).unwrap().pending, 4);
+
+    sync::register(&db_a, &server.url, "alice", "secret123").unwrap();
+    let summary = sync::sync_now(&db_a, &book_store(&dir_a)).unwrap();
+    assert_eq!(summary.pushed, 4);
+    assert_eq!(summary.pulled, 0);
+    assert_eq!(summary.pending, 0);
+    assert_eq!(summary.books_uploaded, 1);
+
+    sync::login(&db_b, &server.url, "alice", "secret123").unwrap();
+    let summary = sync::sync_now(&db_b, &book_store(&dir_b)).unwrap();
+    assert_eq!(summary.pushed, 0);
+    assert_eq!(summary.pulled, 4);
+    assert_eq!(summary.pending, 0);
+    assert_eq!(summary.books_downloaded, 0);
+    {
+        let store = LibraryStore::open(&db_b).unwrap();
+        let bookmarks = store.list_bookmarks(&hash).unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].id, bookmark_id);
+        assert_eq!(bookmarks[0].label, "Start");
+        assert_eq!(bookmarks[0].locator, r#"{"kind":"text","offset":8}"#);
+        let collections = store.list_collections().unwrap();
+        assert_eq!(collections.len(), 2);
+        let fiction = collections
+            .iter()
+            .find(|collection| collection.id == fiction_id)
+            .expect("parent folder");
+        assert_eq!(fiction.name, "Fiction");
+        assert_eq!(fiction.parent_id, None);
+        let subfolder = collections
+            .iter()
+            .find(|collection| collection.id == subfolder_id)
+            .expect("subfolder");
+        assert_eq!(subfolder.name, "Space");
+        assert_eq!(subfolder.parent_id.as_deref(), Some(fiction_id.as_str()));
+        let memberships = store.list_collection_books().unwrap();
+        assert_eq!(memberships.len(), 1);
+        assert_eq!(memberships[0].collection_id, subfolder_id);
+        assert_eq!(memberships[0].hash, hash);
+    }
+
+    // Device B deletes the bookmark, removes the membership and deletes the folder
+    // (recursively tombstoning the subfolder).
+    {
+        let mut store = LibraryStore::open(&db_b).unwrap();
+        assert!(store.delete_bookmark(&bookmark_id, 200).unwrap());
+        assert!(
+            store
+                .remove_book_from_collection(&subfolder_id, &hash, 200)
+                .unwrap()
+        );
+        assert!(store.delete_collection(&fiction_id, 200).unwrap());
+    }
+    let summary = sync::sync_now(&db_b, &book_store(&dir_b)).unwrap();
+    assert_eq!(summary.pushed, 4);
+    assert_eq!(summary.pulled, 0);
+    assert_eq!(summary.pending, 0);
+
+    // Device A pulls the tombstones.
+    let summary = sync::sync_now(&db_a, &book_store(&dir_a)).unwrap();
+    assert_eq!(summary.pushed, 0);
+    assert_eq!(summary.pulled, 4);
+    assert_eq!(summary.pending, 0);
+    let store = LibraryStore::open(&db_a).unwrap();
+    assert!(store.list_bookmarks(&hash).unwrap().is_empty());
+    assert!(store.list_collections().unwrap().is_empty());
+    assert!(store.list_collection_books().unwrap().is_empty());
+    assert_eq!(store.pending_sync_count().unwrap(), 0);
+}
+
+#[test]
 fn accounts_are_isolated_on_the_same_server() {
     let server = TestServer::new();
     let (dir_a, db_a, hash) = device(b"# Notes\nshared book\n");

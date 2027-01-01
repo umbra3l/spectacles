@@ -8,7 +8,11 @@ use uuid::Uuid;
 
 use crate::library::{BookFormat, ScannedBook};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
+
+const MAX_BOOKMARK_LOCATOR_BYTES: usize = 10_000;
+const MAX_BOOKMARK_LABEL_BYTES: usize = 500;
+const MAX_COLLECTION_NAME_CHARS: usize = 200;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -17,6 +21,7 @@ pub enum StoreError {
     NonUtf8Path(PathBuf),
     UnknownFormat(String),
     InvalidProgress,
+    InvalidInput(String),
 }
 
 impl fmt::Display for StoreError {
@@ -34,6 +39,7 @@ impl fmt::Display for StoreError {
                 write!(f, "unknown book format in database: {format}")
             }
             StoreError::InvalidProgress => write!(f, "progress percent must be a finite number"),
+            StoreError::InvalidInput(message) => write!(f, "{message}"),
         }
     }
 }
@@ -96,6 +102,38 @@ pub struct Annotation {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bookmark {
+    /// Globally unique UUID so bookmarks can sync between devices.
+    pub id: String,
+    pub hash: String,
+    /// Format-specific locator JSON (same format as progress/annotations).
+    pub locator: String,
+    pub label: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Collection {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionBook {
+    pub collection_id: String,
+    pub hash: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncProgressRow {
@@ -113,6 +151,42 @@ pub struct SyncAnnotationRow {
     pub locator: String,
     pub quote: String,
     pub note: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBookmarkRow {
+    pub id: String,
+    pub hash: String,
+    pub locator: String,
+    pub label: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCollectionRow {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCollectionBookRow {
+    pub collection_id: String,
+    pub hash: String,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]
@@ -269,6 +343,38 @@ impl LibraryStore {
                     "CREATE TABLE book_tombstones (
                          hash TEXT PRIMARY KEY NOT NULL,
                          deleted_at INTEGER NOT NULL
+                     );",
+                )?,
+                5 => tx.execute_batch(
+                    "CREATE TABLE bookmarks (
+                         id TEXT PRIMARY KEY NOT NULL,
+                         hash TEXT NOT NULL,
+                         locator TEXT NOT NULL,
+                         label TEXT NOT NULL DEFAULT '',
+                         created_at INTEGER NOT NULL,
+                         updated_at INTEGER NOT NULL,
+                         deleted_at INTEGER,
+                         dirty INTEGER NOT NULL DEFAULT 1
+                     );
+                     CREATE INDEX bookmarks_by_book ON bookmarks (hash);
+                     CREATE TABLE collections (
+                         id TEXT PRIMARY KEY NOT NULL,
+                         name TEXT NOT NULL,
+                         parent_id TEXT,
+                         created_at INTEGER NOT NULL,
+                         updated_at INTEGER NOT NULL,
+                         deleted_at INTEGER,
+                         dirty INTEGER NOT NULL DEFAULT 1
+                     );
+                     CREATE INDEX collections_by_parent ON collections (parent_id);
+                     CREATE TABLE collection_books (
+                         collection_id TEXT NOT NULL,
+                         hash TEXT NOT NULL,
+                         created_at INTEGER NOT NULL,
+                         updated_at INTEGER NOT NULL,
+                         deleted_at INTEGER,
+                         dirty INTEGER NOT NULL DEFAULT 1,
+                         PRIMARY KEY (collection_id, hash)
                      );",
                 )?,
                 _ => unreachable!("missing migration for schema version {version}"),
@@ -575,8 +681,361 @@ impl LibraryStore {
         Ok(deleted > 0)
     }
 
-    /// Move a book to a new content hash (after an in-place edit), keeping its progress
-    /// and annotations, and tombstone the old hash so other devices drop it.
+    /// Save a bookmark under a fresh UUID; returns the stored row.
+    pub fn add_bookmark(
+        &mut self,
+        hash: &str,
+        locator: &str,
+        label: &str,
+        now: i64,
+    ) -> Result<Bookmark, StoreError> {
+        if locator.trim().is_empty() || locator.len() > MAX_BOOKMARK_LOCATOR_BYTES {
+            return Err(StoreError::InvalidInput(
+                "invalid bookmark locator".to_string(),
+            ));
+        }
+        if label.len() > MAX_BOOKMARK_LABEL_BYTES {
+            return Err(StoreError::InvalidInput(
+                "bookmark label is too long".to_string(),
+            ));
+        }
+        let id = Uuid::new_v4().to_string();
+        self.conn.execute(
+            "INSERT INTO bookmarks (id, hash, locator, label, created_at, updated_at, dirty)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1)",
+            params![id, hash, locator, label, now],
+        )?;
+        Ok(Bookmark {
+            id,
+            hash: hash.to_string(),
+            locator: locator.to_string(),
+            label: label.to_string(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Live bookmarks for one book, newest first.
+    pub fn list_bookmarks(&self, hash: &str) -> Result<Vec<Bookmark>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, hash, locator, label, created_at, updated_at
+             FROM bookmarks WHERE hash = ?1 AND deleted_at IS NULL
+             ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = statement.query_map(params![hash], |row| {
+            Ok(Bookmark {
+                id: row.get(0)?,
+                hash: row.get(1)?,
+                locator: row.get(2)?,
+                label: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Tombstone a bookmark (it stays for sync); returns whether it was live.
+    pub fn delete_bookmark(&mut self, id: &str, now: i64) -> Result<bool, StoreError> {
+        let deleted = self.conn.execute(
+            "UPDATE bookmarks SET deleted_at = ?2, updated_at = ?2, dirty = 1
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, now],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn dirty_bookmarks(&self) -> Result<Vec<SyncBookmarkRow>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, hash, locator, label, created_at, updated_at, deleted_at
+             FROM bookmarks WHERE dirty = 1 ORDER BY updated_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(SyncBookmarkRow {
+                id: row.get(0)?,
+                hash: row.get(1)?,
+                locator: row.get(2)?,
+                label: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+                deleted_at: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn validate_collection_name(name: &str) -> Result<String, StoreError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "collection name must not be empty".to_string(),
+            ));
+        }
+        if trimmed.chars().count() > MAX_COLLECTION_NAME_CHARS {
+            return Err(StoreError::InvalidInput(
+                "collection name is too long".to_string(),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    /// Live collections, oldest first.
+    pub fn list_collections(&self) -> Result<Vec<Collection>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, parent_id, created_at, updated_at
+             FROM collections WHERE deleted_at IS NULL
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(Collection {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                parent_id: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Live book-to-collection memberships.
+    pub fn list_collection_books(&self) -> Result<Vec<CollectionBook>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT collection_id, hash, created_at, updated_at
+             FROM collection_books WHERE deleted_at IS NULL
+             ORDER BY collection_id ASC, created_at ASC, hash ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(CollectionBook {
+                collection_id: row.get(0)?,
+                hash: row.get(1)?,
+                created_at: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_collection(
+        &mut self,
+        name: &str,
+        parent_id: Option<String>,
+        now: i64,
+    ) -> Result<Collection, StoreError> {
+        let name = Self::validate_collection_name(name)?;
+        if let Some(parent_id) = &parent_id {
+            let parent_live: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM collections WHERE id = ?1 AND deleted_at IS NULL",
+                    params![parent_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if parent_live.is_none() {
+                return Err(StoreError::InvalidInput(
+                    "parent collection not found".to_string(),
+                ));
+            }
+        }
+        let id = Uuid::new_v4().to_string();
+        self.conn.execute(
+            "INSERT INTO collections (id, name, parent_id, created_at, updated_at, dirty)
+             VALUES (?1, ?2, ?3, ?4, ?4, 1)",
+            params![id, name, parent_id, now],
+        )?;
+        Ok(Collection {
+            id,
+            name,
+            parent_id,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Rename a live collection; returns whether it existed and was live.
+    pub fn rename_collection(
+        &mut self,
+        id: &str,
+        name: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let name = Self::validate_collection_name(name)?;
+        let changed = self.conn.execute(
+            "UPDATE collections SET name = ?1, updated_at = ?2, dirty = 1
+             WHERE id = ?3 AND deleted_at IS NULL",
+            params![name, now, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Soft-delete a collection, all live descendant collections and their live
+    /// memberships (all dirty so the tombstones sync). Returns whether the target was live.
+    pub fn delete_collection(&mut self, id: &str, now: i64) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let live: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM collections WHERE id = ?1 AND deleted_at IS NULL",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if live.is_none() {
+            return Ok(false);
+        }
+        const DESCENDANTS: &str = "WITH RECURSIVE descendants(id) AS (
+                 SELECT id FROM collections WHERE id = ?1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT c.id FROM collections c
+                 JOIN descendants d ON c.parent_id = d.id
+                 WHERE c.deleted_at IS NULL
+             )";
+        tx.execute(
+            &format!(
+                "{DESCENDANTS}
+                 UPDATE collection_books SET deleted_at = ?2, updated_at = ?2, dirty = 1
+                 WHERE deleted_at IS NULL AND collection_id IN (SELECT id FROM descendants)"
+            ),
+            params![id, now],
+        )?;
+        tx.execute(
+            &format!(
+                "{DESCENDANTS}
+                 UPDATE collections SET deleted_at = ?2, updated_at = ?2, dirty = 1
+                 WHERE id IN (SELECT id FROM descendants)"
+            ),
+            params![id, now],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Add a book to a live collection. Resurrects a tombstoned membership keeping its
+    /// original created_at; a live membership is left untouched.
+    pub fn add_book_to_collection(
+        &mut self,
+        collection_id: &str,
+        hash: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let collection_live: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM collections WHERE id = ?1 AND deleted_at IS NULL",
+                params![collection_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if collection_live.is_none() {
+            return Err(StoreError::InvalidInput("collection not found".to_string()));
+        }
+        let existing: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT deleted_at FROM collection_books WHERE collection_id = ?1 AND hash = ?2",
+                params![collection_id, hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match existing {
+            None => {
+                self.conn.execute(
+                    "INSERT INTO collection_books
+                         (collection_id, hash, created_at, updated_at, dirty)
+                     VALUES (?1, ?2, ?3, ?3, 1)",
+                    params![collection_id, hash, now],
+                )?;
+            }
+            Some(Some(_)) => {
+                self.conn.execute(
+                    "UPDATE collection_books SET deleted_at = NULL, updated_at = ?3, dirty = 1
+                     WHERE collection_id = ?1 AND hash = ?2",
+                    params![collection_id, hash, now],
+                )?;
+            }
+            Some(None) => {}
+        }
+        Ok(())
+    }
+
+    /// Soft-delete a membership; returns whether it was live.
+    pub fn remove_book_from_collection(
+        &mut self,
+        collection_id: &str,
+        hash: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let deleted = self.conn.execute(
+            "UPDATE collection_books SET deleted_at = ?3, updated_at = ?3, dirty = 1
+             WHERE collection_id = ?1 AND hash = ?2 AND deleted_at IS NULL",
+            params![collection_id, hash, now],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn dirty_collections(&self) -> Result<Vec<SyncCollectionRow>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, parent_id, created_at, updated_at, deleted_at
+             FROM collections WHERE dirty = 1 ORDER BY updated_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(SyncCollectionRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                parent_id: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+                deleted_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn dirty_collection_books(&self) -> Result<Vec<SyncCollectionBookRow>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT collection_id, hash, created_at, updated_at, deleted_at
+             FROM collection_books WHERE dirty = 1
+             ORDER BY updated_at ASC, collection_id ASC, hash ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(SyncCollectionBookRow {
+                collection_id: row.get(0)?,
+                hash: row.get(1)?,
+                created_at: row.get(2)?,
+                updated_at: row.get(3)?,
+                deleted_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Move a book to a new content hash (after an in-place edit), keeping its progress,
+    /// annotations, bookmarks and collection memberships, and tombstone the old hash so
+    /// other devices drop it.
     pub fn rekey_book(
         &mut self,
         old_hash: &str,
@@ -602,6 +1061,14 @@ impl LibraryStore {
         )?;
         tx.execute(
             "UPDATE annotations SET hash = ?1, dirty = 1 WHERE hash = ?2",
+            params![new_hash, old_hash],
+        )?;
+        tx.execute(
+            "UPDATE bookmarks SET hash = ?1, dirty = 1 WHERE hash = ?2",
+            params![new_hash, old_hash],
+        )?;
+        tx.execute(
+            "UPDATE collection_books SET hash = ?1, dirty = 1 WHERE hash = ?2",
             params![new_hash, old_hash],
         )?;
         tx.execute(
@@ -685,7 +1152,25 @@ impl LibraryStore {
         let tombstones: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM book_tombstones", [], |row| row.get(0))?;
-        Ok((progress + annotations + tombstones) as usize)
+        let bookmarks: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM bookmarks WHERE dirty = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        let collections: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM collections WHERE dirty = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        let collection_books: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM collection_books WHERE dirty = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(
+            (progress + annotations + tombstones + bookmarks + collections + collection_books)
+                as usize,
+        )
     }
 
     pub fn dirty_progress(&self) -> Result<Vec<SyncProgressRow>, StoreError> {
@@ -736,12 +1221,19 @@ impl LibraryStore {
     /// local row still matches the pushed snapshot), apply remote rows (LWW by
     /// updated_at; an equal-timestamp conflict keeps a differing dirty local row),
     /// and advance the cursor.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_sync(
         &mut self,
         pushed_progress: &[SyncProgressRow],
         pushed_annotations: &[SyncAnnotationRow],
+        pushed_bookmarks: &[SyncBookmarkRow],
+        pushed_collections: &[SyncCollectionRow],
+        pushed_collection_books: &[SyncCollectionBookRow],
         remote_progress: &[SyncProgressRow],
         remote_annotations: &[SyncAnnotationRow],
+        remote_bookmarks: &[SyncBookmarkRow],
+        remote_collections: &[SyncCollectionRow],
+        remote_collection_books: &[SyncCollectionBookRow],
         cursor: i64,
         now: i64,
     ) -> Result<(), StoreError> {
@@ -764,6 +1256,51 @@ impl LibraryStore {
                     row.locator,
                     row.quote,
                     row.note,
+                    row.created_at,
+                    row.updated_at,
+                    row.deleted_at
+                ],
+            )?;
+        }
+        for row in pushed_bookmarks {
+            tx.execute(
+                "UPDATE bookmarks SET dirty = 0
+                 WHERE id = ?1 AND hash = ?2 AND locator = ?3 AND label = ?4
+                   AND created_at = ?5 AND updated_at = ?6 AND deleted_at IS ?7",
+                params![
+                    row.id,
+                    row.hash,
+                    row.locator,
+                    row.label,
+                    row.created_at,
+                    row.updated_at,
+                    row.deleted_at
+                ],
+            )?;
+        }
+        for row in pushed_collections {
+            tx.execute(
+                "UPDATE collections SET dirty = 0
+                 WHERE id = ?1 AND name = ?2 AND parent_id IS ?3
+                   AND created_at = ?4 AND updated_at = ?5 AND deleted_at IS ?6",
+                params![
+                    row.id,
+                    row.name,
+                    row.parent_id,
+                    row.created_at,
+                    row.updated_at,
+                    row.deleted_at
+                ],
+            )?;
+        }
+        for row in pushed_collection_books {
+            tx.execute(
+                "UPDATE collection_books SET dirty = 0
+                 WHERE collection_id = ?1 AND hash = ?2 AND created_at = ?3
+                   AND updated_at = ?4 AND deleted_at IS ?5",
+                params![
+                    row.collection_id,
+                    row.hash,
                     row.created_at,
                     row.updated_at,
                     row.deleted_at
@@ -870,6 +1407,169 @@ impl LibraryStore {
                         row.locator,
                         row.quote,
                         row.note,
+                        row.created_at,
+                        row.updated_at,
+                        row.deleted_at
+                    ],
+                )?;
+            }
+        }
+        for row in remote_bookmarks {
+            let local: Option<(SyncBookmarkRow, bool)> = tx
+                .query_row(
+                    "SELECT id, hash, locator, label, created_at, updated_at, deleted_at, dirty
+                     FROM bookmarks WHERE id = ?1",
+                    params![row.id],
+                    |r| {
+                        Ok((
+                            SyncBookmarkRow {
+                                id: r.get(0)?,
+                                hash: r.get(1)?,
+                                locator: r.get(2)?,
+                                label: r.get(3)?,
+                                created_at: r.get(4)?,
+                                updated_at: r.get(5)?,
+                                deleted_at: r.get(6)?,
+                            },
+                            r.get::<_, i64>(7)? != 0,
+                        ))
+                    },
+                )
+                .optional()?;
+            let apply = match local {
+                None => true,
+                Some((local, dirty)) => {
+                    let same_payload = local.hash == row.hash
+                        && local.locator == row.locator
+                        && local.label == row.label
+                        && local.created_at == row.created_at
+                        && local.deleted_at == row.deleted_at;
+                    row.updated_at > local.updated_at
+                        || (row.updated_at == local.updated_at && (!dirty || same_payload))
+                }
+            };
+            if apply {
+                tx.execute(
+                    "INSERT INTO bookmarks
+                         (id, hash, locator, label, created_at, updated_at, deleted_at, dirty)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
+                     ON CONFLICT(id) DO UPDATE SET
+                         hash = excluded.hash,
+                         locator = excluded.locator,
+                         label = excluded.label,
+                         created_at = excluded.created_at,
+                         updated_at = excluded.updated_at,
+                         deleted_at = excluded.deleted_at,
+                         dirty = 0",
+                    params![
+                        row.id,
+                        row.hash,
+                        row.locator,
+                        row.label,
+                        row.created_at,
+                        row.updated_at,
+                        row.deleted_at
+                    ],
+                )?;
+            }
+        }
+        for row in remote_collections {
+            let local: Option<(SyncCollectionRow, bool)> = tx
+                .query_row(
+                    "SELECT id, name, parent_id, created_at, updated_at, deleted_at, dirty
+                     FROM collections WHERE id = ?1",
+                    params![row.id],
+                    |r| {
+                        Ok((
+                            SyncCollectionRow {
+                                id: r.get(0)?,
+                                name: r.get(1)?,
+                                parent_id: r.get(2)?,
+                                created_at: r.get(3)?,
+                                updated_at: r.get(4)?,
+                                deleted_at: r.get(5)?,
+                            },
+                            r.get::<_, i64>(6)? != 0,
+                        ))
+                    },
+                )
+                .optional()?;
+            let apply = match local {
+                None => true,
+                Some((local, dirty)) => {
+                    let same_payload = local.name == row.name
+                        && local.parent_id == row.parent_id
+                        && local.created_at == row.created_at
+                        && local.deleted_at == row.deleted_at;
+                    row.updated_at > local.updated_at
+                        || (row.updated_at == local.updated_at && (!dirty || same_payload))
+                }
+            };
+            if apply {
+                tx.execute(
+                    "INSERT INTO collections
+                         (id, name, parent_id, created_at, updated_at, deleted_at, dirty)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+                     ON CONFLICT(id) DO UPDATE SET
+                         name = excluded.name,
+                         parent_id = excluded.parent_id,
+                         created_at = excluded.created_at,
+                         updated_at = excluded.updated_at,
+                         deleted_at = excluded.deleted_at,
+                         dirty = 0",
+                    params![
+                        row.id,
+                        row.name,
+                        row.parent_id,
+                        row.created_at,
+                        row.updated_at,
+                        row.deleted_at
+                    ],
+                )?;
+            }
+        }
+        for row in remote_collection_books {
+            let local: Option<(SyncCollectionBookRow, bool)> = tx
+                .query_row(
+                    "SELECT collection_id, hash, created_at, updated_at, deleted_at, dirty
+                     FROM collection_books WHERE collection_id = ?1 AND hash = ?2",
+                    params![row.collection_id, row.hash],
+                    |r| {
+                        Ok((
+                            SyncCollectionBookRow {
+                                collection_id: r.get(0)?,
+                                hash: r.get(1)?,
+                                created_at: r.get(2)?,
+                                updated_at: r.get(3)?,
+                                deleted_at: r.get(4)?,
+                            },
+                            r.get::<_, i64>(5)? != 0,
+                        ))
+                    },
+                )
+                .optional()?;
+            let apply = match local {
+                None => true,
+                Some((local, dirty)) => {
+                    let same_payload =
+                        local.created_at == row.created_at && local.deleted_at == row.deleted_at;
+                    row.updated_at > local.updated_at
+                        || (row.updated_at == local.updated_at && (!dirty || same_payload))
+                }
+            };
+            if apply {
+                tx.execute(
+                    "INSERT INTO collection_books
+                         (collection_id, hash, created_at, updated_at, deleted_at, dirty)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0)
+                     ON CONFLICT(collection_id, hash) DO UPDATE SET
+                         created_at = excluded.created_at,
+                         updated_at = excluded.updated_at,
+                         deleted_at = excluded.deleted_at,
+                         dirty = 0",
+                    params![
+                        row.collection_id,
+                        row.hash,
                         row.created_at,
                         row.updated_at,
                         row.deleted_at
@@ -1254,7 +1954,9 @@ mod tests {
         assert_eq!(store.pending_sync_count().unwrap(), 1);
 
         let pushed = store.dirty_progress().unwrap();
-        store.apply_sync(&pushed, &[], &[], &[], 5, 100).unwrap();
+        store
+            .apply_sync(&pushed, &[], &[], &[], &[], &[], &[], &[], &[], &[], 5, 100)
+            .unwrap();
         let state = store.sync_state().unwrap().unwrap();
         assert_eq!(state.cursor, 5);
         assert_eq!(state.last_sync_at, Some(100));
@@ -1265,12 +1967,18 @@ mod tests {
             .apply_sync(
                 &[],
                 &[],
+                &[],
+                &[],
+                &[],
                 &[SyncProgressRow {
                     hash: "a".into(),
                     locator: "remote".into(),
                     percent: 0.6,
                     updated_at: 15,
                 }],
+                &[],
+                &[],
+                &[],
                 &[],
                 6,
                 101,
@@ -1286,12 +1994,18 @@ mod tests {
             .apply_sync(
                 &[],
                 &[],
+                &[],
+                &[],
+                &[],
                 &[SyncProgressRow {
                     hash: "a".into(),
                     locator: "stale".into(),
                     percent: 0.1,
                     updated_at: 12,
                 }],
+                &[],
+                &[],
+                &[],
                 &[],
                 7,
                 102,
@@ -1312,7 +2026,22 @@ mod tests {
             updated_at: 30,
             deleted_at: None,
         };
-        store.apply_sync(&[], &[], &[], &[remote], 8, 103).unwrap();
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[remote],
+                &[],
+                &[],
+                &[],
+                8,
+                103,
+            )
+            .unwrap();
         assert_eq!(
             store.list_annotations("a").unwrap()[0].note,
             "from elsewhere"
@@ -1330,7 +2059,20 @@ mod tests {
             deleted_at: Some(40),
         };
         store
-            .apply_sync(&[], &[], &[], &[tombstone], 9, 104)
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[tombstone],
+                &[],
+                &[],
+                &[],
+                9,
+                104,
+            )
             .unwrap();
         assert!(store.list_annotations("a").unwrap().is_empty());
         assert_eq!(store.pending_sync_count().unwrap(), 0);
@@ -1356,7 +2098,22 @@ mod tests {
         // The reader saves again within the same second while sync is in flight.
         store.save_progress("a", "new", 0.8, 10).unwrap();
         let echo = pushed.clone();
-        store.apply_sync(&pushed, &[], &echo, &[], 5, 100).unwrap();
+        store
+            .apply_sync(
+                &pushed,
+                &[],
+                &[],
+                &[],
+                &[],
+                &echo,
+                &[],
+                &[],
+                &[],
+                &[],
+                5,
+                100,
+            )
+            .unwrap();
 
         let progress = store.get_progress("a").unwrap().unwrap();
         assert_eq!(progress.locator, "new");
@@ -1378,7 +2135,22 @@ mod tests {
             .update_annotation(&annotation.id, "new note", 10)
             .unwrap();
         let echo = pushed.clone();
-        store.apply_sync(&[], &pushed, &[], &echo, 5, 100).unwrap();
+        store
+            .apply_sync(
+                &[],
+                &pushed,
+                &[],
+                &[],
+                &[],
+                &[],
+                &echo,
+                &[],
+                &[],
+                &[],
+                5,
+                100,
+            )
+            .unwrap();
 
         let annotations = store.list_annotations("a").unwrap();
         assert_eq!(annotations[0].note, "new note");
@@ -1414,8 +2186,14 @@ mod tests {
             .apply_sync(
                 &[],
                 &[],
+                &[],
+                &[],
+                &[],
                 std::slice::from_ref(&remote_progress),
                 std::slice::from_ref(&remote_annotation),
+                &[],
+                &[],
+                &[],
                 5,
                 100,
             )
@@ -1428,11 +2206,37 @@ mod tests {
         let pushed_progress = store.dirty_progress().unwrap();
         let pushed_annotations = store.dirty_annotations().unwrap();
         store
-            .apply_sync(&pushed_progress, &pushed_annotations, &[], &[], 6, 101)
+            .apply_sync(
+                &pushed_progress,
+                &pushed_annotations,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                6,
+                101,
+            )
             .unwrap();
         assert_eq!(store.pending_sync_count().unwrap(), 0);
         store
-            .apply_sync(&[], &[], &[remote_progress], &[remote_annotation], 7, 102)
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[remote_progress],
+                &[remote_annotation],
+                &[],
+                &[],
+                &[],
+                7,
+                102,
+            )
             .unwrap();
         let progress = store.get_progress("a").unwrap().unwrap();
         assert_eq!(progress.locator, "remote");
@@ -1454,7 +2258,20 @@ mod tests {
         let pushed_annotations = store.dirty_annotations().unwrap();
 
         store
-            .apply_sync(&pushed_progress, &pushed_annotations, &[], &[], 1, 100)
+            .apply_sync(
+                &pushed_progress,
+                &pushed_annotations,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                1,
+                100,
+            )
             .unwrap();
 
         assert_eq!(store.pending_sync_count().unwrap(), 0);
@@ -1473,7 +2290,20 @@ mod tests {
         let pushed_progress = store.dirty_progress().unwrap();
         let pushed_annotations = store.dirty_annotations().unwrap();
         store
-            .apply_sync(&pushed_progress, &pushed_annotations, &[], &[], 1, 30)
+            .apply_sync(
+                &pushed_progress,
+                &pushed_annotations,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                1,
+                30,
+            )
             .unwrap();
         // A stale tombstone on the new hash must be cleared by the rekey.
         store
@@ -1619,7 +2449,20 @@ mod tests {
             deleted_at: None,
         };
         store
-            .apply_sync(&[], &[], &[remote_progress], &[remote_annotation], 3, 100)
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[remote_progress],
+                &[remote_annotation],
+                &[],
+                &[],
+                &[],
+                3,
+                100,
+            )
             .unwrap();
         assert!(store.list_progress().unwrap().is_empty());
         assert_eq!(store.list_annotations("not-here").unwrap().len(), 1);
@@ -1634,12 +2477,18 @@ mod tests {
             .apply_sync(
                 &[],
                 &[],
+                &[],
+                &[],
+                &[],
                 &[SyncProgressRow {
                     hash: "not-here".into(),
                     locator: "remote".into(),
                     percent: 0.5,
                     updated_at: 10,
                 }],
+                &[],
+                &[],
+                &[],
                 &[],
                 4,
                 101,
@@ -1648,5 +2497,718 @@ mod tests {
         let progress = store.get_progress("not-here").unwrap().unwrap();
         assert_eq!(progress.locator, "remote");
         assert_eq!(progress.percent, 0.5);
+    }
+
+    #[test]
+    fn fresh_database_is_schema_version_6() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        assert!(store.list_bookmarks("missing").unwrap().is_empty());
+        assert!(store.list_collections().unwrap().is_empty());
+        assert!(store.list_collection_books().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_v5_database_to_v6_keeping_existing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v5.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE books (
+                     hash TEXT PRIMARY KEY NOT NULL,
+                     path TEXT NOT NULL,
+                     format TEXT NOT NULL,
+                     size INTEGER NOT NULL,
+                     added_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX books_added_at ON books (added_at DESC, hash ASC);
+                 CREATE TABLE progress (
+                     hash TEXT PRIMARY KEY NOT NULL REFERENCES books(hash) ON DELETE CASCADE,
+                     locator TEXT NOT NULL,
+                     percent REAL NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     dirty INTEGER NOT NULL DEFAULT 1
+                 );
+                 CREATE TABLE annotations (
+                     id TEXT PRIMARY KEY NOT NULL,
+                     hash TEXT NOT NULL,
+                     locator TEXT NOT NULL,
+                     quote TEXT NOT NULL,
+                     note TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     deleted_at INTEGER,
+                     dirty INTEGER NOT NULL DEFAULT 1
+                 );
+                 CREATE INDEX annotations_by_book ON annotations (hash, created_at ASC, id ASC);
+                 CREATE TABLE sync_state (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     server_url TEXT NOT NULL DEFAULT '',
+                     username TEXT NOT NULL DEFAULT '',
+                     token TEXT NOT NULL DEFAULT '',
+                     cursor INTEGER NOT NULL DEFAULT 0,
+                     last_sync_at INTEGER
+                 );
+                 INSERT INTO sync_state (id) VALUES (1);
+                 CREATE TABLE book_tombstones (
+                     hash TEXT PRIMARY KEY NOT NULL,
+                     deleted_at INTEGER NOT NULL
+                 );
+                 INSERT INTO books (hash, path, format, size, added_at)
+                     VALUES ('book-a', '/book-a.epub', 'epub', 10, 1);
+                 INSERT INTO progress (hash, locator, percent, updated_at)
+                     VALUES ('book-a', '{}', 0.25, 5);
+                 INSERT INTO annotations
+                     (id, hash, locator, quote, note, created_at, updated_at, deleted_at, dirty)
+                     VALUES ('ann-1', 'book-a', '{}', 'legacy quote', 'legacy note', 6, 7, NULL, 1);
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        }
+
+        let mut store = LibraryStore::open(&path).unwrap();
+
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        assert_eq!(store.list_books().unwrap()[0].hash, "book-a");
+        assert_eq!(store.get_progress("book-a").unwrap().unwrap().percent, 0.25);
+        assert_eq!(
+            store.list_annotations("book-a").unwrap()[0].quote,
+            "legacy quote"
+        );
+        assert_eq!(store.pending_sync_count().unwrap(), 2);
+
+        let bookmark = store
+            .add_bookmark("book-a", r#"{"kind":"text","offset":3}"#, "Saved", 10)
+            .unwrap();
+        assert_eq!(store.list_bookmarks("book-a").unwrap(), [bookmark]);
+        let collection = store.create_collection("Fiction", None, 11).unwrap();
+        assert_eq!(store.list_collections().unwrap(), [collection]);
+        assert_eq!(store.pending_sync_count().unwrap(), 4);
+    }
+
+    #[test]
+    fn bookmarks_are_added_listed_deleted_and_validated() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("a", "/a.epub")], 1).unwrap();
+
+        let first = store
+            .add_bookmark("a", r#"{"kind":"text","offset":10}"#, "Chapter 1", 10)
+            .unwrap();
+        let second = store.add_bookmark("a", "{}", "", 11).unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!(first.id.len(), 36);
+        assert_eq!(first.label, "Chapter 1");
+        assert_eq!(first.created_at, 10);
+        assert_eq!(first.updated_at, 10);
+
+        let listed = store.list_bookmarks("a").unwrap();
+        assert_eq!(listed, vec![second.clone(), first.clone()]);
+        assert!(store.list_bookmarks("missing").unwrap().is_empty());
+        assert_eq!(store.pending_sync_count().unwrap(), 2);
+        // Bookmarks are independent of the books table (sync pull for unknown books).
+        assert!(store.add_bookmark("missing", "{}", "", 12).is_ok());
+
+        assert!(store.delete_bookmark(&first.id, 20).unwrap());
+        assert!(!store.delete_bookmark(&first.id, 21).unwrap());
+        assert_eq!(store.list_bookmarks("a").unwrap(), vec![second.clone()]);
+        assert_eq!(store.pending_sync_count().unwrap(), 3);
+
+        let dirty = store.dirty_bookmarks().unwrap();
+        assert_eq!(dirty.len(), 3);
+        let tombstone = dirty.iter().find(|row| row.id == first.id).unwrap();
+        assert_eq!(tombstone.deleted_at, Some(20));
+        assert_eq!(tombstone.updated_at, 20);
+        assert_eq!(tombstone.locator, r#"{"kind":"text","offset":10}"#);
+        assert_eq!(tombstone.label, "Chapter 1");
+
+        assert!(matches!(
+            store.add_bookmark("a", "   ", "x", 30),
+            Err(StoreError::InvalidInput(message)) if message.contains("locator")
+        ));
+        assert!(matches!(
+            store.add_bookmark("a", "{}", &"x".repeat(501), 30),
+            Err(StoreError::InvalidInput(message)) if message.contains("label is too long")
+        ));
+    }
+
+    #[test]
+    fn collections_nest_rename_and_delete_recursively() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        let root = store.create_collection("  Fiction  ", None, 10).unwrap();
+        assert_eq!(root.name, "Fiction");
+        assert_eq!(root.parent_id, None);
+        assert_eq!(root.id.len(), 36);
+        let child = store
+            .create_collection("Space", Some(root.id.clone()), 11)
+            .unwrap();
+        let grandchild = store
+            .create_collection("Hard Sci-Fi", Some(child.id.clone()), 12)
+            .unwrap();
+        let other = store.create_collection("Reference", None, 13).unwrap();
+
+        assert!(matches!(
+            store.create_collection("   ", None, 14),
+            Err(StoreError::InvalidInput(message)) if message.contains("must not be empty")
+        ));
+        assert!(matches!(
+            store.create_collection(&"x".repeat(201), None, 14),
+            Err(StoreError::InvalidInput(message)) if message.contains("too long")
+        ));
+        assert!(matches!(
+            store.create_collection("Orphan", Some("missing".to_string()), 14),
+            Err(StoreError::InvalidInput(message)) if message.contains("parent collection")
+        ));
+
+        assert!(
+            store
+                .rename_collection(&child.id, "  Sci-Fi  ", 20)
+                .unwrap()
+        );
+        assert!(!store.rename_collection("missing", "Nope", 21).unwrap());
+        assert!(matches!(
+            store.rename_collection(&child.id, "  ", 22),
+            Err(StoreError::InvalidInput(message)) if message.contains("must not be empty")
+        ));
+        assert!(matches!(
+            store.rename_collection(&child.id, &"x".repeat(201), 22),
+            Err(StoreError::InvalidInput(message)) if message.contains("too long")
+        ));
+        let renamed = store
+            .list_collections()
+            .unwrap()
+            .into_iter()
+            .find(|collection| collection.id == child.id)
+            .unwrap();
+        assert_eq!(renamed.name, "Sci-Fi");
+        assert_eq!(renamed.updated_at, 20);
+
+        store
+            .add_book_to_collection(&root.id, "book-a", 30)
+            .unwrap();
+        store
+            .add_book_to_collection(&child.id, "book-b", 31)
+            .unwrap();
+        store
+            .add_book_to_collection(&grandchild.id, "book-c", 32)
+            .unwrap();
+        store
+            .add_book_to_collection(&other.id, "book-d", 33)
+            .unwrap();
+
+        assert!(store.delete_collection(&root.id, 40).unwrap());
+        assert!(!store.delete_collection(&root.id, 41).unwrap());
+
+        let live: Vec<_> = store.list_collections().unwrap();
+        assert_eq!(live, vec![other.clone()]);
+        let live_books = store.list_collection_books().unwrap();
+        assert_eq!(live_books.len(), 1);
+        assert_eq!(live_books[0].collection_id, other.id);
+        assert_eq!(live_books[0].hash, "book-d");
+
+        let dirty_collections = store.dirty_collections().unwrap();
+        for id in [&root.id, &child.id, &grandchild.id] {
+            let row = dirty_collections.iter().find(|row| &row.id == id).unwrap();
+            assert_eq!(row.deleted_at, Some(40), "descendant tombstoned");
+            assert_eq!(row.updated_at, 40);
+        }
+        let dirty_books = store.dirty_collection_books().unwrap();
+        let mut tombstoned: Vec<_> = dirty_books
+            .iter()
+            .filter(|row| row.deleted_at == Some(40))
+            .map(|row| (row.collection_id.as_str(), row.hash.as_str()))
+            .collect();
+        tombstoned.sort();
+        let mut expected = vec![
+            (&root.id[..], "book-a"),
+            (&child.id[..], "book-b"),
+            (&grandchild.id[..], "book-c"),
+        ];
+        expected.sort();
+        assert_eq!(tombstoned, expected);
+        // Deleted collections are not valid parents or membership targets.
+        assert!(matches!(
+            store.create_collection("Nested", Some(root.id.clone()), 50),
+            Err(StoreError::InvalidInput(message)) if message.contains("parent collection")
+        ));
+        assert!(matches!(
+            store.add_book_to_collection(&child.id, "book-z", 50),
+            Err(StoreError::InvalidInput(message)) if message.contains("collection not found")
+        ));
+    }
+
+    #[test]
+    fn collection_memberships_add_remove_resurrect_and_are_idempotent() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        let collection = store.create_collection("Fiction", None, 10).unwrap();
+
+        store
+            .add_book_to_collection(&collection.id, "book-a", 11)
+            .unwrap();
+        let pushed_collections = store.dirty_collections().unwrap();
+        let pushed_books = store.dirty_collection_books().unwrap();
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &pushed_collections,
+                &pushed_books,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                1,
+                100,
+            )
+            .unwrap();
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+
+        // Adding a live membership again is a no-op and does not mark it dirty.
+        store
+            .add_book_to_collection(&collection.id, "book-a", 12)
+            .unwrap();
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+        let listed = store.list_collection_books().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].created_at, 11);
+        assert_eq!(listed[0].updated_at, 11);
+
+        assert!(
+            store
+                .remove_book_from_collection(&collection.id, "book-a", 20)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .remove_book_from_collection(&collection.id, "book-a", 21)
+                .unwrap()
+        );
+        assert!(store.list_collection_books().unwrap().is_empty());
+        assert_eq!(store.pending_sync_count().unwrap(), 1);
+        let dirty = store.dirty_collection_books().unwrap();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].deleted_at, Some(20));
+        assert_eq!(dirty[0].created_at, 11);
+
+        // Resurrecting keeps the original created_at and clears the tombstone.
+        store
+            .add_book_to_collection(&collection.id, "book-a", 30)
+            .unwrap();
+        let listed = store.list_collection_books().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].created_at, 11);
+        assert_eq!(listed[0].updated_at, 30);
+        let dirty = store.dirty_collection_books().unwrap();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].deleted_at, None);
+        assert_eq!(dirty[0].updated_at, 30);
+
+        assert!(matches!(
+            store.add_book_to_collection("missing", "book-a", 40),
+            Err(StoreError::InvalidInput(message)) if message.contains("collection not found")
+        ));
+    }
+
+    #[test]
+    fn rekey_moves_bookmarks_and_collection_memberships() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        store.import_books(&[scanned("old", "/a.md")], 10).unwrap();
+        store.add_bookmark("old", "{}", "Keep", 11).unwrap();
+        let collection = store.create_collection("Fiction", None, 12).unwrap();
+        store
+            .add_book_to_collection(&collection.id, "old", 13)
+            .unwrap();
+
+        store.rekey_book("old", "new", 42, 20).unwrap();
+
+        assert!(store.list_bookmarks("old").unwrap().is_empty());
+        let bookmarks = store.list_bookmarks("new").unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].label, "Keep");
+        let memberships = store.list_collection_books().unwrap();
+        assert_eq!(memberships.len(), 1);
+        assert_eq!(memberships[0].hash, "new");
+        assert_eq!(store.dirty_bookmarks().unwrap()[0].hash, "new");
+        assert_eq!(store.dirty_collection_books().unwrap()[0].hash, "new");
+    }
+
+    #[test]
+    fn apply_sync_merges_bookmarks_collections_and_memberships() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        let bookmark = store.add_bookmark("a", "{}", "label", 10).unwrap();
+        let root = store.create_collection("Fiction", None, 10).unwrap();
+        let sub = store
+            .create_collection("Sub", Some(root.id.clone()), 11)
+            .unwrap();
+        store.add_book_to_collection(&sub.id, "a", 12).unwrap();
+        assert_eq!(store.pending_sync_count().unwrap(), 4);
+        let pushed_bookmarks = store.dirty_bookmarks().unwrap();
+        let pushed_collections = store.dirty_collections().unwrap();
+        let pushed_books = store.dirty_collection_books().unwrap();
+
+        // Echo of our own push clears the dirty flags.
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &pushed_bookmarks,
+                &pushed_collections,
+                &pushed_books,
+                &[],
+                &[],
+                &pushed_bookmarks,
+                &pushed_collections,
+                &pushed_books,
+                4,
+                100,
+            )
+            .unwrap();
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+        assert!(store.dirty_bookmarks().unwrap().is_empty());
+        assert!(store.dirty_collections().unwrap().is_empty());
+        assert!(store.dirty_collection_books().unwrap().is_empty());
+
+        // Newer remote writes win and are stored clean.
+        let remote_bookmark = SyncBookmarkRow {
+            id: bookmark.id.clone(),
+            hash: "a".into(),
+            locator: "{}".into(),
+            label: "remote label".into(),
+            created_at: 10,
+            updated_at: 20,
+            deleted_at: None,
+        };
+        let remote_root = SyncCollectionRow {
+            id: root.id.clone(),
+            name: "Remote Fiction".into(),
+            parent_id: None,
+            created_at: 10,
+            updated_at: 20,
+            deleted_at: None,
+        };
+        let remote_membership = SyncCollectionBookRow {
+            collection_id: sub.id.clone(),
+            hash: "a".into(),
+            created_at: 12,
+            updated_at: 25,
+            deleted_at: Some(25),
+        };
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[remote_bookmark],
+                &[remote_root],
+                &[remote_membership],
+                5,
+                101,
+            )
+            .unwrap();
+        assert_eq!(store.list_bookmarks("a").unwrap()[0].label, "remote label");
+        assert_eq!(
+            store
+                .list_collections()
+                .unwrap()
+                .into_iter()
+                .find(|collection| collection.id == root.id)
+                .unwrap()
+                .name,
+            "Remote Fiction"
+        );
+        assert!(store.list_collection_books().unwrap().is_empty());
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+
+        // Older remote rows are ignored.
+        let stale = SyncBookmarkRow {
+            id: bookmark.id.clone(),
+            hash: "a".into(),
+            locator: "{}".into(),
+            label: "stale".into(),
+            created_at: 10,
+            updated_at: 15,
+            deleted_at: None,
+        };
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[stale],
+                &[],
+                &[],
+                6,
+                102,
+            )
+            .unwrap();
+        assert_eq!(store.list_bookmarks("a").unwrap()[0].label, "remote label");
+
+        // Remote tombstones apply as soft deletes; memberships upsert on the primary key.
+        let tombstone = SyncBookmarkRow {
+            id: bookmark.id.clone(),
+            hash: "a".into(),
+            locator: "{}".into(),
+            label: "remote label".into(),
+            created_at: 10,
+            updated_at: 30,
+            deleted_at: Some(30),
+        };
+        let resurrected = SyncCollectionBookRow {
+            collection_id: sub.id.clone(),
+            hash: "a".into(),
+            created_at: 12,
+            updated_at: 31,
+            deleted_at: None,
+        };
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[tombstone],
+                &[],
+                &[resurrected],
+                7,
+                103,
+            )
+            .unwrap();
+        assert!(store.list_bookmarks("a").unwrap().is_empty());
+        assert_eq!(store.list_collection_books().unwrap().len(), 1);
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+
+        // Remote rows for unknown entities still insert clean (content-addressed).
+        let unknown_collection = SyncCollectionRow {
+            id: "coll-remote".into(),
+            name: "From laptop".into(),
+            parent_id: Some("coll-unknown-parent".into()),
+            created_at: 40,
+            updated_at: 40,
+            deleted_at: None,
+        };
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[unknown_collection],
+                &[],
+                8,
+                104,
+            )
+            .unwrap();
+        assert_eq!(store.list_collections().unwrap().len(), 3);
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn apply_sync_keeps_same_second_edits_to_new_tables_dirty() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+
+        // Bookmark: created and deleted in the same second while sync is in flight.
+        let bookmark = store.add_bookmark("a", "{}", "old", 10).unwrap();
+        let pushed_bookmarks = store.dirty_bookmarks().unwrap();
+        assert!(store.delete_bookmark(&bookmark.id, 10).unwrap());
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &pushed_bookmarks,
+                &[],
+                &[],
+                &[],
+                &[],
+                &pushed_bookmarks,
+                &[],
+                &[],
+                1,
+                100,
+            )
+            .unwrap();
+        assert!(store.list_bookmarks("a").unwrap().is_empty());
+        let dirty = store.dirty_bookmarks().unwrap();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].deleted_at, Some(10));
+        assert_eq!(store.pending_sync_count().unwrap(), 1);
+
+        // Collection: created then renamed in the same second.
+        let collection = store.create_collection("old", None, 20).unwrap();
+        let pushed_collections = store.dirty_collections().unwrap();
+        assert!(store.rename_collection(&collection.id, "new", 20).unwrap());
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &pushed_collections,
+                &[],
+                &[],
+                &[],
+                &[],
+                &pushed_collections,
+                &[],
+                2,
+                101,
+            )
+            .unwrap();
+        let collections = store.list_collections().unwrap();
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].name, "new");
+        assert_eq!(store.dirty_collections().unwrap()[0].name, "new");
+
+        // Membership: added then removed in the same second.
+        store
+            .add_book_to_collection(&collection.id, "a", 30)
+            .unwrap();
+        let pushed_books = store.dirty_collection_books().unwrap();
+        assert!(
+            store
+                .remove_book_from_collection(&collection.id, "a", 30)
+                .unwrap()
+        );
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &[],
+                &pushed_books,
+                &[],
+                &[],
+                &[],
+                &[],
+                &pushed_books,
+                3,
+                102,
+            )
+            .unwrap();
+        assert!(store.list_collection_books().unwrap().is_empty());
+        let dirty = store.dirty_collection_books().unwrap();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].deleted_at, Some(30));
+        assert_eq!(store.pending_sync_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn apply_sync_equal_timestamp_keeps_dirty_local_but_updates_clean_local() {
+        let mut store = LibraryStore::open_in_memory().unwrap();
+        let bookmark = store.add_bookmark("a", "{}", "local label", 10).unwrap();
+        let collection = store.create_collection("local name", None, 10).unwrap();
+        store
+            .add_book_to_collection(&collection.id, "a", 10)
+            .unwrap();
+
+        let remote_bookmark = SyncBookmarkRow {
+            id: bookmark.id.clone(),
+            hash: "a".into(),
+            locator: "{}".into(),
+            label: "remote label".into(),
+            created_at: 10,
+            updated_at: 10,
+            deleted_at: None,
+        };
+        let remote_collection = SyncCollectionRow {
+            id: collection.id.clone(),
+            name: "remote name".into(),
+            parent_id: None,
+            created_at: 10,
+            updated_at: 10,
+            deleted_at: None,
+        };
+        let remote_membership = SyncCollectionBookRow {
+            collection_id: collection.id.clone(),
+            hash: "a".into(),
+            created_at: 10,
+            updated_at: 10,
+            deleted_at: Some(10),
+        };
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                std::slice::from_ref(&remote_bookmark),
+                std::slice::from_ref(&remote_collection),
+                std::slice::from_ref(&remote_membership),
+                1,
+                100,
+            )
+            .unwrap();
+        assert_eq!(store.list_bookmarks("a").unwrap()[0].label, "local label");
+        assert_eq!(store.list_collections().unwrap()[0].name, "local name");
+        assert_eq!(store.list_collection_books().unwrap().len(), 1);
+        assert_eq!(store.pending_sync_count().unwrap(), 3);
+
+        // Once pushed clean, an equal-timestamp differing remote payload wins.
+        let pushed_bookmarks = store.dirty_bookmarks().unwrap();
+        let pushed_collections = store.dirty_collections().unwrap();
+        let pushed_books = store.dirty_collection_books().unwrap();
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &pushed_bookmarks,
+                &pushed_collections,
+                &pushed_books,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                2,
+                101,
+            )
+            .unwrap();
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+        store
+            .apply_sync(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[remote_bookmark],
+                &[remote_collection],
+                &[remote_membership],
+                3,
+                102,
+            )
+            .unwrap();
+        assert_eq!(store.list_bookmarks("a").unwrap()[0].label, "remote label");
+        assert_eq!(store.list_collections().unwrap()[0].name, "remote name");
+        assert!(store.list_collection_books().unwrap().is_empty());
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
     }
 }

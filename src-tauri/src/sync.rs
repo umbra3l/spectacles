@@ -8,7 +8,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::store::{LibraryStore, SyncAnnotationRow, SyncProgressRow};
+use crate::store::{
+    LibraryStore, SyncAnnotationRow, SyncBookmarkRow, SyncCollectionBookRow, SyncCollectionRow,
+    SyncProgressRow,
+};
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 const BOOK_TIMEOUT: Duration = Duration::from_secs(600);
@@ -59,6 +62,9 @@ struct SyncRequest {
     cursor: i64,
     progress: Vec<SyncProgressRow>,
     annotations: Vec<SyncAnnotationRow>,
+    bookmarks: Vec<SyncBookmarkRow>,
+    collections: Vec<SyncCollectionRow>,
+    collection_books: Vec<SyncCollectionBookRow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +75,12 @@ struct SyncResponse {
     progress: Vec<SyncProgressRow>,
     #[serde(default)]
     annotations: Vec<SyncAnnotationRow>,
+    #[serde(default)]
+    bookmarks: Vec<SyncBookmarkRow>,
+    #[serde(default)]
+    collections: Vec<SyncCollectionRow>,
+    #[serde(default)]
+    collection_books: Vec<SyncCollectionBookRow>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -203,11 +215,25 @@ pub fn sync_now(db_path: &Path, books_dir: &Path) -> Result<SyncSummary, String>
     let push_annotations = store
         .dirty_annotations()
         .map_err(|error| error.to_string())?;
-    let pushed = push_progress.len() + push_annotations.len();
+    let push_bookmarks = store.dirty_bookmarks().map_err(|error| error.to_string())?;
+    let push_collections = store
+        .dirty_collections()
+        .map_err(|error| error.to_string())?;
+    let push_collection_books = store
+        .dirty_collection_books()
+        .map_err(|error| error.to_string())?;
+    let pushed = push_progress.len()
+        + push_annotations.len()
+        + push_bookmarks.len()
+        + push_collections.len()
+        + push_collection_books.len();
     let request = SyncRequest {
         cursor: state.cursor,
         progress: push_progress.clone(),
         annotations: push_annotations.clone(),
+        bookmarks: push_bookmarks.clone(),
+        collections: push_collections.clone(),
+        collection_books: push_collection_books.clone(),
     };
     let response: SyncResponse =
         post_json(&format!("{base}/api/v1/sync"), Some(&state.token), &request)?;
@@ -221,6 +247,24 @@ pub fn sync_now(db_path: &Path, books_dir: &Path) -> Result<SyncSummary, String>
         .iter()
         .map(|row| (row.id.as_str(), row.updated_at))
         .collect();
+    let pushed_bookmark_keys: HashSet<(&str, i64)> = push_bookmarks
+        .iter()
+        .map(|row| (row.id.as_str(), row.updated_at))
+        .collect();
+    let pushed_collection_keys: HashSet<(&str, i64)> = push_collections
+        .iter()
+        .map(|row| (row.id.as_str(), row.updated_at))
+        .collect();
+    let pushed_collection_book_keys: HashSet<(&str, &str, i64)> = push_collection_books
+        .iter()
+        .map(|row| {
+            (
+                row.collection_id.as_str(),
+                row.hash.as_str(),
+                row.updated_at,
+            )
+        })
+        .collect();
     let pulled = response
         .progress
         .iter()
@@ -230,14 +274,41 @@ pub fn sync_now(db_path: &Path, books_dir: &Path) -> Result<SyncSummary, String>
             .annotations
             .iter()
             .filter(|row| !pushed_annotation_keys.contains(&(row.id.as_str(), row.updated_at)))
+            .count()
+        + response
+            .bookmarks
+            .iter()
+            .filter(|row| !pushed_bookmark_keys.contains(&(row.id.as_str(), row.updated_at)))
+            .count()
+        + response
+            .collections
+            .iter()
+            .filter(|row| !pushed_collection_keys.contains(&(row.id.as_str(), row.updated_at)))
+            .count()
+        + response
+            .collection_books
+            .iter()
+            .filter(|row| {
+                !pushed_collection_book_keys.contains(&(
+                    row.collection_id.as_str(),
+                    row.hash.as_str(),
+                    row.updated_at,
+                ))
+            })
             .count();
     let now = now_unix();
     store
         .apply_sync(
             &push_progress,
             &push_annotations,
+            &push_bookmarks,
+            &push_collections,
+            &push_collection_books,
             &response.progress,
             &response.annotations,
+            &response.bookmarks,
+            &response.collections,
+            &response.collection_books,
             response.cursor,
             now,
         )

@@ -5,7 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::library::{BookFormat, ScanError, scan_files, scan_library};
-use crate::store::{Annotation, ImportSummary, LibraryStore, StoreError, StoredBook};
+use crate::store::{
+    Annotation, Bookmark, Collection, CollectionBook, ImportSummary, LibraryStore, StoreError,
+    StoredBook,
+};
 
 #[derive(Debug)]
 pub enum ImportError {
@@ -280,6 +283,105 @@ pub fn delete_annotation(db_path: &Path, id: &str) -> Result<bool, String> {
     LibraryStore::open(db_path)
         .map_err(|error| error.to_string())?
         .delete_annotation(id, now_unix())
+        .map_err(|error| error.to_string())
+}
+
+pub fn list_bookmarks(db_path: &Path, hash: &str) -> Result<Vec<Bookmark>, String> {
+    if !crate::preview::is_valid_hash(hash) {
+        return Err("invalid book hash".to_string());
+    }
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .list_bookmarks(hash)
+        .map_err(|error| error.to_string())
+}
+
+pub fn add_bookmark(
+    db_path: &Path,
+    hash: &str,
+    locator: &str,
+    label: &str,
+) -> Result<Bookmark, String> {
+    if !crate::preview::is_valid_hash(hash) {
+        return Err("invalid book hash".to_string());
+    }
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .add_bookmark(hash, locator, label, now_unix())
+        .map_err(|error| error.to_string())
+}
+
+pub fn delete_bookmark(db_path: &Path, id: &str) -> Result<bool, String> {
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .delete_bookmark(id, now_unix())
+        .map_err(|error| error.to_string())
+}
+
+pub fn list_collections(db_path: &Path) -> Result<Vec<Collection>, String> {
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .list_collections()
+        .map_err(|error| error.to_string())
+}
+
+pub fn list_collection_books(db_path: &Path) -> Result<Vec<CollectionBook>, String> {
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .list_collection_books()
+        .map_err(|error| error.to_string())
+}
+
+pub fn create_collection(
+    db_path: &Path,
+    name: &str,
+    parent_id: Option<String>,
+) -> Result<Collection, String> {
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .create_collection(name, parent_id, now_unix())
+        .map_err(|error| error.to_string())
+}
+
+pub fn rename_collection(db_path: &Path, id: &str, name: &str) -> Result<bool, String> {
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .rename_collection(id, name, now_unix())
+        .map_err(|error| error.to_string())
+}
+
+pub fn delete_collection(db_path: &Path, id: &str) -> Result<bool, String> {
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .delete_collection(id, now_unix())
+        .map_err(|error| error.to_string())
+}
+
+pub fn add_book_to_collection(
+    db_path: &Path,
+    collection_id: &str,
+    hash: &str,
+) -> Result<(), String> {
+    if !crate::preview::is_valid_hash(hash) {
+        return Err("invalid book hash".to_string());
+    }
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .add_book_to_collection(collection_id, hash, now_unix())
+        .map_err(|error| error.to_string())
+}
+
+pub fn remove_book_from_collection(
+    db_path: &Path,
+    collection_id: &str,
+    hash: &str,
+) -> Result<bool, String> {
+    if !crate::preview::is_valid_hash(hash) {
+        return Err("invalid book hash".to_string());
+    }
+    LibraryStore::open(db_path)
+        .map_err(|error| error.to_string())?
+        .remove_book_from_collection(collection_id, hash, now_unix())
         .map_err(|error| error.to_string())
 }
 
