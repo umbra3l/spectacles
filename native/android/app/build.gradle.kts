@@ -11,6 +11,8 @@ android {
     // The install identity (applicationId) keeps the requested app id.
     namespace = "com.umbra3l.spectacles.nativeapp"
     compileSdk = 37
+    // Compose 1.13 (BOM 2026.12.00) requires the 37.1 minor SDK; targetSdk stays 37.
+    compileSdkMinor = 1
 
     defaultConfig {
         applicationId = "com.umbra3l.spectacles.native"

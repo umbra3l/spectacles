@@ -41,7 +41,7 @@ jobs:
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager --install \
             "platform-tools" \
-            "platforms;android-37.0" \
+            "platforms;android-37.1" \
             "build-tools;37.0.0" \
             "ndk;27.2.12479018"
 
