@@ -103,28 +103,36 @@ fun LibraryControls(
                 }
                 SortControl(sort = sortMode, onSelect = onSelectSort)
                 ViewToggle(view = view, onChange = onSelectView)
-                Spacer(Modifier.weight(1f))
-                if (!selecting) {
-                    ToolbarPill(onClick = onEnterSelect, contentDescription = "Select books") {
-                        Text(text = "Select", style = StillwaterType.button, color = colors.ink)
-                    }
-                }
             }
         }
         Spacer(Modifier.height(8.dp))
-        LazyRow(
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            items(items = FORMAT_FILTERS, key = { it }) { format ->
-                val count = if (format == "all") books.size else counts[format] ?: 0
-                FormatChip(
-                    label = formatFilterLabel(format),
-                    count = count,
-                    selected = format == formatFilter,
-                    onClick = { onSelectFormat(format) },
-                )
+            LazyRow(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(start = 16.dp, end = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(items = FORMAT_FILTERS, key = { it }) { format ->
+                    val count = if (format == "all") books.size else counts[format] ?: 0
+                    FormatChip(
+                        label = formatFilterLabel(format),
+                        count = count,
+                        selected = format == formatFilter,
+                        onClick = { onSelectFormat(format) },
+                    )
+                }
+            }
+            if (!selecting) {
+                ToolbarPill(
+                    onClick = onEnterSelect,
+                    contentDescription = "Select books",
+                    modifier = Modifier.padding(end = 16.dp),
+                ) {
+                    Text(text = "Select", style = StillwaterType.button, color = colors.ink)
+                }
             }
         }
     }
